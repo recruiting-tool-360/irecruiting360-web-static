@@ -51,7 +51,7 @@ ALTER TABLE `search_task_channel`
 
 ALTER TABLE `search_task_channel`
   ADD UNIQUE KEY `uk_task_channel_scope`
-    (`search_task_id`, `external_job_id`),
+    (`search_task_id`, `business_channel`, `channel_sub_type`, `external_job_id`),
   ADD KEY `idx_task_business_channel`
     (`search_task_id`, `business_channel`, `channel_sub_type`);
 

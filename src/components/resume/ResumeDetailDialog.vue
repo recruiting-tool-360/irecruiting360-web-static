@@ -64,6 +64,10 @@ import { openExternalSiteUrl } from 'src/util/openChannelLoginUrl';
 import { buildResumeHtmlDocument } from 'src/util/resumeHtmlDocument';
 import { lookupFileId } from 'src/util/automation/recommendFileIdMap';
 import notify from 'src/util/notify';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
 
 const props = defineProps({
   /** 弹窗显隐（v-model） */
@@ -115,7 +119,10 @@ const openInChannel = () => {
     const url = getChannelUrl(props.resume);
     if (url) openExternalSiteUrl(url, { forceReload: true });
   } catch (error) {
-    console.warn('[ResumeDetailDialog] 获取渠道详情地址失败:', error?.message || error);
+    console.warn(
+      '[ResumeDetailDialog] 获取渠道详情地址失败:',
+      summarizeErrorForLog(error)
+    );
     notify.warning('候选人详情地址已失效，请重新查询后再试');
   }
 };
@@ -161,14 +168,18 @@ const loadOriginalFile = async (fileId) => {
   const bridge = window.api?.ihrBridge;
   const hasFileInfoApi = typeof bridge?.getCandidateFileInfo === 'function';
   console.log('[ResumeDetailDialog] file/info 请求参数:', {
-    fileId,
+    fileId: maskLogIdentifier(fileId),
     hasFileInfoApi
   });
   if (!bridge || !hasFileInfoApi) {
     throw new Error('当前环境不支持查询原始文件，请重启客户端后重试');
   }
   const response = await bridge.getCandidateFileInfo(fileId);
-  console.log('[ResumeDetailDialog] file/info 返回值:', response);
+  console.log('[ResumeDetailDialog] file/info 返回值:', {
+    success: response?.success,
+    code: response?.code,
+    hasData: !!response?.data
+  });
   if (!response?.success) {
     throw new Error(response?.message || '查询候选人原始文件失败');
   }
@@ -176,7 +187,12 @@ const loadOriginalFile = async (fileId) => {
     ...response.data,
     fileUrl: normalizeFileUrl(response.data?.fileUrl)
   };
-  console.log('[ResumeDetailDialog] file/info 解析结果:', originalFileInfo.value);
+  console.log('[ResumeDetailDialog] file/info 解析结果:', {
+    fileName: maskLogIdentifier(originalFileInfo.value.fileName),
+    contentType: originalFileInfo.value.contentType,
+    fileSize: originalFileInfo.value.fileSize,
+    hasFileUrl: !!originalFileInfo.value.fileUrl
+  });
 };
 
 const buildHtml = async () => {

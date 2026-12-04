@@ -161,6 +161,7 @@
                   :enabled="currentProfileEnabled"
                   :lock-type="currentProfileLockType"
                   @copy="handleProfileCopy"
+                  @save="(payload) => handleProfileSave(msg, payload)"
                 >
                   <template #action>
                     <AIProfileActionPanel
@@ -459,6 +460,11 @@ import AIProfileActionPanel from "src/components/clients/AIProfileActionPanel.vu
 import JobProfileCard from "src/components/clients/JobProfileCard.vue";
 import { legacyProfileFromParsed } from "src/util/portrait/legacy";
 import { extractProfile } from "src/util/portrait/profile";
+import { resolveProfileSaveResult } from "src/util/portrait/profilePersistence";
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 import ExecutionLog from "src/components/clients/ExecutionLog.vue";
 import TaskStatusCard from "src/components/clients/TaskStatusCard.vue";
 import TaskCompletionCard from "src/components/clients/TaskCompletionCard.vue";
@@ -598,7 +604,7 @@ const md = new MarkdownIt({
       try {
         return hljs.highlight(str, { language: lang }).value;
       } catch (err) {
-        console.warn("Failed to highlight:", err);
+        console.warn("Failed to highlight:", summarizeErrorForLog(err));
         return str;
       }
     }
@@ -662,7 +668,10 @@ const handleStopTask = async () => {
     console.warn("[任务流程] [ChatCard] handleStopTask: 没有 chatId，跳过");
     return;
   }
-  console.log("[任务流程] [ChatCard] 用户点击红色停止按钮 chatId=", cid);
+  console.log(
+    "[任务流程] [ChatCard] 用户点击红色停止按钮 chatId=",
+    maskLogIdentifier(cid)
+  );
   try {
     const res = await store.dispatch("SearchTasks/stopForChat", cid);
     if (res?.ok) {
@@ -681,7 +690,10 @@ const handleStopTask = async () => {
       });
     }
   } catch (e) {
-    console.error("[任务流程] [ChatCard] handleStopTask 异常:", e);
+    console.error(
+      "[任务流程] [ChatCard] handleStopTask 异常:",
+      summarizeErrorForLog(e)
+    );
     $q.notify({
       type: "negative",
       message: `停止任务失败：${e?.message || e}`,
@@ -783,7 +795,7 @@ function _isAggregateClickDebounced(chatIdForSearch, label) {
   const elapsed = now - last;
   if (elapsed < AGGREGATE_DEBOUNCE_MS) {
     console.warn(
-      `[任务流程] [ChatCard] ${label} 被 500ms 防抖拦截（距上次 ${elapsed}ms），忽略本次点击 chat=${chatIdForSearch}`
+      `[任务流程] [ChatCard] ${label} 被 500ms 防抖拦截（距上次 ${elapsed}ms），忽略本次点击 chat=${maskLogIdentifier(chatIdForSearch)}`
     );
     return true;
   }
@@ -807,6 +819,10 @@ const currentChatEntity = computed(() => {
 const currentHarnessProfile = ref(null);
 /** 保存成功后本地覆盖，避免等下次拉历史才更新卡片 */
 const profileOverrideByMsgId = ref({});
+/** 已完成招聘权威源保存的消息，避免 AI 画像卡每次搜索都重复发布。 */
+const profilePublishedByMsgId = new Set();
+/** 同一消息正在保存时复用同一个 Promise，避免按钮和搜索入口并发写画像。 */
+const profileSaveByMsgId = new Map();
 /** v-for 里每张卡片的组件实例（聚合搜索前 flushEdit 用） */
 const profileCardRefs = ref({});
 /** 每条消息对应的 ActionPanel 实例（保存失败时解锁配置） */
@@ -1176,7 +1192,7 @@ const parseMarkdownCopy = (content) => {
 
     return prefix + result + suffix;
   });
-  console.log("html", html);
+  console.log("markdown html rendered", { htmlLength: html.length });
   return html;
 };
 
@@ -1254,7 +1270,7 @@ const handleCopy = (content) => {
       timeout: 1000
     });
   } catch (err) {
-    console.error("复制失败:", err);
+    console.error("复制失败:", summarizeErrorForLog(err));
     $q.notify({
       message: "复制失败",
       color: "negative",
@@ -1324,7 +1340,9 @@ const handleNewChat = () => {
  */
 const clearCurrentChat = async () => {
   const chatId = currentChatId.value || props.chatId;
-  console.log(`[ChatCard] clearCurrentChat 开始 chatId=${chatId}`);
+  console.log(
+    `[ChatCard] clearCurrentChat 开始 chatId=${maskLogIdentifier(chatId)}`
+  );
 
   // ===== 本地优先策略 =====
   //   1) 先清本地（用户感知秒响应，不等后端往返）
@@ -1369,14 +1387,15 @@ const clearCurrentChat = async () => {
   if (chatId) {
     try {
       const resp = await clearChatHistory(chatId);
-      console.log(
-        `[ChatCard] clearCurrentChat 后端清空 ok chatId=${chatId} resp=`,
-        resp?.data ?? resp
-      );
+      console.log(`[ChatCard] clearCurrentChat 后端清空 ok`, {
+        chatId: maskLogIdentifier(chatId),
+        success: resp?.success ?? resp?.data?.success,
+        code: resp?.code ?? resp?.data?.code
+      });
     } catch (e) {
       console.warn(
-        `[ChatCard] clearCurrentChat 后端清空失败（本地已清，不影响 UI）chatId=${chatId}:`,
-        e?.message || e
+        `[ChatCard] clearCurrentChat 后端清空失败（本地已清，不影响 UI）chatId=${maskLogIdentifier(chatId)}:`,
+        summarizeErrorForLog(e)
       );
     }
   }
@@ -1393,7 +1412,10 @@ async function handleProfileCopy(text) {
     await navigator.clipboard.writeText(content);
     $q.notify({ message: "已复制到剪贴板", color: "positive", timeout: 1500 });
   } catch (e) {
-    console.warn("[ChatCard] 复制失败，降级 textarea:", e?.message || e);
+    console.warn(
+      "[ChatCard] 复制失败，降级 textarea:",
+      summarizeErrorForLog(e)
+    );
     const el = document.createElement("textarea");
     el.value = content;
     el.style.position = "fixed";
@@ -1411,43 +1433,102 @@ async function handleProfileCopy(text) {
 
 /**
  * 保存职位画像：POST /ihire/chat/updateHarnessProfile
- * 成功后本地覆盖该消息的 profile，并触发左侧列表静默刷新（拿最新 status）。
+ * 只有招聘侧保存并重新读取为 READY 后，才覆盖本地画像和卡片编辑态。
  */
 async function persistProfile(msg, payload) {
   const chatId = msg?.chatId || props.chatId || currentChatId.value;
-  if (!chatId || !payload) return false;
-  try {
-    const resp = await updateHarnessProfile({
-      chatId,
-      source: "IHIRE_CHAT_PROFILE_EDIT",
-      profile: payload
-    });
-    if (resp?.success !== "success") {
-      console.warn("[任务流程] [ChatCard] updateHarnessProfile 失败:", resp);
+  if (!chatId || !payload) {
+    return {
+      ok: false,
+      errorCode: "PROFILE_SAVE_INPUT_MISSING",
+      errorMessage: "职位画像保存参数缺失"
+    };
+  }
+
+  const saveKey = msg?.id || chatId;
+  if (profileSaveByMsgId.has(saveKey)) return profileSaveByMsgId.get(saveKey);
+
+  const saveTask = (async () => {
+    try {
+      const response = await updateHarnessProfile({
+        chatId,
+        source: "IHIRE_CHAT_PROFILE_EDIT",
+        profile: payload
+      });
+      const result = resolveProfileSaveResult(response, payload);
+      if (!result.ok) {
+        console.warn("[任务流程] [ChatCard] updateHarnessProfile 失败:", {
+          errorCode: result.errorCode
+        });
+        profileCardRefs.value[msg?.id]?.failSave?.();
+        $q.notify({
+          message: result.errorMessage,
+          color: "negative",
+          timeout: 2500
+        });
+        return result;
+      }
+
+      const profile = extractProfile(result.profileSource);
+      if (!profile) {
+        const emptyResult = {
+          ok: false,
+          errorCode: "PROFILE_EMPTY",
+          errorMessage: "职位画像保存后未返回有效内容，请稍后重试"
+        };
+        profileCardRefs.value[msg?.id]?.failSave?.();
+        $q.notify({
+          message: emptyResult.errorMessage,
+          color: "negative",
+          timeout: 2500
+        });
+        return emptyResult;
+      }
+
+      if (msg?.id) {
+        profileOverrideByMsgId.value = {
+          ...profileOverrideByMsgId.value,
+          [msg.id]: profile
+        };
+        profilePublishedByMsgId.add(msg.id);
+      }
+      currentHarnessProfile.value = profile;
+      if (msg) {
+        msg.positionProfile = profile;
+        if (result.version) msg.harnessProfileVersion = result.version;
+      }
+      profileCardRefs.value[msg?.id]?.completeSave?.(profile);
+      store.commit("triggerChatListRefresh");
+      return result;
+    } catch (e) {
+      console.warn(
+        "[任务流程] [ChatCard] updateHarnessProfile 异常:",
+        summarizeErrorForLog(e)
+      );
+      profileCardRefs.value[msg?.id]?.failSave?.();
       $q.notify({
-        message: resp?.errorMessage || "职位画像保存失败，请稍后重试",
+        message: "职位画像保存失败，请稍后重试",
         color: "negative",
         timeout: 2500
       });
-      return false;
-    }
-    if (msg?.id) {
-      const profile = {
-        structured: Array.isArray(payload.structured) ? payload.structured : [],
-        tagContent: Array.isArray(payload.tagContent) ? payload.tagContent : []
-      };
-      profileOverrideByMsgId.value = {
-        ...profileOverrideByMsgId.value,
-        [msg.id]: profile
+      return {
+        ok: false,
+        errorCode: e?.code || "PROFILE_SAVE_ERROR",
+        errorMessage: e?.message || "职位画像保存失败，请稍后重试"
       };
     }
-    store.commit("triggerChatListRefresh");
-    return true;
-  } catch (e) {
-    console.warn("[任务流程] [ChatCard] updateHarnessProfile 异常:", e?.message || e);
-    $q.notify({ message: "职位画像保存失败，请稍后重试", color: "negative", timeout: 2500 });
-    return false;
+  })();
+
+  profileSaveByMsgId.set(saveKey, saveTask);
+  try {
+    return await saveTask;
+  } finally {
+    profileSaveByMsgId.delete(saveKey);
   }
+}
+
+async function handleProfileSave(msg, payload) {
+  await persistProfile(msg, payload);
 }
 
 /**
@@ -1506,10 +1587,19 @@ async function prepareProfileForSearch(msg) {
   let profileReady = true;
   try {
     const profileCard = msg?.id ? profileCardRefs.value[msg.id] : null;
+    const pendingSave = msg?.id ? profileSaveByMsgId.get(msg.id) : null;
+    if (pendingSave) {
+      const pendingResult = await pendingSave;
+      if (!pendingResult.ok) {
+        profileReady = false;
+        return;
+      }
+    }
     if (profileCard) {
       const dirty = profileCard.isDirty?.() === true;
       const afterUserText = isProfileCardAfterUserText(msg);
-      const needsProfileSave = dirty || afterUserText;
+      const needsProfileSave =
+        dirty || (afterUserText && !profilePublishedByMsgId.has(msg?.id));
       if (profileCard.isEditing || needsProfileSave) {
         const editedPayload = profileCard.flushEdit();
         if (!editedPayload) {
@@ -1521,15 +1611,23 @@ async function prepareProfileForSearch(msg) {
           });
           return;
         }
-        if (needsProfileSave && !(await persistProfile(msg, editedPayload))) {
-          profileReady = false;
-          return;
+        if (needsProfileSave) {
+          const saveResult = await persistProfile(msg, editedPayload);
+          if (!saveResult.ok) {
+            profileReady = false;
+            return;
+          }
+        } else if (profileCard.isEditing) {
+          profileCard.completeSave?.(resolveCardProfile(msg));
         }
       }
     }
   } catch (e) {
     profileReady = false;
-    console.warn("[任务流程] [ChatCard] 搜索前置画像保存异常:", e?.message || e);
+    console.warn(
+      "[任务流程] [ChatCard] 搜索前置画像保存异常:",
+      summarizeErrorForLog(e)
+    );
     $q.notify({ message: "职位画像保存失败，请稍后重试", color: "negative", timeout: 2500 });
   } finally {
     if (!profileReady) unlockActionPanel(msg);
@@ -1624,7 +1722,7 @@ const handleSearch = async (msg) => {
   if (props.expanded) {
     toggleExpand();
   }
-  console.log("[任务流程] chatID:", currentChatId.value);
+  console.log("[任务流程] chatID:", maskLogIdentifier(currentChatId.value));
   //刷新搜索条件并搜索
   jobSearchFilterRef.value && jobSearchFilterRef.value.refreshAndSearchFN(currentChatId.value);
 };
@@ -1919,7 +2017,7 @@ watch(
           internalMessages.value = internalMessages.value.filter((m) => m.id !== pendingMsgId);
           anyBound = true; // 视为已处理，循环结束后清掉 pending 记录
           console.log(
-            `[任务流程] [ChatCard] 占位卡片丢弃（新任务该渠道已完成/不存在）taskId=${newTask.taskId} kind=${
+            `[任务流程] [ChatCard] 占位卡片丢弃（新任务该渠道已完成/不存在）taskId=${maskLogIdentifier(newTask.taskId)} kind=${
               entry.kind || "all"
             }`
           );
@@ -1930,7 +2028,7 @@ watch(
           anySkipped = true;
           console.log(
             `[任务流程] [ChatCard] 占位卡片跳过绑定旧任务 taskId=${
-              newTask.taskId
+              maskLogIdentifier(newTask.taskId)
             }（createdAt=${newTaskCreatedAt} < placeholder=${placeholderCreatedAt}）kind=${
               entry.kind || "all"
             }`
@@ -2116,14 +2214,14 @@ function ensureTaskStatusCardForCurrentChat(force = false) {
   const isRecent = createdAt > 0 && Date.now() - createdAt < FIFTEEN_MIN_MS;
   if (!isRecent && !inBackendQueue) {
     console.log(
-      "[任务流程]", `[ChatCard] 跳过任务回放（疑似僵尸）: taskId=${latestTask.taskId} status=${latestTask.taskStatus}` +
+      "[任务流程]", `[ChatCard] 跳过任务回放（疑似僵尸）: taskId=${maskLogIdentifier(latestTask.taskId)} status=${latestTask.taskStatus}` +
         ` createdAt=${new Date(createdAt).toLocaleString()} inBackendQueue=${inBackendQueue}`
     );
     return;
   }
   if (!isRecent && inBackendQueue) {
     console.log(
-      `[任务流程] [ChatCard] 任务超 15min 但在后端 queue 中（活的）→ 仍然回放: taskId=${latestTask.taskId} status=${latestTask.taskStatus}`
+      `[任务流程] [ChatCard] 任务超 15min 但在后端 queue 中（活的）→ 仍然回放: taskId=${maskLogIdentifier(latestTask.taskId)} status=${latestTask.taskStatus}`
     );
   }
 
@@ -2188,7 +2286,9 @@ function ensureTaskStatusCardForCurrentChat(force = false) {
  * 当前临时占位为日志 + 简单转发；后续接实际业务（切 results 视图 / 清空重搜 / 增量搜索）。
  */
 function onTaskCardViewResult(msg, payload) {
-  console.log("[任务流程] [ChatCard] task_completion_card action=view-result", { msg, payload });
+  console.log("[任务流程] [ChatCard] task_completion_card action=view-result", {
+    taskId: maskLogIdentifier(payload?.cardData?.taskId)
+  });
   // payload.cardData 来自 TaskCompletionCard 从模板根 div 提取的 data-* 集合，
   // 含 taskId / taskChannelId / searchConditionId / chatId / resultSetId 等
   // → 透传给 IndexPage 让它调 /search/resultSet/query 拉任务级结果集
@@ -2338,10 +2438,10 @@ async function _retriggerTaskFromCard(taskType, msg, payload) {
   // 从原任务复原 matchedBossJobId / resumeCount（store 里查得到的话）
   const params = _extractRetrySearchParamsFromOriginalTask(cardData.taskId) || {};
   console.log("[任务流程] [ChatCard] 结果卡片恢复原任务职位", {
-    originalTaskId: cardData.taskId,
-    positionId: params.positionId || null,
-    matchedBossJobId: params.matchedBossJobId || null,
-    matchedBossJobName: params.matchedBossJobName || null
+    originalTaskId: maskLogIdentifier(cardData.taskId),
+    positionId: maskLogIdentifier(params.positionId),
+    matchedBossJobId: maskLogIdentifier(params.matchedBossJobId),
+    hasMatchedBossJobName: !!params.matchedBossJobName
   });
 
   // ★ selectedModules 以完成卡的渠道属性为权威来源（data-search-task-channel-id /
@@ -2391,6 +2491,7 @@ async function _retriggerTaskFromCard(taskType, msg, payload) {
       matchedBossJobId: params.matchedBossJobId,
       matchedBossJobName: params.matchedBossJobName,
       positionId: params.positionId,
+      headcountId: params.positionId,
       searchConditionId: params.searchConditionId,
       bossFilters: params.bossFilters,
       initialResumeCount: _initialResume,
@@ -2478,15 +2579,24 @@ function _emitRetryAggregateSearch({
 }
 
 async function onTaskCardClearAndRestart(msg, payload) {
-  console.log("[任务流程] [ChatCard] task_completion_card action=clear-and-restart", { msg, payload });
+  console.log(
+    "[任务流程] [ChatCard] task_completion_card action=clear-and-restart",
+    { taskId: maskLogIdentifier(payload?.cardData?.taskId) }
+  );
   await _retriggerTaskFromCard("RESTART", msg, payload);
 }
 async function onTaskCardKeepAndIncrement(msg, payload) {
-  console.log("[任务流程] [ChatCard] task_completion_card action=keep-and-increment", { msg, payload });
+  console.log(
+    "[任务流程] [ChatCard] task_completion_card action=keep-and-increment",
+    { taskId: maskLogIdentifier(payload?.cardData?.taskId) }
+  );
   await _retriggerTaskFromCard("CONTINUE", msg, payload);
 }
 function onTaskCardUnknownAction(msg, payload) {
-  console.warn("[任务流程] [ChatCard] task_completion_card 未知 action", { msg, payload });
+  console.warn("[任务流程] [ChatCard] task_completion_card 未知 action", {
+    actionCode: payload?.actionCode || "",
+    taskId: maskLogIdentifier(payload?.cardData?.taskId)
+  });
 }
 
 /**
@@ -2510,7 +2620,13 @@ async function onAiPanelRetry(msg, taskType, panelState) {
     unlockActionPanel(msg);
     return;
   }
-  console.log("[任务流程] [ChatCard] AIProfile retry", { taskType, originalTaskId, panelState });
+  console.log("[任务流程] [ChatCard] AIProfile retry", {
+    taskType,
+    originalTaskId: maskLogIdentifier(originalTaskId),
+    matchedBossJobId: maskLogIdentifier(panelState?.matchedBossJobId),
+    resumeCount: panelState?.resumeCount ?? null,
+    hasBossFilters: !!panelState?.bossFilters
+  });
 
   if (props.embedded) {
     if (_isAggregateClickDebounced(chatIdForSearch, taskType)) {
@@ -2559,6 +2675,10 @@ async function onRetryConfigStart(msg, payload) {
   const matchedBossJobName =
     payload?.matchedBossJobName || cd.matchedBossJobName || null;
   const bossFilters = payload?.bossFilters || cd.bossFilters || null;
+  const headcountId = payload?.headcountId || cd.headcountId || cd.positionId || null;
+  const channelCode = payload?.channelCode || "BOSS";
+  const externalJobId = payload?.externalJobId || String(matchedBossJobId || "");
+  const requestId = payload?.requestId || null;
   const taskType = cd.configType;
   const chatIdForSearch = cd.chatId;
 
@@ -2568,9 +2688,9 @@ async function onRetryConfigStart(msg, payload) {
     taskType,
     resumeCount,
     targetCount,
-    matchedBossJobId,
-    matchedBossJobName,
-    originalTaskId: cd.originalTaskId
+    matchedBossJobId: maskLogIdentifier(matchedBossJobId),
+    hasMatchedBossJobName: !!matchedBossJobName,
+    originalTaskId: maskLogIdentifier(cd.originalTaskId)
   });
 
   if (_isAggregateClickDebounced(chatIdForSearch, taskType)) return;
@@ -2597,6 +2717,10 @@ async function onRetryConfigStart(msg, payload) {
       matchedBossJobId,
       matchedBossJobName,
       positionId: cd.positionId,
+      headcountId,
+      channelCode,
+      externalJobId,
+      requestId,
       resumeCount,
       targetCount,
       bossFilters
@@ -2744,7 +2868,7 @@ const endDrag = () => {
       })
     );
   } catch (e) {
-    console.error("无法保存聊天卡片位置:", e);
+    console.error("无法保存聊天卡片位置:", summarizeErrorForLog(e));
   }
 };
 
@@ -2966,7 +3090,9 @@ function invalidateHistoryRequests() {
  */
 function mapHistoryMessage(msg, chatIdToUse) {
   if (isTaskChannelProgressCardJson(msg.content)) {
-    console.log(`[ChatCard] 跳过 TASK_CHANNEL_PROGRESS_CARD JSON 历史消息 id=${msg.id}`);
+    console.log(
+      `[ChatCard] 跳过 TASK_CHANNEL_PROGRESS_CARD JSON 历史消息 id=${maskLogIdentifier(msg.id)}`
+    );
     return null;
   }
   const isUser = msg.role === "user";
@@ -3007,6 +3133,8 @@ const loadHistory = async () => {
   const reqVer = ++historyReqVersion.value;
   currentHarnessProfile.value = null;
   profileOverrideByMsgId.value = {};
+  profilePublishedByMsgId.clear();
+  profileSaveByMsgId.clear();
 
   loading.value = true;
   try {
@@ -3053,7 +3181,7 @@ const loadHistory = async () => {
     // 触发历史加载完成事件
     emit("load-history-complete", data);
   } catch (e) {
-    console.error("加载历史消息失败:", e);
+    console.error("加载历史消息失败:", summarizeErrorForLog(e));
     $q.notify({
       message: "加载历史消息失败",
       color: "negative",
@@ -3138,7 +3266,7 @@ const loadMoreHistory = async () => {
       total: data?.total ?? historyPagination.value.total
     };
   } catch (e) {
-    console.error("加载更多历史消息失败:", e);
+    console.error("加载更多历史消息失败:", summarizeErrorForLog(e));
     $q.notify({
       message: "加载更多历史消息失败",
       color: "negative",
@@ -3199,7 +3327,11 @@ const addMessage = (message) => {
 
 // 修改消息处理函数
 const setMsgContainer = (msg) => {
-  console.log("处理消息:", msg);
+  console.log("处理流式消息", {
+    messageId: maskLogIdentifier(msg?.id),
+    chatId: maskLogIdentifier(msg?.chatId),
+    hasContent: !!msg?.choices?.[0]?.delta?.content
+  });
   const content = msg.choices?.[0]?.delta?.content;
 
   const profileFields = ["positionProfile", "harnessPositionProfile", "profile"];
@@ -3253,7 +3385,7 @@ const setMsgContainer = (msg) => {
   }
 
   if (content) {
-    console.log("处理内容:", content);
+    console.log("处理流式内容", { contentLength: content.length });
 
     if (content === "[DONE]") {
       console.log("聊天结束", content);
@@ -3261,10 +3393,12 @@ const setMsgContainer = (msg) => {
       return;
     }
 
-    console.log("当前内部消息列表:", messages);
+    console.log("当前内部消息数量", { count: messages.length });
 
     if (foundObject) {
-      console.log("找到现有消息，更新内容:", foundObject);
+      console.log("更新现有流式消息", {
+        messageId: maskLogIdentifier(foundObject.id)
+      });
       // 更新已存在消息的内容
       foundObject.content = foundObject.content + content;
       // 这两个字段可能在后续 chunk 才带过来（首个 chunk 没有）→ 补齐，保证卡片能切按钮
@@ -3292,11 +3426,14 @@ const setMsgContainer = (msg) => {
       chatTemplate.time = new Date().toLocaleTimeString();
       updateMessageMetadata(chatTemplate);
 
-      console.log("创建的新消息:", chatTemplate);
+      console.log("创建流式消息", {
+        messageId: maskLogIdentifier(chatTemplate.id),
+        chatId: maskLogIdentifier(chatTemplate.chatId)
+      });
 
       // 如果收到服务端返回的 chatId，更新状态
       if (msg.chatId && !currentChatId.value) {
-        console.log("更新chatId:", msg.chatId);
+        console.log("更新chatId:", maskLogIdentifier(msg.chatId));
         currentChatId.value = msg.chatId;
         // 更新 vuex 中的 activeChatId
         store.commit("SET_ACTIVE_CHAT_ID", msg.chatId);
@@ -3314,7 +3451,9 @@ const setMsgContainer = (msg) => {
       scrollChatToBottom();
     });
   } else if (!hasProfile) {
-    console.log("消息没有内容:", msg);
+    console.log("流式消息没有正文或画像", {
+      messageId: maskLogIdentifier(msg?.id)
+    });
   }
 };
 
@@ -3343,10 +3482,14 @@ const addErrorResponse = (userContent, error) => {
       timestamp: new Date().toISOString(),
       userContent: userContent
     };
-    console.error("发送错误信息到服务器:", errorData);
+    console.error("发送错误信息到服务器:", {
+      type: errorData.type,
+      timestamp: errorData.timestamp,
+      hasUserContent: !!errorData.userContent
+    });
     // 这里可以添加向服务器报告错误的代码
   } catch (e) {
-    console.error("报告错误失败:", e);
+    console.error("报告错误失败:", summarizeErrorForLog(e));
   }
 };
 
@@ -3366,7 +3509,11 @@ const sendChatMessage = async (msg) => {
   }
 
   const messageText = resolveChatMessageText(msg, chatMessage.value);
-  console.log("发送聊天消息", messageText, sending.value, isComposing.value);
+  console.log("发送聊天消息", {
+    contentLength: messageText.length,
+    sending: sending.value,
+    composing: isComposing.value
+  });
 
   if (messageText === "") return;
   if (sending.value) return;
@@ -3399,7 +3546,10 @@ const sendChatMessage = async (msg) => {
     userMessage.time = new Date().toLocaleTimeString();
     userMessage.chatId = currentChatId.value || props.chatId || "";
 
-    console.log("准备发送用户消息:", userMessage);
+    console.log("准备发送用户消息", {
+      chatId: maskLogIdentifier(userMessage.chatId),
+      contentLength: userMessage.content.length
+    });
 
     // 将用户消息添加到聊天列表
     addMessage(userMessage);
@@ -3422,7 +3572,12 @@ const sendChatMessage = async (msg) => {
         prompt: messageText
       };
 
-      console.log("准备发送AI请求:", aiRequestMsg);
+      console.log("准备发送AI请求", {
+        chatId: maskLogIdentifier(aiRequestMsg.chatId),
+        userId: maskLogIdentifier(aiRequestMsg.userId),
+        searchConditionId: maskLogIdentifier(aiRequestMsg.searchConditionId),
+        promptLength: aiRequestMsg.prompt.length
+      });
 
       // 发送 AI 请求
       fetchStream(
@@ -3434,11 +3589,14 @@ const sendChatMessage = async (msg) => {
             if (!jsonString) return;
 
             const msg = JSON.parse(jsonString);
-            console.log("收到流式响应:", msg);
+            console.log("收到流式响应", {
+              messageId: maskLogIdentifier(msg?.id),
+              frameBytes: jsonString.length
+            });
             setMsgContainer(msg);
           } catch (error) {
             chatFluxStatus.value = false;
-            console.error("消息解析错误:", error, message);
+            console.error("消息解析错误:", summarizeErrorForLog(error));
             addErrorResponse(messageText, error);
           }
           nextTick(() => {
@@ -3447,7 +3605,7 @@ const sendChatMessage = async (msg) => {
         },
         (error) => {
           chatFluxStatus.value = false;
-          console.error("Stream error:", error);
+          console.error("Stream error:", summarizeErrorForLog(error));
           $q.notify({
             message: "发送失败: " + (error?.message || "网络错误"),
             color: "negative",
@@ -3464,13 +3622,13 @@ const sendChatMessage = async (msg) => {
         abortController.value // 传入 AbortController
       );
     } catch (streamError) {
-      console.error("流式响应出错:", streamError);
+      console.error("流式响应出错:", summarizeErrorForLog(streamError));
       chatFluxStatus.value = false;
       // 添加错误回应
       addErrorResponse(messageText, streamError);
     }
   } catch (e) {
-    console.error("发送消息失败:", e);
+    console.error("发送消息失败:", summarizeErrorForLog(e));
     $q.notify({
       message: "发送失败",
       color: "negative",
@@ -3514,7 +3672,7 @@ watch(
 watch(
   () => props.messages,
   (newMessages) => {
-    console.log("父组件消息列表更新:", newMessages);
+    console.log("父组件消息列表更新", { count: newMessages?.length || 0 });
 
     // 如果内部消息为空且父组件提供了消息，则使用父组件的消息
     if (internalMessages.value.length === 0 && newMessages.length > 0) {
@@ -3568,7 +3726,9 @@ watch(
     }
     const msgId = evt.message.id;
     if (msgId && pushedServerMsgIds.value.has(msgId)) {
-      console.log(`[ChatCard] server msg ${msgId} 已经 push 过，跳过去重`);
+      console.log(
+        `[ChatCard] server msg ${maskLogIdentifier(msgId)} 已经 push 过，跳过去重`
+      );
       return;
     }
     if (msgId) pushedServerMsgIds.value.add(msgId);
@@ -3580,7 +3740,9 @@ watch(
     // 旧版后端的"任务进度卡片 JSON"消息直接过滤掉，不渲染
     // （任务进度由 TaskStatusCard 通过 store reactive 实时绘制）
     if (isTaskChannelProgressCardJson(content)) {
-      console.log(`[ChatCard] 跳过 TASK_CHANNEL_PROGRESS_CARD JSON SSE 消息 id=${msgId}`);
+      console.log(
+        `[ChatCard] 跳过 TASK_CHANNEL_PROGRESS_CARD JSON SSE 消息 id=${maskLogIdentifier(msgId)}`
+      );
       return;
     }
 
@@ -3611,7 +3773,7 @@ watch(
       }
     });
     console.log(
-      `[ChatCard] 已渲染 server-pushed 消息 type=${wireMessage.messageType} chatId=${evt.chatId}`
+      `[ChatCard] 已渲染 server-pushed 消息 type=${wireMessage.messageType} chatId=${maskLogIdentifier(evt.chatId)}`
     );
   },
   { deep: false }
@@ -3623,7 +3785,7 @@ onMounted(() => {
     visible: props.visible,
     expanded: props.expanded,
     enableStream: props.enableStream,
-    chatId: props.chatId || currentChatId.value
+    chatId: maskLogIdentifier(props.chatId || currentChatId.value)
   });
 
   // 尝试从本地存储恢复位置（可选）
@@ -3635,7 +3797,7 @@ onMounted(() => {
       offsetY.value = position.y;
     }
   } catch (e) {
-    console.error("无法恢复聊天卡片位置:", e);
+    console.error("无法恢复聊天卡片位置:", summarizeErrorForLog(e));
   }
 
   // 如果父组件传入了消息，则复制到内部消息列表
@@ -3670,7 +3832,11 @@ onMounted(() => {
 
 // 插入消息到输入框的方法
 const insertMessageToInput = async (msg) => {
-  console.log("接收到外部消息，准备插入到输入框:", msg);
+  console.log("接收到外部消息，准备插入到输入框", {
+    messageId: maskLogIdentifier(msg?.id),
+    chatId: maskLogIdentifier(msg?.chatId),
+    contentLength: String(msg?.content || "").length
+  });
 
   // 确保聊天框是最大状态
   if (!props.expanded) {

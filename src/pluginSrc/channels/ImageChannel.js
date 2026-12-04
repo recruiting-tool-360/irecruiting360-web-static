@@ -1,6 +1,7 @@
 import { pluginEnableImageCapture } from "src/pluginSrc/config/PluginRequestManager";
 import {i360Request} from "src/pluginSrc/util/BasePluginManager";
 import html2canvas from 'html2canvas';
+import { summarizeErrorForLog } from 'src/util/logRedaction';
 
 export const enableImageCapture = async (urls) => {
   const channelsMap = urls.reduce((channels, item) => {
@@ -30,7 +31,9 @@ export const enableImageCapture = async (urls) => {
         }
       }
 
-      console.log("获取data", data);
+      console.log("简历图片转换结果摘要", {
+        resultCount: Object.keys(data).length
+      });
       
       resolve(data);
     } catch (error) {
@@ -64,7 +67,7 @@ export async function mergeBase64ToFile(base64Array, fileName, mimeType = 'image
       return await mergeImagesVertically(base64Array, fileName, mimeType)
    
   } catch (error) {
-      console.error('合并 base64 失败:', error);
+      console.error('合并 base64 失败:', summarizeErrorForLog(error));
       throw error;
   }
 }
@@ -89,7 +92,7 @@ function base64ToBlob(base64) {
       // 创建 Blob
       return new Blob([ab], { type: mimeString });
   } catch (error) {
-      console.error('base64 转换失败:', error);
+      console.error('base64 转换失败:', summarizeErrorForLog(error));
       throw error;
   }
 }
@@ -318,7 +321,10 @@ export const htmlToImageBase64 = async (htmlString, options = {}) => {
     return JSON.stringify(base64List);
     
   } catch (error) {
-    console.error('html2canvas分片处理失败:', error);
+    console.error(
+      'html2canvas分片处理失败:',
+      summarizeErrorForLog(error)
+    );
     
     // fallback到HTML base64
     const htmlBase64 = btoa(unescape(encodeURIComponent(htmlString)));

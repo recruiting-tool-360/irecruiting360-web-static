@@ -25,6 +25,11 @@
  * 详见 docs/client-launcher-flow.md
  */
 
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
+
 const SS_KEY_INIT = 'ikuaizhao:initPayload';
 
 /**
@@ -208,7 +213,7 @@ export function createElectronMessengerShim() {
         try {
           await tabs?.goBack?.('home');
         } catch (e) {
-          console.warn('[electronShim] iframe-back failed:', e);
+          console.warn('[electronShim] iframe-back failed:', summarizeErrorForLog(e));
         }
         return { data: null };
 
@@ -237,11 +242,11 @@ export function createElectronMessengerShim() {
         console.info('[IHR Action][electronShim] request:received', {
           action: action || '',
           resumeCount: Array.isArray(data?.resumeFile) ? data.resumeFile.length : 0,
-          positionId: data?.positionId || '',
+          positionId: maskLogIdentifier(data?.positionId),
           directFileId: data?.directFileId === true,
           talentPoolIds: data?.talentPoolIds || [],
           resumeItems: (data?.resumeFile || []).map((item) => ({
-            id: item?.id,
+            id: maskLogIdentifier(item?.id),
             channel: item?.channel,
             hasFile: !!item?.file,
             hasFileId: !!item?.fileId,
@@ -282,12 +287,15 @@ export function createElectronMessengerShim() {
           // 未登录 i 人事工作台 / 会话失效 → 弹"i 人事账号授权"对话框
           // 用户点弹框里"登录账号"按钮 → 走系统浏览器打开 manage 登录页
           // （MainLayout 渲染 IhrAuthModal，订阅 store.getters.getIhrAuthModalVisible）
-          if (result?.errorCode === 'NOT_LOGGED_IN') {
+          if (['NOT_LOGGED_IN', 'AUTH_EXPIRED'].includes(result?.errorCode)) {
             console.warn('[electronShim] manage not logged in, showing auth modal');
             try {
               showIhrAuthModal();
             } catch (e) {
-              console.warn('[electronShim] showIhrAuthModal failed:', e);
+              console.warn(
+                '[electronShim] showIhrAuthModal failed:',
+                summarizeErrorForLog(e)
+              );
             }
             return { data: result };
           }
@@ -315,7 +323,10 @@ export function createElectronMessengerShim() {
           }
           return { data: result };
         } catch (e) {
-          console.error('[electronShim] resumeList failed:', e);
+          console.error(
+            '[electronShim] resumeList failed:',
+            summarizeErrorForLog(e)
+          );
           return { data: { code: -1, message: String(e?.message || e) } };
         }
       }

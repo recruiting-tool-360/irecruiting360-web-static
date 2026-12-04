@@ -30,7 +30,7 @@ export interface RecruitBridge {
   openSiteWindow(
     channel: string,
     url: string,
-    opts?: { bossMode?: 'main' | 'detail' }
+    opts?: { bossMode?: 'main' | 'detail'; background?: boolean }
   ): Promise<{ success: boolean; message?: string; tabId?: string }>
 
   getCapturedHeaders(storageKey: string): Promise<CapturedHeaders | null>
@@ -50,7 +50,8 @@ export interface RecruitBridge {
 
 /**
  * BOSS 常驻登录态监视 bridge（main 进程 bossLoginWatcher.ts）。
- * 常驻隐藏窗口加载 BOSS「我的职位列表」页，用导航 URL 判定登录态 + 静默抓职位列表数据。
+ * 常驻隐藏窗口加载 BOSS「我的职位列表」页，只用导航 URL 判定登录态。
+ * 快照采集仅由设置页手动触发，不通过本 bridge 自动启动。
  */
 export interface BossWatcherBridge {
   /** 启动常驻监视（幂等） */
@@ -62,19 +63,18 @@ export interface BossWatcherBridge {
    * @returns 取消订阅函数
    */
   onLoginStatus(callback: (data: { login: boolean; reason?: string }) => void): () => void
-  /**
-   * 监听常驻页抓到的「我的职位列表」数据更新（body 为接口原始 JSON）
-   * @returns 取消订阅函数
-   */
-  onJobList(
-    callback: (data: { ok: boolean; status?: number; url?: string; body?: unknown }) => void
-  ): () => void
 }
 
 /** 客户端窗口级事件（区别于网页 window 事件） */
 export interface AppWindowBridge {
   /** 监听客户端主窗口获得焦点（app 回到前台）。返回取消订阅函数 */
   onFocus(callback: () => void): () => void
+}
+
+/** 客户端正常退出前的 SPA 会话关闭握手。 */
+export interface AppLifecycleBridge {
+  onBeforeQuit(callback: (data: { requestId: string }) => void): () => void
+  beforeQuitDone(requestId: string): void
 }
 
 /** Vue 根组件完成挂载后通知主进程，供主页白屏自愈逻辑判断启动成功。 */
@@ -149,8 +149,8 @@ export interface IhrApiResult<T = unknown> {
   message?: string
   data?: T
   httpStatus?: number
-  /** 'NOT_LOGGED_IN' 表示需要引导用户先登录 i 人事 manage 系统 */
-  errorCode?: 'NOT_LOGGED_IN' | 'NETWORK' | 'PARSE' | 'OTHER'
+  /** 'AUTH_EXPIRED' 表示招聘授权失效，需要终止任务并重新授权 */
+  errorCode?: 'NOT_LOGGED_IN' | 'AUTH_EXPIRED' | 'NETWORK' | 'PARSE' | 'OTHER'
 }
 
 export interface IhrManageAuthStatus {
@@ -173,6 +173,17 @@ export interface IhrAccessTokenStatus {
   /** 剩余有效时间（ms）；0 表示无 token 或已过期 */
   remainMs: number
   expired: boolean
+  /** 每次 accessToken 变化递增，用于忽略旧 token 的迟到失败事件 */
+  tokenGeneration: number
+}
+
+export interface IhrAuthExpiredEvent {
+  tokenGeneration: number
+  code?: number | string
+  message: string
+  httpStatus?: number
+  sourcePath: string
+  occurredAt: number
 }
 
 export interface CandidateFileInfo {
@@ -203,6 +214,8 @@ export interface IhrBridge {
   checkManageAuth(): Promise<IhrManageAuthStatus>
   /** 单独查询 accessToken 状态（不查 cookie） */
   getAccessTokenStatus(): Promise<IhrAccessTokenStatus>
+  /** 招聘授权在实际请求中被拒绝时触发；同一 tokenGeneration 只通知一次 */
+  onAuthExpired(callback: (event: IhrAuthExpiredEvent) => void): () => void
   /**
    * 引导用户登录 i 人事 manage 系统。
    * @param opts.useSystemBrowser true → shell.openExternal 走系统浏览器
@@ -428,8 +441,23 @@ export interface AutomationBridge {
     message?: string
     channelName?: string
     coverChannels?: string[]
-  }): Promise<{ ok: boolean }>
-  hideOverlay(): Promise<{ ok: boolean }>
+    ownerId?: string
+  }): Promise<{
+    ok: boolean
+    ready: boolean
+    ownerId: string
+    state: 'IDLE' | 'PREPARING' | 'VISIBLE' | 'CLOSING'
+    error?: string
+    ignored?: boolean
+  }>
+  hideOverlay(payload?: { ownerId?: string }): Promise<{
+    ok: boolean
+    ready: boolean
+    ownerId: string
+    state: 'IDLE' | 'PREPARING' | 'VISIBLE' | 'CLOSING'
+    error?: string
+    ignored?: boolean
+  }>
   isOverlayVisible(): Promise<boolean>
 
   /**
@@ -446,6 +474,7 @@ export interface AutomationBridge {
     requireVisible?: boolean
     hoverSelector?: string
     hoverWaitMs?: number
+    strictHitTest?: boolean
   }): Promise<{
     ok: boolean
     data?: {
@@ -454,6 +483,23 @@ export interface AutomationBridge {
       width: number
       height: number
       foundIn: string
+      elapsedMs: number
+    }
+    error?: { code: string; message: string }
+    logs: string[]
+  }>
+
+  /** 仅向 BOSS 固定回复输入框写入受控文本。 */
+  typeBossReplyMessage(opts: { tabId: string; text: string }): Promise<{
+    ok: boolean
+    data?: {
+      selector: string
+      textLength: number
+      inputMode?: 'hybridHumanize'
+      retryCount?: number
+      asciiKeyEventCount?: number
+      unicodeInsertCount?: number
+      correctionCount?: number
       elapsedMs: number
     }
     error?: { code: string; message: string }
@@ -711,6 +757,7 @@ declare global {
       recruitBridge: RecruitBridge
       bossWatcher: BossWatcherBridge
       appWindow: AppWindowBridge
+      appLifecycle: AppLifecycleBridge
       clientRecovery: ClientRecoveryBridge
       handover: HandoverBridge
       tabs: TabsBridge

@@ -16,6 +16,11 @@
 
 import { ipcMain, session, BrowserWindow, type Session, type WebContents } from 'electron'
 import { SITE_PARTITION, tabManager } from './TabManager'
+import {
+  sanitizeLogText,
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from './util/logRedaction'
 
 // =============== 配置：站点 → partition / header 抓取规则 / Origin 改写规则 ===============
 
@@ -396,7 +401,7 @@ async function hydrateOneSite(channelKey: string, partition: string): Promise<vo
     const hydrateUrl = SITE_HYDRATE_URLS[channelKey]
     if (!hydrateUrl) return
 
-    console.log(`[recruitBridge] hydrating ${channelKey} via ${hydrateUrl}`)
+    console.log(`[recruitBridge] hydrating ${channelKey} via ${sanitizeLogUrl(hydrateUrl)}`)
     hydratedChannels.add(channelKey)
 
     // 2. 开个后台窗口加载首页，让站点自家 JS 发 XHR 触发 header 抓取。
@@ -431,7 +436,10 @@ async function hydrateOneSite(channelKey: string, partition: string): Promise<vo
     win.webContents.setUserAgent(desktopChromeUserAgent)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     win.loadURL(hydrateUrl).catch((err) => {
-      console.error(`[recruitBridge] hydrate ${channelKey} loadURL error`, err)
+      console.error(
+        `[recruitBridge] hydrate ${channelKey} loadURL error`,
+        summarizeErrorForLog(err)
+      )
     })
 
     // 3. 给 5 秒让首屏 XHR 跑完，然后销毁
@@ -443,7 +451,10 @@ async function hydrateOneSite(channelKey: string, partition: string): Promise<vo
       }
     }, 5000)
   } catch (err) {
-    console.error(`[recruitBridge] hydrate ${channelKey} failed`, err)
+    console.error(
+      `[recruitBridge] hydrate ${channelKey} failed`,
+      summarizeErrorForLog(err)
+    )
   }
 }
 
@@ -548,7 +559,10 @@ async function fetchViaSession(
     return { success: resp.ok, status: resp.status, data }
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)
-    console.error('[任务流程] [recruitBridge] fetchViaSession error', message)
+    console.error(
+      '[任务流程] [recruitBridge] fetchViaSession error',
+      sanitizeLogText(message)
+    )
     return { success: false, message }
   }
 }
@@ -630,12 +644,14 @@ export function registerRecruitBridgeIpc(): void {
 
   // universalRequest
   ipcMain.handle('recruit:universalRequest', async (_e, req: UniversalRequestArgs) => {
-    console.log(`[任务流程] [recruitBridge] universalRequest ${req.method ?? 'POST'} ${req.url}`)
+    console.log(
+      `[任务流程] [recruitBridge] universalRequest ${req.method ?? 'POST'} ${sanitizeLogUrl(req.url)}`
+    )
     const result = await universalRequest(req)
     console.log(
       '[任务流程]',
       `[recruitBridge] universalRequest result success=${result.success} status=${result.status ?? 'n/a'}` +
-        (result.message ? ` message=${result.message}` : '')
+        (result.message ? ` message=${sanitizeLogText(result.message)}` : '')
     )
     return result
   })
@@ -643,7 +659,12 @@ export function registerRecruitBridgeIpc(): void {
   // openSiteWindow（保留接口名以兼容 SPA；多标签架构下变成"开/激活招聘站 tab"）
   ipcMain.handle(
     'recruit:openSiteWindow',
-    async (_e, channel: string, url: string, opts?: { bossMode?: 'main' | 'detail' }) => {
+    async (
+      _e,
+      channel: string,
+      url: string,
+      opts?: { bossMode?: 'main' | 'detail'; background?: boolean }
+    ) => {
       if (typeof channel !== 'string' || typeof url !== 'string') {
         return { success: false, message: 'invalid params' }
       }
@@ -652,7 +673,10 @@ export function registerRecruitBridgeIpc(): void {
       }
       const bossMode =
         opts?.bossMode === 'detail' ? 'detail' : opts?.bossMode === 'main' ? 'main' : undefined
-      const tabId = tabManager.openOrActivateSiteTab(channel, url, { bossMode })
+      const tabId = tabManager.openOrActivateSiteTab(channel, url, {
+        bossMode,
+        background: opts?.background === true
+      })
       const wc = tabManager.getWebContentsById(tabId)
       // 站点 tab 加载完后过 2s 主动通知主页 SPA 刷新对应渠道登录态
       // （登录后 BOSS 自家 JS 会发一批 XHR，足够把 zp_token 抓到 HEADER_STORAGE）

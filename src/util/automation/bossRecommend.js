@@ -16,6 +16,7 @@
 
 import { runOnTab } from "src/util/automation/runScript";
 import { safeImport } from "src/util/safeDynamicImport";
+import { maskLogIdentifier } from "src/util/logRedaction";
 
 /**
  * 模块级 state：记录最近一次 runBossRecommend 锁定的 tabId。
@@ -64,7 +65,12 @@ import {
   scriptCode as bossRecommendVerifyScript,
   buildCtx as buildRecommendVerifyCtx
 } from "src/playwright/bossRecommendVerify";
-import { normalizeBossFilters, normalizeBossJobId } from "src/util/bossSearchFilters";
+import {
+  buildBossFilterLabels,
+  normalizeAiRecruitBossFilters,
+  normalizeBossFilters,
+  normalizeBossJobId
+} from "src/util/bossSearchFilters";
 // bossOpenFilterOnce 仅用于开发期"BOSS Playwright 冒烟测试"，**故意不在这里 import**：
 // 让 Vite 生产 build 能完全 tree-shake 掉调试入口（详见 ./bossRecommendDebug.js）。
 
@@ -439,7 +445,11 @@ export async function verifyBossRecommend(args) {
     timeoutMs: 20000,
     expectedHost: "zhipin.com"
   });
-  console.log("[任务流程] [bossRecommend.verify] script result:", res);
+  console.log("[任务流程] [bossRecommend.verify] script result", {
+    ok: res?.ok,
+    errorCode: res?.errorCode,
+    dataFields: res?.data && typeof res.data === "object" ? Object.keys(res.data).slice(0, 20) : []
+  });
   return {
     ok: res.ok,
     tabId: opened.tabId,
@@ -523,6 +533,8 @@ export async function runBossRecommend(args) {
     humanizeOpts = {},
     /** 首次选择职位后应用的 BOSS 推荐筛选；后续复用 tab 时不会重复应用。 */
     bossFilters,
+    /** AI 寻聘任务缺失筛选快照时按“全部不限”处理，不回退历史默认筛选。 */
+    aiRecruit = false,
     /**
      * 推荐渠道的 taskChannelId。传了就先拉「该渠道已保存简历 outId(=geekId)」集合，
      * 用于把**已入库**的牛人从候选池中排除，不再重复打开详情或收藏。
@@ -595,15 +607,10 @@ export async function runBossRecommend(args) {
   }
 
   const reuseExistingTab = Boolean(reuseTabId);
-  const normalizedBossFilters = normalizeBossFilters(bossFilters);
-  const bossFilterLabels = [
-    ["活跃度", normalizedBossFilters.activeness, ["不限", "刚刚活跃", "今日活跃", "3日内活跃", "本周活跃", "本月活跃"]],
-    ["近期没有看过", normalizedBossFilters.viewResume, ["不限", "近14天没有"]],
-    ["是否与同事交换简历", normalizedBossFilters.exchangeResume, ["不限", "近一个月没有"]]
-  ]
-    .filter(([, value]) => Number(value) !== 0)
-    .map(([name, value, labels]) => ({ name, value: labels[Number(value)] || "" }))
-    .filter((item) => item.value);
+  const normalizedBossFilters = aiRecruit
+    ? normalizeAiRecruitBossFilters(bossFilters)
+    : normalizeBossFilters(bossFilters);
+  const bossFilterLabels = buildBossFilterLabels(normalizedBossFilters);
   console.log("[任务流程] [bossRecommend] 筛选参数归一化:", {
     bossFilters: bossFilters || null,
     normalizedBossFilters,
@@ -791,7 +798,11 @@ export async function runBossRecommend(args) {
       timeoutMs: 20000,
       expectedHost: "zhipin.com"
     });
-    console.log("[任务流程] [bossRecommend] stopAfter=verify, script result:", res);
+    console.log("[任务流程] [bossRecommend] stopAfter=verify, script result", {
+      ok: res?.ok,
+      errorCode: res?.errorCode,
+      dataFields: res?.data && typeof res.data === "object" ? Object.keys(res.data).slice(0, 20) : []
+    });
     if (typeof onProgress === "function") onProgress("verified", res.data);
     return {
       ok: res.ok,
@@ -844,7 +855,11 @@ export async function runBossRecommend(args) {
         };
       }
       if (typeof onProgress === "function") onProgress("filtered", filterRes.data);
-      console.log("[任务流程] [bossRecommend] BOSS 筛选已确认:", filterRes.data);
+      console.log("[任务流程] [bossRecommend] BOSS 筛选已确认", {
+        geekCount: filterRes.data?.zpData?.geekList?.length ?? 0,
+        hasMore: filterRes.data?.zpData?.hasMore,
+        jobId: maskLogIdentifier(filterRes.data?.zpData?.encryptJobId || encryptJobId)
+      });
 
       // 筛选脚本已经拿到了点击“确定”后返回的列表，直接使用这份响应作为首屏。
       // 不能再按 selectJob 的 sinceTs 去等缓存，否则可能先取到选职位时的未筛选响应。

@@ -2,6 +2,7 @@ import {
   BOSS_ENTITLEMENT_REQUIRED,
   detectBossEntitlementDialog,
 } from "src/util/automation/bossEntitlementDialog";
+import { runBossRecommendClickWithVipMaskGuard } from "src/util/automation/bossRecommendMaskGuard";
 
 const FILTER_TRIGGER_SELECTOR =
   ".recommend-filter .filter-wrap, .recommend-filter .filter-label-wrap";
@@ -46,12 +47,14 @@ async function evalOnTab(tabId, code, awaitPromise = false) {
 }
 
 async function clickOnTab(tabId, selector) {
-  const result = await window.api.automation.clickOnTab({
-    tabId,
-    selector,
-    pressHoldMs: 70,
-    requireVisible: true,
-  });
+  const result = await runBossRecommendClickWithVipMaskGuard(tabId, () =>
+    window.api.automation.clickOnTab({
+      tabId,
+      selector,
+      pressHoldMs: 70,
+      requireVisible: true,
+    })
+  );
   if (!result?.ok) {
     throw new Error(
       `clickOnTab failed (${result?.error?.code || "UNKNOWN"}): ${

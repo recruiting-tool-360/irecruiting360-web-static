@@ -10,6 +10,7 @@ import BossData from "src/store/modules/BossData";
 import BossRecommendData from "src/store/modules/BossRecommendData";
 import PinnedJobs from "src/store/modules/PinnedJobs";
 import SearchTasks from "src/store/modules/SearchTasks";
+import AiRecruitClient from "src/store/modules/AiRecruitClient";
 // ViewingResults：查看历史 task 结果时按 taskId 隔离的渲染 store，
 // 跟 runtime ChannelConfig 完全解耦（详见模块顶部注释）
 import ViewingResults from "src/store/modules/ViewingResults";
@@ -23,7 +24,7 @@ const store = createStore({
   mutations: {},
   actions: {},
   modules: {
-    TestConfig,PluginConfig,ChatConfig,AiSerachConfig,ChannelConfig,UserConfig,chatList,SimilarResumeConfig,BossData,BossRecommendData,PinnedJobs,SearchTasks,ViewingResults
+    TestConfig,PluginConfig,ChatConfig,AiSerachConfig,ChannelConfig,UserConfig,chatList,SimilarResumeConfig,BossData,BossRecommendData,PinnedJobs,SearchTasks,ViewingResults,AiRecruitClient
   },
   plugins: [
     createPersistedState({
@@ -46,6 +47,7 @@ const store = createStore({
         "UserConfig.userInfo",
         "UserConfig.userColor",
         "UserConfig.userChannelConfig",
+        "UserConfig.lastRecruitCompanyId",
         // 上次成功 SSO 登录的 ssoConfig.userConfig 序列化字符串：
         // 客户端运行中收到 deep link 时判断 incoming 用户是否跟当前登录用户一致，
         // 一致则静默刷新职位，不一致则整页重走 /sso-login。详见 UserConfig.js 注释。
@@ -60,10 +62,20 @@ const store = createStore({
         "AiSerachConfig.lastSelectedModulesByChatId",
         "SimilarResumeConfig.cooldownStartTime",
         "SimilarResumeConfig.cooldownEndTime",
-        // BOSS 我的职位列表（隐藏窗口静默抓取）：跨会话保留，避免每次进主页都等
+        // BOSS 本地快照：跨会话保留标准化账号、职位和权益，避免每次进主页都等
         "BossData.jobList",
+        "BossData.jobsComplete",
         "BossData.totalSize",
         "BossData.lastFetchedAt",
+        "BossData.stageStatus",
+        "BossData.account",
+        "BossData.accountPrivileges",
+        "BossData.purchasedJobPrivileges",
+        "BossData.snapshotStatus",
+        "BossData.snapshotVersion",
+        "BossData.adapterVersion",
+        "BossData.extSchemaVersion",
+        "BossData.lastCollectedAt",
         // BOSS 推荐牛人列表（按 encryptJobId 分桶）：跨会话保留，进推荐 tab 立刻有数据
         "BossRecommendData.byJobId",
         "BossRecommendData.currentJobId",

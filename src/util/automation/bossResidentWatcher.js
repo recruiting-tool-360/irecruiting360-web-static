@@ -2,11 +2,11 @@
  * BOSS 常驻登录态监视（renderer 侧接线）
  *
  * 与 main 进程 `electron/src/main/bossLoginWatcher.ts` 配套：
- *   - main 开一个常驻隐藏窗口加载 BOSS「我的职位列表」页，用导航 URL 判定登录态，
- *     登录时静默抓职位列表数据。
+ *   - main 创建一个可见的 BOSS background 主签加载「我的职位列表」页，active 留在 i快招，
+ *     只读导航 URL 判定登录态。
  *   - 本模块负责：在客户端模式 + BOSS 渠道启用时启动它，并把 main 推回来的
- *     登录态 / 职位列表事件落到 Vuex（channelConf.BOSS.login / BossData），
- *     登录从「失效→已登录」时弹一个成功通知。
+ *     登录态落到 Vuex（channelConf.BOSS.login）。
+ *   - 本模块只维护 BOSS 登录态；快照由 AI 寻聘渠道同步流程在登录态有效后自动触发。
  *
  * 只在 Electron 客户端有效；浏览器模式直接 noop。
  */
@@ -63,9 +63,10 @@ export function startBossResidentWatcher(store) {
 
   const offLogin = window.api.bossWatcher.onLoginStatus((data) => {
     const login = !!(data && data.login);
-    // 同步到 channelConf（其它逻辑如 bindBossLoginListener / 渠道展示都读这个）
+    // 同步到 channelConf（渠道展示和任务前置检查都读这个）
     try {
       store.commit("changeChannelConfLogin", { key: "BOSS", value: login });
+      store.commit("setBossLoginStateKnown", true);
     } catch (e) {
       console.warn("[bossResidentWatcher] commit changeChannelConfLogin failed:", e?.message || e);
     }
@@ -128,6 +129,11 @@ export function setBossWatcherEnabled(store, enabled) {
       console.warn("[bossResidentWatcher] start failed:", e?.message || e);
     });
   } else {
+    try {
+      store.commit("setBossLoginStateKnown", false);
+    } catch (_e) {
+      /* ignore */
+    }
     void window.api.bossWatcher.stop?.().catch((e) => {
       console.warn("[bossResidentWatcher] stop failed:", e?.message || e);
     });

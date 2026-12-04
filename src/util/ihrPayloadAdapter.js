@@ -1,4 +1,12 @@
-import { queryEvaluationReport } from "src/api/jobList/JobListApi";
+import {
+  queryEvaluationReport,
+  queryReplyAttachmentEvaluationReport
+} from "src/api/jobList/JobListApi";
+import {
+  maskLogIdentifier,
+  redactSensitiveLogData,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 /**
  * 把 i 快招 H5 SPA 发出的 resumeList payload 转换成后端 noauth/addPools 或
@@ -115,7 +123,7 @@ function flattenTalentPools(tree) {
 async function callIhrBridge(ihrBridge, method, body, action) {
   console.info(`[IHR Action][ihrAdapter] ${action}:ipc-invoke`, {
     method,
-    body
+    body: redactSensitiveLogData(body)
   });
   if (typeof ihrBridge?.[method] !== "function") {
     console.error(`[IHR Action][ihrAdapter] ${action}:ipc-unavailable`, {
@@ -140,15 +148,14 @@ async function callIhrBridge(ihrBridge, method, body, action) {
       errorCode: result?.errorCode ?? "-",
       httpStatus: result?.httpStatus ?? "-",
       message: result?.message ?? "-",
-      data: result?.data ?? null
+      data: redactSensitiveLogData(result?.data)
     });
     return result;
   } catch (error) {
     console.error(`[IHR Action][ihrAdapter] ${action}:ipc-error`, {
       method,
       elapsedMs: Date.now() - startedAt,
-      message: error?.message || String(error),
-      stack: error?.stack || ""
+      error: summarizeErrorForLog(error)
     });
     throw error;
   }
@@ -217,10 +224,10 @@ async function fetchInitBestEffort(ihrBridge) {
   } catch (e) {
     console.warn(
       "[ihrAdapter] getSharedCandidateResume 异常（不写缓存，下次重试）",
-      e?.message || e
+      summarizeErrorForLog(e)
     );
     console.error("[IHR Action][ihrAdapter] init:error", {
-      message: e?.message || String(e)
+      error: summarizeErrorForLog(e)
     });
     return emptyFallback;
   }
@@ -284,10 +291,9 @@ async function buildResumeInfo(resumeFile, channelsMap, centralUpload, ihrBridge
   console.info("[IHR Action][ihrAdapter] resume-info:finished", {
     resumeCount: resumeInfo.length,
     items: resumeInfo.map((item) => ({
-      id: item.id,
+      id: maskLogIdentifier(item.id),
       channel: item.channel,
       hasFileId: !!item.fileId,
-      fileId: item.fileId,
       type: item.type
     }))
   });
@@ -508,9 +514,9 @@ async function runTalentPoolFlow(h5Payload, ihrBridge) {
     talentPoolIds = [init.talentPools[0].id];
     console.warn(
       "[ihrAdapter] H5 未传 talentPoolIds，自动用首个可用人才库:",
-      init.talentPools[0].label,
+      maskLogIdentifier(init.talentPools[0].label, 1, 1),
       "id=",
-      init.talentPools[0].id
+      maskLogIdentifier(init.talentPools[0].id)
     );
   } else {
     talentPoolIds = [PLACEHOLDER_TALENT_POOL_ID];
@@ -525,7 +531,10 @@ async function runTalentPoolFlow(h5Payload, ihrBridge) {
     talentPoolIds,
     resumeInfo
   };
-  console.log("[ihrAdapter] phase-1 addPools(去重) body:", phase1Body);
+  console.log("[ihrAdapter] phase-1 addPools(去重) request", {
+    resumeCount: resumeInfo.length,
+    talentPoolCount: talentPoolIds.length
+  });
   const p1 = await callIhrBridge(ihrBridge, "addPools", phase1Body, "talent-pool");
   if (!p1?.success) {
     console.warn("[ihrAdapter] phase-1 失败（HTTP/网关层），跳过 phase-2:", p1?.message);
@@ -575,7 +584,12 @@ async function runTalentPoolFlow(h5Payload, ihrBridge) {
     isMaybeResumeInfos: false,
     talentPoolIds: dedup.talentPoolIds || talentPoolIds
   };
-  console.log("[ihrAdapter] phase-2 addPools(确认导入) body:", phase2Body);
+  console.log("[ihrAdapter] phase-2 addPools(确认导入) request", {
+    newCount: phase2NewResumeInfos?.length || 0,
+    maybeCount: phase2Body.maybeResumeInfos?.length || 0,
+    repeatCount: phase2Body.repeatResumeInfos?.length || 0,
+    talentPoolCount: phase2Body.talentPoolIds?.length || 0
+  });
   return callIhrBridge(ihrBridge, "addPools", phase2Body, "talent-pool");
 }
 
@@ -586,7 +600,7 @@ async function runTalentPoolFlow(h5Payload, ihrBridge) {
 async function runAssignPositionFlow(h5Payload, ihrBridge) {
   const headcountId = h5Payload?.positionId;
   console.info("[IHR Action][ihrAdapter] assign-position:flow-start", {
-    headcountId: headcountId || ""
+    headcountId: maskLogIdentifier(headcountId)
   });
   if (!headcountId) {
     console.error("[IHR Action][ihrAdapter] assign-position:blocked", {
@@ -611,20 +625,24 @@ async function runAssignPositionFlow(h5Payload, ihrBridge) {
     headcountId,
     resumeInfo
   };
-  console.info(
-    "[IHR Action][ihrAdapter] assign-position:phase-1:request",
-    phase1Body
-  );
+  console.info("[IHR Action][ihrAdapter] assign-position:phase-1:request", {
+    headcountId: maskLogIdentifier(headcountId),
+    resumeCount: resumeInfo.length
+  });
   const p1 = await callIhrBridge(
     ihrBridge,
     "assignPositions",
     phase1Body,
     "assign-position"
   );
-  console.info(
-    "[IHR Action][ihrAdapter] assign-position:phase-1:response",
-    p1
-  );
+  console.info("[IHR Action][ihrAdapter] assign-position:phase-1:response", {
+    success: p1?.success === true,
+    code: p1?.code ?? "-",
+    errorCode: p1?.errorCode ?? "-",
+    newCount: p1?.data?.newResumeInfos?.length || 0,
+    maybeCount: p1?.data?.maybeResumeInfos?.length || 0,
+    repeatCount: p1?.data?.repeatResumeInfos?.length || 0
+  });
   if (!p1?.success) return p1;
   const dedup = p1.data || {};
   // ⚠️ 同 talent-pool：原项目只判 code===0，不看 dedup.success（phase-1 后它一定是 false）。
@@ -652,8 +670,8 @@ async function runAssignPositionFlow(h5Payload, ihrBridge) {
   } catch (error) {
     console.warn("[IHR Action][ihrAdapter] assign-position:report:blocked", {
       code: error?.code || "OTHER",
-      message: error?.message || String(error),
-      taskResumeId: error?.taskResumeId || ""
+      message: summarizeErrorForLog(error)?.message || "",
+      taskResumeId: maskLogIdentifier(error?.taskResumeId)
     });
     return {
       success: false,
@@ -672,21 +690,226 @@ async function runAssignPositionFlow(h5Payload, ihrBridge) {
     maybeResumeInfos: enriched.maybeResumeInfos,
     repeatResumeInfos: enriched.repeatResumeInfos
   };
-  console.info(
-    "[IHR Action][ihrAdapter] assign-position:phase-2:request",
-    phase2Body
-  );
+  console.info("[IHR Action][ihrAdapter] assign-position:phase-2:request", {
+    headcountId: maskLogIdentifier(phase2Body.headcountId),
+    newCount: phase2Body.newResumeInfos?.length || 0,
+    maybeCount: phase2Body.maybeResumeInfos?.length || 0,
+    repeatCount: phase2Body.repeatResumeInfos?.length || 0
+  });
   const p2 = await callIhrBridge(
     ihrBridge,
     "assignPositions",
     phase2Body,
     "assign-position"
   );
-  console.info(
-    "[IHR Action][ihrAdapter] assign-position:phase-2:response",
-    p2
-  );
+  console.info("[IHR Action][ihrAdapter] assign-position:phase-2:response", {
+    success: p2?.success === true,
+    code: p2?.code ?? "-",
+    errorCode: p2?.errorCode ?? "-"
+  });
   return p2;
+}
+
+function firstReplyImportCandidate(dedup) {
+  for (const group of CANDIDATE_GROUPS) {
+    const candidate = Array.isArray(dedup?.[group]) ? dedup[group][0] : null;
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+function replyImportTraceId(candidate, fallbackId) {
+  return String(
+    candidate?.resumeInfoId ??
+      candidate?.id ??
+      candidate?.resumeId ??
+      candidate?.aiResumeId ??
+      fallbackId ??
+      ""
+  );
+}
+
+function withReplyAttachmentReport(candidate, fileId, reportData) {
+  return {
+    ...candidate,
+    fileId,
+    scoringSourceFileId: reportData.scoringProfile.sourceFileId,
+    scoringProfile: reportData.scoringProfile,
+    harnessScoreReport: reportData.harnessScoreReport
+  };
+}
+
+function resolveReplyImportStatus(response, resumeInfoId) {
+  const data = response?.data || {};
+  const successIds = Array.isArray(data.successResumeIds) ? data.successResumeIds : [];
+  const repeatIds = Array.isArray(data.failRepeatResumeIds) ? data.failRepeatResumeIds : [];
+  if (repeatIds.some((id) => String(id) === String(resumeInfoId))) {
+    return "REPEATED";
+  }
+  if (successIds.some((id) => String(id) === String(resumeInfoId))) {
+    return "SUCCESS";
+  }
+  if (response?.success === true && data.success !== false) {
+    return "SUCCESS";
+  }
+  return "FAILED";
+}
+
+/**
+ * 回复任务专用分配职位流程：附件已上传并完成 i快招评分，不再查询 taskResumeId
+ * 维度的搜索报告，而是绑定 replyTaskCandidateId 对应的最新招聘画像报告。
+ */
+export async function assignReplyAttachmentToPosition({
+  ihrBridge,
+  headcountId,
+  fileId,
+  link,
+  replyTaskCandidateId
+}) {
+  if (!ihrBridge?.assignPositions) {
+    return { ok: false, phase: "PREPARE", retryable: true, message: "招聘导入桥不可用" };
+  }
+  if (!headcountId || !fileId || !replyTaskCandidateId) {
+    return { ok: false, phase: "PREPARE", retryable: true, message: "回复附件导入参数不完整" };
+  }
+
+  try {
+    const init = await fetchInitBestEffort(ihrBridge);
+    const resumeInfo = [
+      {
+        id: replyTaskCandidateId,
+        channel: mapChannel("BOSS直聘", init.channelsMap),
+        fileId,
+        link: link || "",
+        type: "normal"
+      }
+    ];
+    const phase1 = await callIhrBridge(
+      ihrBridge,
+      "assignPositions",
+      {
+        isSelectPosition: false,
+        isMaybeResumeInfos: false,
+        headcountId,
+        resumeInfo
+      },
+      "reply-attachment"
+    );
+    if (!phase1?.success) {
+      return {
+        ok: false,
+        phase: "PHASE1",
+        retryable: ["NOT_LOGGED_IN", "AUTH_EXPIRED"].includes(phase1?.errorCode),
+        resultCode: phase1?.errorCode || phase1?.code || "IMPORT_PHASE1_FAILED",
+        message: phase1?.message || "招聘附件解析或查重失败",
+        response: phase1
+      };
+    }
+    const dedup = phase1.data || {};
+    const firstCandidate = firstReplyImportCandidate(dedup);
+    if (!firstCandidate) {
+      return {
+        ok: false,
+        phase: "PHASE1",
+        retryable: true,
+        resultCode: "IMPORT_CANDIDATE_EMPTY",
+        message: "招聘附件解析后未返回候选人",
+        response: phase1
+      };
+    }
+
+    let reportResponse;
+    try {
+      reportResponse = await queryReplyAttachmentEvaluationReport({ replyTaskCandidateId });
+    } catch (error) {
+      return {
+        ok: false,
+        phase: "REPORT",
+        retryable: true,
+        resultCode: "REPLY_REPORT_REQUEST_FAILED",
+        message: error?.message || String(error),
+        resumeInfoId: replyImportTraceId(firstCandidate, replyTaskCandidateId)
+      };
+    }
+    const reportData = unwrapEvaluationReportPayload(reportResponse);
+    if (
+      reportResponse?.success !== "success" ||
+      !reportData ||
+      reportData.scoreStatus !== "SCORED" ||
+      reportData.evaluationStatus?.code !== "COMPLETED" ||
+      reportData.evaluationStatus?.reportAvailable !== true ||
+      !reportData.scoringProfile ||
+      !reportData.harnessScoreReport
+    ) {
+      return {
+        ok: false,
+        phase: "REPORT",
+        retryable: true,
+        resultCode: "REPLY_REPORT_NOT_READY",
+        message: "回复附件评分报告尚未完成",
+        resumeInfoId: replyImportTraceId(firstCandidate, replyTaskCandidateId)
+      };
+    }
+    if (String(reportData.scoringProfile.sourceFileId || "") !== String(fileId)) {
+      return {
+        ok: false,
+        phase: "REPORT",
+        retryable: false,
+        resultCode: "REPLY_REPORT_FILE_ID_MISMATCH",
+        message: "回复附件评分报告与上传文件不一致",
+        resumeInfoId: replyImportTraceId(firstCandidate, replyTaskCandidateId)
+      };
+    }
+
+    const enriched = {};
+    for (const group of CANDIDATE_GROUPS) {
+      enriched[group] = (Array.isArray(dedup[group]) ? dedup[group] : []).map((candidate) =>
+        withReplyAttachmentReport(candidate, fileId, reportData)
+      );
+    }
+    const phase2 = await callIhrBridge(
+      ihrBridge,
+      "assignPositions",
+      {
+        headcountId: dedup.headcountId || headcountId,
+        isSelectPosition: true,
+        isMaybeResumeInfos: false,
+        talentPoolIds: null,
+        newResumeInfos: enriched.newResumeInfos,
+        maybeResumeInfos: enriched.maybeResumeInfos,
+        repeatResumeInfos: enriched.repeatResumeInfos
+      },
+      "reply-attachment"
+    );
+    const resumeInfoId = replyImportTraceId(firstCandidate, replyTaskCandidateId);
+    const importStatus = resolveReplyImportStatus(phase2, resumeInfoId);
+    const phase2Data = phase2?.data || {};
+    const traceCandidate =
+      firstReplyImportCandidate(phase2Data) || firstCandidate;
+    return {
+      ok: importStatus === "SUCCESS" || importStatus === "REPEATED",
+      phase: "PHASE2",
+      retryable: false,
+      status: importStatus,
+      resultCode: phase2?.errorCode || phase2?.code || phase2Data.errorMsg || null,
+      message: phase2?.message || phase2Data.errorMsg || null,
+      duplicate: importStatus === "REPEATED",
+      resumeInfoId,
+      recruitCandidateId:
+        traceCandidate?.recruitCandidateId || traceCandidate?.candidateId || null,
+      applicationId: traceCandidate?.applicationId || null,
+      response: phase2
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      phase: "UNKNOWN",
+      retryable: true,
+      resultCode: error?.code || "REPLY_IMPORT_UNKNOWN",
+      message: error?.message || String(error),
+      resumeInfoId: String(replyTaskCandidateId)
+    };
+  }
 }
 
 // ============= 公开入口 =============
@@ -701,39 +924,17 @@ export async function processResumeList(h5Payload, ihrBridge) {
   console.info("[IHR Action][ihrAdapter] process:start", {
     action: h5Payload?.action || "",
     resumeCount: Array.isArray(h5Payload?.resumeFile) ? h5Payload.resumeFile.length : 0,
-    positionId: h5Payload?.positionId || "",
+    positionId: maskLogIdentifier(h5Payload?.positionId),
     directFileId: h5Payload?.directFileId === true,
-    talentPoolIds: h5Payload?.talentPoolIds || []
+    talentPoolCount: Array.isArray(h5Payload?.talentPoolIds)
+      ? h5Payload.talentPoolIds.length
+      : 0
   });
   if (!ihrBridge) {
     console.error("[IHR Action][ihrAdapter] process:error", {
       reason: "ihrBridge 未注入"
     });
     return { success: false, code: -1, message: "ihrBridge 未注入（非客户端模式？）" };
-  }
-  // 前置 token 检查：避免没 token 时白白发一次带占位字段的 addPools / 把 _initCache 污染。
-  // ihrBridge.getAccessTokenStatus 在新版 preload 才暴露，老版本回退到直接打——
-  // 至少接口层 noauthFetch 还会再拦一道（log 里能看到 "blocked: hasToken=false"）。
-  if (typeof ihrBridge.getAccessTokenStatus === "function") {
-    try {
-      const ts = await ihrBridge.getAccessTokenStatus();
-      if (!ts?.hasToken || ts?.expired) {
-        console.warn("[ihrAdapter] aborted: accessToken missing/expired", ts);
-        console.warn("[IHR Action][ihrAdapter] auth:blocked", {
-          hasToken: !!ts?.hasToken,
-          expired: !!ts?.expired,
-          remainMs: ts?.remainMs ?? "-"
-        });
-        return {
-          success: false,
-          code: -1,
-          errorCode: "NOT_LOGGED_IN",
-          message: "客户端访问令牌缺失或已过期，请回到招聘工作台重新打开 i 快招"
-        };
-      }
-    } catch {
-      /* getAccessTokenStatus 失败不阻塞，让接口层去判 */
-    }
   }
   const action = h5Payload?.action;
   try {
@@ -750,8 +951,7 @@ export async function processResumeList(h5Payload, ihrBridge) {
   } catch (e) {
     console.error("[IHR Action][ihrAdapter] process:error", {
       action: action || "",
-      message: e?.message || String(e),
-      stack: e?.stack || ""
+      error: summarizeErrorForLog(e)
     });
     return {
       success: false,

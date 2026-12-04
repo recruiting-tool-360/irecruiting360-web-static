@@ -323,14 +323,14 @@ idx_company_ai_enabled(company_id, ai_enabled, sort_order, headcount_id)
 
 **表功能与边界**
 
-系统职位与渠道职位的当前关联主表。每行回答“哪个招聘系统职位当前关联哪个渠道账号、渠道公司和渠道职位，当前是否还能自动执行”。本期 BOSS 每个系统职位最多一行，未来同一系统职位可分别关联一个 BOSS 职位和一个猎聘职位。该表不提供主动解绑，不保存完整历史版本；历史通过招聘 `operate_log` 留痕。
+系统职位与渠道职位的当前关联主表。每行回答“哪个招聘系统职位当前关联哪个渠道账号、渠道公司和渠道职位，当前是否还能自动执行”。本期 BOSS 每个系统职位最多一行，未来同一系统职位可分别关联一个 BOSS 职位和一个猎聘职位。助手页可主动解绑；解绑保留 `UNBOUND` 占位行并通过招聘 `operate_log` 留痕。
 
 **事实类型、写入与更新**
 
 - 事实类型：招聘侧配置主数据，可更新，但每次变化都递增 `binding_version`。
-- 写入时机：首次关联时插入；编辑关联时原子覆盖当前行并标记 `SYNCING`；招聘侧渠道职位当前投影校验不通过时只更新 `binding_status/invalid_reason/last_verified_at`，不清空原关联；恢复时再次更新状态和版本。每次用户可见变更都写 `operate_log`，提交后同步调用 i快招并根据回执更新同步状态。
+- 写入时机：首次关联时插入；编辑关联时覆盖当前行并标记 `SYNCING`；助手页解绑时把当前行更新为 `UNBOUND`、写入占位 `external_job_id`、递增版本并标记 `SYNCING`；招聘侧渠道职位当前投影校验不通过时只更新 `binding_status/invalid_reason/last_verified_at`，不清空原关联；恢复或重新关联时再次更新状态和版本。每次用户可见变更都写 `operate_log`，提交后同步调用 i快招并根据回执更新同步状态。
 - 一致性规则：账号、公司和职位 ID 记录绑定时值，不能被后续渠道职位当前投影悄悄改写。当前账号或公司不一致时保留原值，仅标记失效，等待用户重新编辑关联。
-- 不提供解绑：用户关闭 AI 开关表达停止执行；若确需更换目标，使用编辑覆盖，产生 `CHANGE` 操作记录，不产生“先失效再新建”的用户可见步骤。
+- 解绑语义：写入 `binding_status=UNBOUND` 并把 `external_job_id` 改为 `__UNBOUND__:{headcountId}`，释放原 BOSS 职位唯一键；查询、额度占用和执行上下文过滤该状态。重新关联时恢复外部职位 ID，并发布 `BIND`。
 
 **关联关系**
 
@@ -352,7 +352,7 @@ idx_company_ai_enabled(company_id, ai_enabled, sort_order, headcount_id)
 | `external_job_id` | varchar(128) | 必填 | 渠道职位唯一 ID。BOSS 使用 `encryptJobId`，不使用页面 URL 中的数值字段。 |
 | `job_name` | varchar(255) | 可空 | 绑定当时的职位名称展示快照；渠道改名不回写历史，只用于列表和排障，不参与唯一键。 |
 | `rights_source` | varchar(32) | 必填 | 绑定时/最近校验时的权益来源；用于展示“VIP 账号权益”或“单独购买职位权益”。未知值不允许自动执行。 |
-| `binding_status` | varchar(32) | 必填，默认 `CHANNEL_NOT_LOGGED_IN` | 当前绑定健康状态，枚举见 2.4。`ACTIVE` 才允许进入自动任务；`NOT_BOUND` 只能通过新增关联离开。状态不可用时禁止执行，旧结果仍可查看。 |
+| `binding_status` | varchar(32) | 必填，默认 `CHANNEL_NOT_LOGGED_IN` | 当前绑定健康状态，枚举见 2.4，另包含 `UNBOUND`。`ACTIVE` 才允许进入自动任务；`UNBOUND` 不参与有效关联、重复占用和执行查询。状态不可用时禁止执行，旧结果仍可查看。 |
 | `binding_version` | bigint | 必填，默认 1 | 绑定聚合版本，每次新增、编辑、自动失效、恢复都递增；同时用于同步命令防乱序和 operate log 追踪。 |
 | `synced_binding_version` | bigint | 可空 | 最近一次被 i快招确认成功的绑定版本；为空表示从未同步成功。 |
 | `sync_status` | varchar(24) | 必填，默认 `SYNCING` | `SYNCING/SYNCED/SYNC_FAILED`。只有 `SYNCED` 且 `synced_binding_version=binding_version` 表示当前绑定已同步。 |
@@ -377,7 +377,7 @@ uk_company_channel_job(
 idx_company_channel_account(company_id, channel_code, channel_account_id)
 ```
 
-关联新增、编辑变更、自动失效和恢复不新增历史表，统一写入招聘现有 `operate_log`。使用新增 `OperateLogType.AI_RECRUIT_JOB_BINDING_CHANGED(12, "AI寻聘职位绑定变更")`；如果开发分支已占用 12，则顺延使用下一个未占用值。`data_id=headcountId`，`data_body` 保存 JSON 形式的 `action/fromStatus/toStatus/channelCode/channelAccountId/externalCompanyId/externalJobId/previous*/bindingVersion/channelExt/reason`。`action` 固定为 `BIND/CHANGE/INVALIDATE/RESTORE`，不设计 `UNBIND`。`operator_id` 保存招聘 `staffId`，系统自动操作使用现有系统操作人常量。新类型还需要加入 `OperateLogService` 查询白名单。
+关联新增、编辑变更、主动解绑、自动失效和恢复不新增历史表，统一写入招聘现有 `operate_log`。使用新增 `OperateLogType.AI_RECRUIT_JOB_BINDING_CHANGED(12, "AI寻聘职位绑定变更")`；如果开发分支已占用 12，则顺延使用下一个未占用值。`data_id=headcountId`，`data_body` 保存 JSON 形式的 `action/fromStatus/toStatus/channelCode/channelAccountId/externalCompanyId/externalJobId/previous*/bindingVersion/channelExt/reason`。`action` 固定为 `BIND/CHANGE/UNBIND/INVALIDATE/RESTORE`。`operator_id` 保存招聘 `staffId`，系统自动操作使用现有系统操作人常量。新类型还需要加入 `OperateLogService` 查询白名单。
 
 关键约束与异常处理：
 
@@ -877,21 +877,21 @@ uk_task_scope(
 |---|---|
 | `business_channel` | 固定为 `REPLY`；搜索任务继续使用 `SEARCH/RECOMMEND`。 |
 | `search_condition_id` | 允许为空；回复任务不使用搜索条件。 |
-| `external_job_id` | 渠道职位 ID，和 `search_task_id` 共同保证职位执行单元幂等，并用于结果追溯和日报关联。 |
+| `external_job_id` | 渠道职位 ID，和 `search_task_id + business_channel + channel_sub_type` 共同保证职位执行单元幂等，并用于结果追溯和日报关联。 |
 | `execution_snapshot_json` | 回复任务不使用，保持为空；自动搜索为空，手动搜索必填。手动搜索首次进入 `RUNNING` 时保存本次使用的账号、公司、系统职位、BOSS 职位、逻辑职位快照、绑定版本、权益来源、置信度、分配上限、适配器版本和采集时间，后续关联修改不得覆盖。 |
 | `task_channel_status` | `WAITING/RUNNING/COMPLETED/STOPPED/FAILED`，与根任务状态分开推进。 |
-| `scan_cursor_json` | 仅搜索任务使用，保存最近一次 `prefilterRequestNo`、候选输入摘要和预筛结果，用于串行请求及重试幂等；回复任务不使用，未读处理和动作状态由 `reply_task_candidate` 表达。 |
-| `prefilter_total_count` | 搜索任务使用，保存进入列表预筛的候选人总数，包含通过和拒绝。 |
+| `scan_cursor_json` | 仅搜索任务使用，保存最近批次号、`activePrefilterBatch`、逐候选人提交/终态和 SSE 已通知标记，用于批处理幂等；回复任务不使用，未读处理和动作状态由 `reply_task_candidate` 表达。 |
+| `prefilter_total_count` | 搜索任务使用，保存已受理进入列表预筛的候选人总数，包含通过、拒绝和未知。 |
 | `result_count/detail_count/score_count` | 现有字段继续复用；结果通过条件和详情聚合查询，不新增回复计数列。 |
 
 唯一键从旧的多列渠道唯一约束收敛为：
 
 ```text
-uk_task_channel_scope(search_task_id, external_job_id)
+uk_task_channel_scope(search_task_id, business_channel, channel_sub_type, external_job_id)
 idx_task_business_channel(search_task_id, business_channel, channel_sub_type)
 ```
 
-新搜索和回复任务必须写实际 `external_job_id`。历史行该列为空，MySQL 唯一键允许多个空值，不需要生成迁移专用 scope key。上线代码改为按 `search_task_id + external_job_id` 幂等并完成回归后，删除旧的 `uk_task_channel`，保留 `idx_task_business_channel` 服务旧条件查询；旧接口继续按 `search_task_id + business_channel + channel_sub_type` 查询时，代码必须先按 `task_kind` 分支，并禁止把 `business_channel=REPLY` 的行返回给搜索列表。
+新搜索和回复任务必须写实际 `external_job_id`。历史行该列为空，MySQL 唯一键允许多个空值，不需要生成迁移专用 scope key。上线代码改为按 `search_task_id + business_channel + channel_sub_type + external_job_id` 幂等并完成回归后，删除旧的 `uk_task_channel`，保留 `idx_task_business_channel` 服务旧条件查询；旧接口继续按 `search_task_id + business_channel + channel_sub_type` 查询时，代码必须先按 `task_kind` 分支，并禁止把 `business_channel=REPLY` 的行返回给搜索列表。
 
 **`condition_resume` 搜索候选人结果**
 
@@ -1096,7 +1096,8 @@ ALTER TABLE search_task_channel
   ADD COLUMN prefilter_total_count INT NOT NULL DEFAULT 0,
   MODIFY COLUMN search_condition_id BIGINT NULL COMMENT '搜索条件ID；回复任务职位执行单元为空',
   DROP INDEX uk_task_channel,
-  ADD UNIQUE KEY uk_task_channel_scope (search_task_id, external_job_id),
+  ADD UNIQUE KEY uk_task_channel_scope
+    (search_task_id, business_channel, channel_sub_type, external_job_id),
   ADD KEY idx_task_business_channel (search_task_id, business_channel, channel_sub_type);
 
 ALTER TABLE condition_resume
@@ -1164,11 +1165,11 @@ ALTER TABLE search_task
 
 说明：本轮不增加 `search_task.session_epoch`。`clientSessionId` 已通过 `lease_owner` 固定到任务租约，请求中的 `sessionEpoch` 直接与 `ai_client_session.session_epoch` 校验；再存一份会形成双事实源，并随租约重新领取产生同步维护问题。
 
-本轮不增加 `search_task_channel.channel_job_snapshot_id`。任务创建后的职位执行单元使用 `search_task_channel.id` 标识，幂等键使用 `search_task_id + external_job_id`；逻辑 `channelJobSnapshotId` 可以包含在自动任务的日计划 `execution_context_json` 或手动任务的 `execution_snapshot_json` 中用于审计，不单独建列。
+本轮不增加 `search_task_channel.channel_job_snapshot_id`。任务创建后的职位执行单元使用 `search_task_channel.id` 标识，幂等键使用 `search_task_id + business_channel + channel_sub_type + external_job_id`；逻辑 `channelJobSnapshotId` 可以包含在自动任务的日计划 `execution_context_json` 或手动任务的 `execution_snapshot_json` 中用于审计，不单独建列。
 
 本轮增加 `search_task_channel.execution_snapshot_json`。自动任务的职位执行上下文继续保存在 `ai_recruit_day_plan.execution_context_json`，通过 `search_task.day_plan_id + search_task_channel.external_job_id` 读取；手动搜索允许职位不在自动任务集合中，因此首次进入 `RUNNING` 时在任务职位执行单元保存本次执行快照。该快照用于任务执行和历史追溯，不构成日计划职位集合限制。
 
-`DROP INDEX uk_task_channel` 只删除职位执行单元的业务唯一索引，不修改 `search_task_channel` 的 `PRIMARY KEY(id)`。该操作必须在代码已改为按 `search_task_id + external_job_id` 幂等且完成回归后执行。测试环境如曾按旧统一方案增加 `search_task.company_id/channel_code`、`condition_resume.company_id`、三个 `condition_resume` 沟通/批次索引或 `task_resume_detail.score_batch_no`，这些都不是最终目标模型；确认无代码依赖后应删除。
+`DROP INDEX uk_task_channel` 只删除职位执行单元的业务唯一索引，不修改 `search_task_channel` 的 `PRIMARY KEY(id)`。该操作必须在代码已改为按 `search_task_id + business_channel + channel_sub_type + external_job_id` 幂等且完成回归后执行。测试环境如曾按旧统一方案增加 `search_task.company_id/channel_code`、`condition_resume.company_id`、三个 `condition_resume` 沟通/批次索引或 `task_resume_detail.score_batch_no`，这些都不是最终目标模型；确认无代码依赖后应删除。
 
 **索引设计总表**
 
@@ -1184,7 +1185,7 @@ ALTER TABLE search_task
 | `sync_outbox` | `uk_sync_outbox_event(event_id)` | `idx_dispatch(status, next_retry_at)`、`idx_aggregate` | 事件投递、重试、聚合版本追溯 |
 | `sync_inbox` | `uk_consumer_event(consumer, event_id)` | `idx_sync_current(company_id, consumer, aggregate_id, aggregate_version, id)`、`idx_consumer_processed`、`idx_trace` | 命令幂等、最新配置/绑定查询、消费时间和链路排障 |
 | `search_task` | `uk_task_scope(business_date, task_kind, channel_account_id, task_scope_key)` | 本轮不额外新增普通索引 | 二方任务列表、职位/状态过滤、调度扫描 |
-| `search_task_channel` | `uk_task_channel_scope(search_task_id, external_job_id)` | `idx_task_business_channel(search_task_id, business_channel, channel_sub_type)` | 任务职位单元、手动搜索执行追溯、旧渠道条件兼容查询 |
+| `search_task_channel` | `uk_task_channel_scope(search_task_id, business_channel, channel_sub_type, external_job_id)` | `idx_task_business_channel(search_task_id, business_channel, channel_sub_type)` | 任务职位单元、手动搜索执行追溯、旧渠道条件兼容查询 |
 | `condition_resume` | 保持原主键 `(id, resume_blind_id, search_condition_id)` | 本轮不新增索引；保留现有索引 | 搜索批次、自动/手动沟通日报、任务结果 |
 | `task_resume_detail` | 保持现有主键和 `uk_task_resume(task_resume_id)` | 本轮不新增索引；保留现有索引 | 通过 `task_resume_id` 关联批次和详情结果 |
 | `resume_score_record` | 保持现有主键 | 新增 `idx_reply_candidate(reply_candidate_id)`；搜索评分继续使用现有 `task_resume_id` 索引，其中 `task_resume_id=condition_resume.id` | 回复附件评分历史、评分回调 |
@@ -1236,10 +1237,10 @@ ALTER TABLE search_task
 
 | 字段 | 类型 | 必填/默认 | 含义、写入时机与异常规则 |
 |---|---|---|---|
-| `external_job_id` | varchar(128) | 新渠道任务必填，迁移期可空 | 渠道职位 ID，BOSS 为 `encryptJobId`；与 `search_task_id` 共同保证职位执行单元幂等，并用于结果追溯、日报和按外部职位排障。自动任务的完整上下文通过父任务 `day_plan_id + external_job_id` 读取日计划；手动任务读取本行 `execution_snapshot_json`。 |
+| `external_job_id` | varchar(128) | 新渠道任务必填，迁移期可空 | 渠道职位 ID，BOSS 为 `encryptJobId`；与 `search_task_id + business_channel + channel_sub_type` 共同保证职位执行单元幂等，并用于结果追溯、日报和按外部职位排障。自动任务的完整上下文通过父任务 `day_plan_id + external_job_id` 读取日计划；手动任务读取本行 `execution_snapshot_json`。 |
 | `execution_snapshot_json` | json | 手动搜索首次 `RUNNING` 起必填，自动搜索和回复任务为空 | 手动搜索本次职位执行上下文，包含账号、公司、系统职位、BOSS 职位、逻辑职位快照、绑定版本、权益来源、权益置信度、分配上限、适配器版本和采集时间。自动搜索和回复任务继续读取日计划 `execution_context_json`。 |
-| `scan_cursor_json` | json | 可空 | 搜索任务专用预筛幂等游标，保存最近一次 `prefilterRequestNo/status` 和候选输入摘要，用于重复请求返回原结果、拒绝旧请求并避免重复增加 `prefilter_total_count`。回复任务不使用该字段，未读处理和动作状态由 `reply_task_candidate` 表达。 |
-| `prefilter_total_count` | int unsigned | 默认 0 | 搜索任务中实际进入列表预筛的候选人累计数，包含预筛通过和预筛拒绝；同一候选人重复出现按出现次数统计，回复任务固定为 0。 |
+| `scan_cursor_json` | json | 可空 | 搜索任务专用批次游标，保存 `lastPrefilterBatchNo` 和 `activePrefilterBatch`。活动批次按请求指纹幂等，保存每个候选人的 `uniqSign/requestId/submissionStatus/prefilterStatus/hardRulePass/vetoHit/reason/时间`、完成数及 `notified`。重复批次号不重复受理，上一批未完成时拒绝新批次。回复任务不使用该字段。 |
+| `prefilter_total_count` | int unsigned | 默认 0 | 搜索任务中新批次首次受理时累计本批候选人数，包含 `PASS/REJECTED/UNKNOWN`；重复批次号不重复累计，回复任务固定为 0。 |
 
 `search_task_channel` 复用但不新增的现有字段：
 
@@ -1281,16 +1282,16 @@ ALTER TABLE search_task
 - `business_date + task_kind + channel_account_id + task_scope_key` 保证同一业务日同一账号下，每个自动搜索职位、每次手动搜索请求或账号级回复任务最多一条有效记录。自动搜索与手动搜索通过不同 `task_scope_key` 区分；历史 `search_task` 回填 `task_kind=SEARCH`、`task_scope_key=LEGACY:{id}`，不能把历史空值误判为唯一键冲突。
 - 二方任务查询必须先按 `channel_account_id` 关联并校验 `channel_account.company_id/channel_code`，再按 `business_date/task_kind/headcount_id/task_status/update_time` 过滤或排序；本轮不为 `search_task` 额外新增普通查询索引，先复用现有索引，后续根据慢查询再评估。
 - 二方搜索候选人查询先按 `search_task_id` 收敛，再使用 `score_batch_no/update_time` 过滤；企业权限通过 `search_task -> channel_account` 校验。本轮数据量较小，不为 `condition_resume` 新增批次或沟通索引，后续按慢查询再补。二方回复候选人查询可按 `company_id + search_task_id` 读取回复结果表，对应 `idx_reply_task_status`。
-- 新搜索和回复任务按 `search_task_id + external_job_id` 保证职位执行单元幂等。历史 `search_task_channel.external_job_id` 为空，MySQL 唯一键允许多个空值；历史行继续按旧索引和旧业务键读取，新行不得写空。
+- 新搜索和回复任务按 `search_task_id + business_channel + channel_sub_type + external_job_id` 保证职位执行单元幂等。历史 `search_task_channel.external_job_id` 为空，MySQL 唯一键允许多个空值；历史行继续按旧索引和旧业务键读取，新行不得写空。
 - 当前执行客户端会话统一记录在 `search_task.lease_owner`；`lease_epoch + lease_expires_at` 防止同一任务重复领取或租约过期后的旧请求继续执行。请求中的 `sessionEpoch` 只与 `ai_client_session.session_epoch` 校验，不在任务表重复保存。职位执行单元同样不保存会话和租约。
 - 任务领取前必须满足 `search_task.channel_account_id + external_company_id` 与当前活动会话一致，并校验 `lease_owner + lease_epoch` 以及会话表当前 `session_epoch`。
 - 现有 `business_channel` 继续表达 `SEARCH/RECOMMEND`，回复任务新增 `REPLY`；现有 `channel_sub_type` 继续保存平台值并兼容旧数据；新代码以 `task_kind` 分流，渠道编码通过 `channel_account.channel_code` 获取，并在候选人结果层分别读写 `condition_resume` 和 `reply_task_candidate`。
-- 现有 `search_task_channel.boss_position_name` 和 `recommend_position_value` 只保留读取兼容，不得作为新任务关联键；新代码通过 `ai_recruit_day_plan.execution_context_json` 按 `external_job_id` 读取职位名称、`channelJobSnapshotId` 和适配器字段，职位执行单元唯一性使用 `search_task_id + external_job_id`。
+- 现有 `search_task_channel.boss_position_name` 和 `recommend_position_value` 只保留读取兼容，不得作为新任务关联键；新代码通过 `ai_recruit_day_plan.execution_context_json` 按 `external_job_id` 读取职位名称、`channelJobSnapshotId` 和适配器字段，职位执行单元唯一性使用 `search_task_id + business_channel + channel_sub_type + external_job_id`。
 - `search_task_channel` 表达搜索和回复的职位执行单元。自动任务的完整执行上下文保存在日计划 `execution_context_json`；手动任务把本次账号、公司、职位、绑定、权益、`channelExt` 和扩展版本写入 `execution_snapshot_json`。企业、渠道账号和租约优先从父任务读取。
 - 不新增独立 `channel_job_snapshot` 表，也不在任务层复制日计划上下文。任务通过 `search_task.day_plan_id + search_task_channel.external_job_id` 关联唯一上下文；`search_task_channel.id` 用于结果关联，`channelJobSnapshotId` 仅在日计划 JSON 内作为审计版本。
 - 现有 `search_task` 继续作为当前批次事实，不新增批次表。
 - 新搜索结果必须写入 `condition_resume.score_batch_no`；历史数据默认 0，不伪造批次归属。`task_resume_detail` 不保存批次号，通过 `task_resume_id` 回查。
-- 列表预筛接口以单调递增的 `prefilterRequestNo` 保证串行和重试幂等；仅大于游标的新请求使 `search_task_channel.prefilter_total_count` 原子加 1，并在 `scan_cursor_json` 保存最近序号、输入摘要和结果。后端不保存预筛通过数、拒绝数和被拒绝候选人明细；进入评分人数仍按 `condition_resume.score_batch_no` 实际行数统计。
+- 列表预筛使用批量接口和单调递增的 `prefilterBatchNo`。批次首次受理时一次性增加 `search_task_channel.prefilter_total_count`，并在 `scan_cursor_json.activePrefilterBatch` 保存请求指纹、逐候选人提交和终态、完成数及 SSE `notified`；相同批次号不同载荷返回冲突，上一批未完成时拒绝新批次。后端不保存预筛通过数、拒绝数或淘汰候选人业务明细；整批完成只发送一次 `AI_RECRUIT_PREFILTER_BATCH_COMPLETED`，进入评分人数仍按 `condition_resume.score_batch_no` 实际行数统计。
 - 批次完成先按 `condition_resume.search_task_id/score_batch_no` 取结果行，再通过 `task_resume_detail.task_resume_id` 关联详情终态，不再使用累计开始数量推断，也不在详情表重复保存批次号。
 - `condition_resume` 不直接保存企业、渠道账号、职位快照、系统职位或渠道职位，这些上下文通过 `search_task_channel/search_task/channel_account` 关联。`task_resume_detail` 不重复保存这些字段和批次号。
 - 回复候选人不写 `condition_resume`。固定动作状态写 `reply_task_candidate.action_state_json`；附件摘要写 `resume_blind2/resume_detail2`；评分写 `resume_score_record.reply_candidate_id`。自动搜索和回复任务的渠道扩展以日计划 `execution_context_json` 为准，现有手动搜索任务的渠道扩展保存在 `search_task_channel.execution_snapshot_json`，候选人结果行不复制渠道扩展。

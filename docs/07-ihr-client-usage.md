@@ -5,6 +5,7 @@
 > **更新历史**
 > - 2026-05-15：上线首批 4 个 `client/noauth/*` 接口（application/position、batch/getDetailByIds、import、addPools）。
 > - 2026-05-18：新增 `resume/init`、`resume/upload` 两个 `client/noauth/*` 接口，"加入人才库"全链路从此与 cookie 解耦。
+> - 2026-12-02：客户端在 noauth 请求实际鉴权失败时停止当前 RPA、发送既有 `CLOSED` 心跳并复用客户端关闭通知；招聘侧接口和通知模板不变。
 
 ## 1. 接入结论
 
@@ -391,6 +392,10 @@ curl -X POST 'https://<ihr-domain>/candidate/AiManager/client/noauth/resume/uplo
 
 在 i快招主页开发者工具 Console 的过滤框输入 `任务流程`（或字面标记 `[任务流程]`），可连续查看画像与搜索条件保存、任务创建与启动、渠道执行、候选人抓取、`/results`、分片截图与拼接、`resume/upload`、`/detail`、封批、等待与接收 SSE、通过候选人收藏、下一批及 `/finish`、任务结束/停止/失败的日志。原模块名称和已有 ID、批次号保留，仍可进一步按 `taskId` 或模块名称定位。建议开启 Preserve log（保留日志），并显示 Info、Warning、Error 级别。
 
+回复任务使用同一入口，日志前缀为 `[任务流程] [AI寻聘回复任务] step=<step> phase=<phase>`。可依次查看任务受理、BOSS 消息页和实际页签 URL、职位切换、未读筛选、虚拟列表扫描、候选人选择、固定文案与工具动作、附件截图/上传/评分/导入、扫描上报和最终 `finish`。扫描为 0 时会额外输出候选卡片数、可见卡片数和页面 URL。回复任务与搜索任务一样使用 `background: true` 打开或复用 BOSS 主签，active 保持 i快招；消息页就绪要求 BOSS 页签真实 URL 和页面 URL 同时匹配 `/web/chat/index`。激活“未读”后会在约 10 秒内等待 `.user-container .user-list` 或 `.user-list` 异步重挂载；超时仍未就绪才以 `BOSS_REPLY_CHAT_PAGE_NOT_READY` 失败，不会把未就绪页面当成“没有未读”。
+
+回复任务在真实 BOSS 操作前显示只覆盖 BOSS 的“AI 寻聘进行中”蒙层，并在成功、失败、用户停止或招聘授权失效时关闭。由于任务使用后台 BOSS 页签，用户停留在 i快招主页时看不到该蒙层；切到 BOSS 页签后才能看到，这是为了避免自动抢焦点。可过滤 `step=overlay` 查看 `SHOWN/HIDDEN/FAILED`，过滤 `step=humanize` 查看每项操作实际随机等待的 `operation` 和 `waitMs`。消息页、未读扫描、候选人打开和切换、附件打开和关闭、固定回复输入和发送、求简历/换电话/换微信确认、附件截图滚动均使用随机间隔；DOM 就绪轮询仍使用固定短间隔。
+
 `[任务启动]` 表示登录等执行前检查已通过并进入 RUNNING；`[任务结束]` 输出任务状态及错误摘要。评分监听注册后会立即打印等待日志，避免将等待 SSE 误认为没有执行。普通 SSE 消息打印关键字段，心跳仍不逐条输出。
 
 已关闭 BOSS 简历 iframe 的逐请求、逐响应和正文调试输出，不再额外读取这些调试正文；保留任务所需的网络监听、iframe 会话配置和推荐列表缓存。复用 BOSS 页签及主动重新加载前会检查网络监听，断开后重新安装；主页 Console 中的 `[任务流程] [网络监听]` 只转发 `NETWORK_ATTACHED`、`NETWORK_DETACHED`、`NETWORK_ENABLE_ERROR`、`CAPTURE_BODY_ERROR` 等监听状态和任务抓包错误。修改涉及 Electron 主进程及 preload，需重启客户端生效。
@@ -410,6 +415,10 @@ CDP 读取任务接口响应正文时，主会话的空 `sessionId` 必须转换
 | `scopes` 不包含 `IHR_AI_RECRUIT_API` | 拒绝访问 |
 
 具体错误 JSON 结构沿用 `ihr360-recruit` 全局异常包装。
+
+客户端兼容招聘当前两类鉴权异常：标准业务码 `9084/9085/9090/9500`，以及异常构造丢失业务码后返回 `code=0` 的固定消息“请求参数中必须含有accessToken”“无效的accessToken”“链接已失效”“认证过期，请重新登录”。命中后客户端按 `tokenGeneration` 去重，同一代次只处理一次；停止本地搜索/回复任务后通过 i快招自身鉴权发送 `CLOSED` 心跳，终止后端会话和任务租约。授权失效期间不会自动恢复任务或重建会话，重新从 IHR Web 打开客户端并注入新 Token 后才创建新的 `clientSessionId/sessionEpoch`。
+
+该停机流程只处理招聘 noauth 请求实际返回的授权失败，不把所有非 200、网络超时或普通业务错误都当成 Token 失效，也不新增后台授权预检。
 
 ## 9. 联调注意事项
 

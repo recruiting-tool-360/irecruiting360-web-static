@@ -167,14 +167,15 @@
                       </span>
                     </button>
                   </div>
+
                   <p class="sm-foot-hint">
                     至少需要启用一个招聘渠道。保存后，登录监视及后续任务会按新的状态执行。
                   </p>
                 </div>
               </div>
 
-              <!-- 工作时间段设置 -->
-              <div class="sm-section">
+              <!-- BOSS 权益采集 -->
+              <div v-if="desktopClient" class="sm-section">
                 <div class="sm-section-title">
                   <svg
                     class="sm-section-title-icon primary"
@@ -185,14 +186,13 @@
                     stroke-linecap="round"
                     stroke-linejoin="round"
                   >
-                    <circle cx="12" cy="12" r="10" />
-                    <polyline points="12 6 12 12 16 14" />
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <polyline points="21 3 21 9 15 9" />
                   </svg>
-                  <span>工作时间段设置</span>
+                  <span>BOSS 权益采集</span>
                 </div>
 
                 <div class="sm-panel">
-                  <!-- 子区块标题 + 任务执行中 chip -->
                   <div class="sm-panel-header">
                     <div class="sm-panel-header-left">
                       <svg
@@ -204,64 +204,39 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                       >
-                        <circle cx="12" cy="12" r="10" />
-                        <polyline points="12 6 12 12 16 14" />
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        <path d="m9 12 2 2 4-4" />
                       </svg>
-                      <span class="sm-panel-label">执行工作时段</span>
+                      <span class="sm-panel-label">当前 BOSS 渠道权益</span>
                     </div>
-                    <span v-if="hasActiveTask" class="sm-running-chip">
-                      任务执行中，暂不可修改
+                    <span
+                      :class="[
+                        'sm-boss-status-chip',
+                        bossCollectionStatusClass
+                      ]"
+                    >
+                      {{ bossCollectionStatusText }}
                     </span>
                   </div>
 
-                  <!-- 时段卡片列表（多选） -->
-                  <div class="sm-slot-list">
-                    <div
-                      v-for="slot in WORK_SLOTS"
-                      :key="slot.id"
-                      :class="[
-                        'sm-slot-card',
-                        selectedSlots.includes(slot.id) ? 'is-selected' : '',
-                        hasActiveTask ? 'is-disabled' : ''
-                      ]"
-                      @click="toggleSlot(slot.id)"
+                  <div class="sm-boss-collection-row">
+                    <div class="sm-boss-collection-meta">
+                      <span class="sm-boss-collection-title">
+                        BOSS 账号、职位和权益
+                      </span>
+                      <span class="sm-boss-collection-time">
+                        {{ bossCollectionUpdatedText }}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="sm-boss-collection-btn"
+                      :disabled="!canTriggerBossCollection"
+                      @click="handleTriggerBossSnapshotCollection"
                     >
-                      <div class="sm-slot-left">
-                        <div
-                          :class="[
-                            'sm-slot-icon-box',
-                            selectedSlots.includes(slot.id) ? 'is-selected' : ''
-                          ]"
-                        >
-                          <svg
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                          >
-                            <circle cx="12" cy="12" r="10" />
-                            <polyline points="12 6 12 12 16 14" />
-                          </svg>
-                        </div>
-                        <div class="sm-slot-meta">
-                          <span
-                            :class="[
-                              'sm-slot-name',
-                              selectedSlots.includes(slot.id) ? 'is-selected' : ''
-                            ]"
-                          >
-                            {{ slot.name }} {{ slot.start }}-{{ slot.end }}
-                          </span>
-                          <span class="sm-slot-duration">
-                            持续时长 {{ slot.duration }}h
-                          </span>
-                        </div>
-                      </div>
+                      <q-spinner v-if="bossCollectionBusy" size="14px" />
                       <svg
-                        v-if="selectedSlots.includes(slot.id)"
-                        class="sm-slot-check"
+                        v-else
                         viewBox="0 0 24 24"
                         fill="none"
                         stroke="currentColor"
@@ -269,52 +244,97 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                       >
-                        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-                        <polyline points="22 4 12 14.01 9 11.01" />
+                        <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                        <polyline points="21 3 21 9 15 9" />
                       </svg>
-                    </div>
-                  </div>
-
-                  <!-- 包含周末及节假日（后端硬编码 false，UI 只读） -->
-                  <div class="sm-holidays">
-                    <div
-                      class="sm-holidays-row is-disabled"
-                      title="当前由系统统一管理，不支持前端修改"
-                    >
-                      <div class="sm-holidays-left">
-                        <div
-                          :class="[
-                            'sm-checkbox',
-                            includeHolidays ? 'is-checked' : ''
-                          ]"
-                        >
-                          <svg
-                            v-if="includeHolidays"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="3"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                          >
-                            <polyline points="20 6 9 17 4 12" />
-                          </svg>
-                        </div>
-                        <span class="sm-holidays-label">包含周末及节假日</span>
-                      </div>
-                      <span class="sm-holidays-hint">由系统统一管理</span>
-                    </div>
+                      <span>
+                        {{
+                          bossCollectionBusy
+                            ? "采集中…"
+                            : "手动采集 BOSS 权益"
+                        }}
+                      </span>
+                    </button>
                   </div>
 
                   <p class="sm-foot-hint">
-                    每天必须勾选 1-2 个时段。排队中的任务将在下个已选时段开始执行。
-                  </p>
-
-                  <p v-if="validationError" class="sm-validation-error">
-                    {{ validationError }}
+                    采集会复用后台 BOSS 页签，不切换当前页面；首次完整采集通常需要
+                    1-2 分钟。
                   </p>
                 </div>
               </div>
+
+              <!-- 回复任务手动触发 -->
+              <div class="sm-section">
+                <div class="sm-section-title">
+                  <svg
+                    class="sm-section-title-icon primary"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z" />
+                    <path d="M8 9h8" />
+                    <path d="M8 13h5" />
+                  </svg>
+                  <span>回复任务</span>
+                </div>
+
+                <div class="sm-panel">
+                  <div class="sm-panel-header">
+                    <div class="sm-panel-header-left">
+                      <svg
+                        class="sm-panel-header-icon blue"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M12 8v4l3 2" />
+                        <circle cx="12" cy="12" r="9" />
+                      </svg>
+                      <span class="sm-panel-label">当前账号回复状态</span>
+                    </div>
+                    <span class="sm-reply-status-chip">{{ replyTaskStatusText }}</span>
+                  </div>
+
+                  <div class="sm-reply-task-row">
+                    <div class="sm-reply-task-meta">
+                      <span class="sm-reply-task-title">回复并求简历</span>
+                      <span v-if="replyTaskNextText" class="sm-reply-task-time">
+                        {{ replyTaskNextText }}
+                      </span>
+                    </div>
+                    <button
+                      v-if="manualReplyTriggerVisible"
+                      type="button"
+                      class="sm-reply-trigger-btn"
+                      :disabled="!canTriggerReplyTask"
+                      @click="handleTriggerReplyTask"
+                    >
+                      <q-spinner v-if="triggeringReplyTask" size="14px" />
+                      <svg
+                        v-else
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="m9 18 6-6-6-6" />
+                      </svg>
+                      <span>{{ triggeringReplyTask ? "触发中…" : "手动触发回复任务" }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
             </template>
           </div>
 
@@ -352,29 +372,27 @@
  * 聚合搜索设置弹框（iHR / 客户端模式底部「设置功能」按钮触发）
  *
  * 视觉 1:1 还原 ihraisaas/src/components/AIAssistant/SettingsModal.tsx
- * 接口对接 docs/05-api-contract.md §「查询/保存运行策略配置」(line 334-410)
- *
- * 时段适配（UI ↔ 后端）：
- *   - UI 用 WORK_SLOTS 预设让用户多选 1-2 个
- *   - GET：把后端 workPeriods → 反查 WORK_SLOTS → 设 selectedSlots
- *   - PUT：把 selectedSlots → 转回 workPeriods 数组提交
- *
  * - 渠道设置：复用 applyChannelEnableConfig，统一更新渠道配置及登录监视
- * - allowWeekend / allowHoliday：后端硬编码 false 不接收前端修改，UI 显示但 disabled
+ * - AI 寻聘执行窗口由任务筛选模式固定，不再读写旧用户运行策略
  */
 
-import { ref, computed, watch, reactive } from "vue";
+import { ref, computed, watch } from "vue";
 import { useQuasar } from "quasar";
 import { useStore } from "vuex";
-import {
-  getRuntimePolicyConfig,
-  putRuntimePolicyConfig
-} from "src/api/runtimePolicyApi";
+import { triggerAiRecruitReplyTask } from "src/api/aiRecruit/ReplyTaskApi";
+import { assertAiRecruitApiSuccess } from "src/util/aiRecruitApiError";
+import { ensureBossSnapshot } from "src/util/automation/bossSnapshotCollector";
 import { applyChannelEnableConfig } from "src/util/applyChannelEnable";
 import {
   isClientChannelVisible,
   normalizeClientChannelConfig
 } from "src/util/clientChannelAvailability";
+import { AI_RECRUIT_MANUAL_REPLY_TRIGGER_VISIBLE } from "src/util/aiRecruitFeatureFlags";
+import {
+  isReplyPlanManuallyTriggerable,
+  isReplyPlanRecoverableStopCode
+} from "src/util/aiRecruitReplyTask";
+import { isElectronClient } from "src/util/openChannelLoginUrl";
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false }
@@ -389,18 +407,14 @@ const visible = computed({
 const $q = useQuasar();
 const store = useStore();
 
-const WORK_SLOTS = [
-  { id: "morning", name: "上午", start: "09:00", end: "12:00", duration: 3 },
-  { id: "afternoon", name: "下午", start: "13:00", end: "18:00", duration: 5 },
-  { id: "evening", name: "晚上", start: "19:00", end: "23:00", duration: 4 }
-];
-
 const loading = ref(false);
 const saving = ref(false);
+const triggeringReplyTask = ref(false);
+const triggeringBossCollection = ref(false);
 const loadError = ref("");
-const validationError = ref("");
-const includeHolidays = ref(false);
-const selectedSlots = reactive([]);
+const desktopClient = isElectronClient();
+const manualReplyTriggerVisible =
+  AI_RECRUIT_MANUAL_REPLY_TRIGGER_VISIBLE;
 
 const channelConfig = ref([]);
 const visibleChannelConfig = computed(() =>
@@ -415,14 +429,125 @@ const hasActiveTask = computed(() => {
   return queueItems.some((it) => it?.taskStatus === "RUNNING");
 });
 
+const aiRecruitClient = computed(() => store.state?.AiRecruitClient || {});
+const aiRecruitDayPlan = computed(() => aiRecruitClient.value.dayPlan || null);
+const bossData = computed(() => store.state?.BossData || {});
+const bossChannelEnabled = computed(() => {
+  const channels = normalizeClientChannelConfig(
+    store.getters.getUserChannelConfig
+  );
+  return channels.find((channel) => channel.key === "BOSS")?.enableConfig === true;
+});
+const bossLoggedIn = computed(
+  () => store.getters.getChannelConf?.BOSS?.login === true
+);
+const bossCollectionBusy = computed(
+  () => triggeringBossCollection.value || bossData.value.collecting === true
+);
+const canTriggerBossCollection = computed(
+  () =>
+    desktopClient &&
+    !loading.value &&
+    !loadError.value &&
+    !hasActiveTask.value &&
+    bossChannelEnabled.value &&
+    bossLoggedIn.value &&
+    !bossCollectionBusy.value
+);
+
+const bossCollectionStatusText = computed(() => {
+  if (bossCollectionBusy.value) return "采集中";
+  if (!bossChannelEnabled.value) return "BOSS 未启用";
+  if (!bossLoggedIn.value) return "BOSS 未登录";
+  if (hasActiveTask.value) return "任务执行中";
+  if (bossData.value.snapshotStatus === "SUCCESS") return "最近采集成功";
+  if (bossData.value.snapshotStatus === "PARTIAL") return "部分数据可用";
+  if (bossData.value.snapshotStatus === "FAILED") return "最近采集失败";
+  return "尚未采集";
+});
+
+const bossCollectionStatusClass = computed(() => ({
+  "is-active": bossCollectionBusy.value,
+  "is-success":
+    !bossCollectionBusy.value && bossData.value.snapshotStatus === "SUCCESS",
+  "is-warning":
+    !bossCollectionBusy.value &&
+    ["PARTIAL", "FAILED"].includes(bossData.value.snapshotStatus),
+  "is-muted":
+    !bossCollectionBusy.value &&
+    (!bossChannelEnabled.value ||
+      !bossLoggedIn.value ||
+      hasActiveTask.value)
+}));
+
+const bossCollectionUpdatedText = computed(() => {
+  const collectedAt = Number(bossData.value.lastCollectedAt || 0);
+  if (!collectedAt) return "本地暂无完整采集结果";
+  const time = new Date(collectedAt);
+  if (Number.isNaN(time.getTime())) return "本地暂无完整采集结果";
+  return `最近成功采集 ${time.toLocaleString("zh-CN", { hour12: false })}`;
+});
+
+const hasExecutableReplySession = computed(() => {
+  const client = aiRecruitClient.value;
+  return Boolean(
+    client.clientSessionId &&
+      Number(client.sessionEpoch) > 0 &&
+      ["READY", "BUSY"].includes(client.state) &&
+      client.channelLoginState === "LOGGED_IN"
+  );
+});
+
+const canTriggerReplyTask = computed(() => {
+  const plan = aiRecruitDayPlan.value;
+  return Boolean(
+    !loading.value &&
+      !loadError.value &&
+      !triggeringReplyTask.value &&
+      hasExecutableReplySession.value &&
+      plan?.searchCompletedAt &&
+      isReplyPlanManuallyTriggerable(plan?.status, plan?.lastErrorCode)
+  );
+});
+
+const replyTaskStatusText = computed(() => {
+  const client = aiRecruitClient.value;
+  const plan = aiRecruitDayPlan.value;
+  if (!client.clientSessionId) return "客户端会话未就绪";
+  if (!hasExecutableReplySession.value) return "BOSS 会话不可执行";
+  if (!plan) return "今日日计划未生成";
+  if (["SEARCHING", "WAITING_WINDOW", "MANUAL_SEARCHING"].includes(plan.status)) {
+    return "等待自动搜索完成";
+  }
+  if (plan.status === "REPLY_WAITING") return "已排队";
+  if (plan.status === "REPLY_RUNNING") return "执行中";
+  if (plan.status === "COMPLETED") {
+    return manualReplyTriggerVisible ? "可手动执行" : "今日回复已结束";
+  }
+  if (plan.status === "STOPPED" && isReplyPlanRecoverableStopCode(plan.lastErrorCode)) {
+    const errorCode = String(plan.lastErrorCode || "").toUpperCase();
+    if (errorCode === "CLIENT_CLOSED") return "客户端已关闭，可手动恢复";
+    if (errorCode === "SESSION_SUPERSEDED") return "客户端会话已重连，可手动重试";
+    return "任务执行中断，可手动重试";
+  }
+  if (["STOPPED", "FAILED"].includes(plan.status)) return "任务已停止";
+  return "暂不可执行";
+});
+
+const replyTaskNextText = computed(() => {
+  const plan = aiRecruitDayPlan.value;
+  if (!plan?.nextReplyAt) return "";
+  const time = new Date(plan.nextReplyAt);
+  if (Number.isNaN(time.getTime())) return "";
+  return `计划执行 ${time.toLocaleString("zh-CN", { hour12: false })}`;
+});
+
 const canSave = computed(
   () =>
     !loading.value &&
     !loadError.value &&
     !hasActiveTask.value &&
-    !validationError.value &&
-    selectedSlots.length >= 1 &&
-    selectedSlots.length <= 2
+    !bossCollectionBusy.value
 );
 
 watch(visible, (val) => {
@@ -432,28 +557,8 @@ watch(visible, (val) => {
 async function loadConfig() {
   loading.value = true;
   loadError.value = "";
-  selectedSlots.splice(0);
-  loadChannelConfig();
   try {
-    const res = await getRuntimePolicyConfig();
-    const data = res?.data || {};
-    includeHolidays.value = !!(data.allowHoliday || data.allowWeekend);
-
-    const periods = Array.isArray(data.workPeriods) ? data.workPeriods : [];
-    const matchedIds = periods
-      .map((p) => {
-        const slot = WORK_SLOTS.find(
-          (s) => s.start === p.startTime && s.end === p.endTime
-        );
-        return slot ? slot.id : null;
-      })
-      .filter(Boolean);
-
-    if (matchedIds.length === 0) {
-      selectedSlots.push("morning", "afternoon");
-    } else {
-      selectedSlots.push(...matchedIds);
-    }
+    loadChannelConfig();
   } catch (e) {
     console.error("[SettingsModal] loadConfig failed:", e);
     loadError.value = e?.response?.data?.message || e?.message || "加载配置失败";
@@ -477,54 +582,8 @@ function isChannelSelectionLocked(channel) {
   return visibleChannelConfig.value.filter((item) => item.enableConfig).length <= 1;
 }
 
-function toggleSlot(id) {
-  if (hasActiveTask.value) return;
-  const idx = selectedSlots.indexOf(id);
-  if (idx >= 0) {
-    if (selectedSlots.length <= 1) return;
-    selectedSlots.splice(idx, 1);
-  } else {
-    if (selectedSlots.length >= 2) return;
-    selectedSlots.push(id);
-  }
-  validateSelection();
-}
-
-function validateSelection() {
-  validationError.value = "";
-  if (selectedSlots.length < 1 || selectedSlots.length > 2) {
-    validationError.value = "请勾选 1-2 个工作时段";
-    return;
-  }
-  const picked = selectedSlots
-    .map((id) => WORK_SLOTS.find((s) => s.id === id))
-    .filter(Boolean)
-    .map((s) => ({ s: toMin(s.start), e: toMin(s.end) }))
-    .sort((a, b) => a.s - b.s);
-  for (let i = 1; i < picked.length; i++) {
-    if (picked[i].s < picked[i - 1].e) {
-      validationError.value = "所选时段存在重叠，请重新选择";
-      return;
-    }
-  }
-}
-
-function toMin(hhmm) {
-  const [h, m] = (hhmm || "").split(":").map(Number);
-  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
-}
-
 async function handleSave() {
   if (!canSave.value) return;
-  validateSelection();
-  if (validationError.value) {
-    $q.notify({
-      type: "negative",
-      message: validationError.value,
-      position: "top"
-    });
-    return;
-  }
   if (hasActiveTask.value) {
     $q.notify({
       type: "warning",
@@ -536,14 +595,6 @@ async function handleSave() {
 
   saving.value = true;
   try {
-    const payload = {
-      workPeriods: selectedSlots
-        .map((id) => WORK_SLOTS.find((s) => s.id === id))
-        .filter(Boolean)
-        .sort((a, b) => toMin(a.start) - toMin(b.start))
-        .map((s) => ({ startTime: s.start, endTime: s.end }))
-    };
-    const res = await putRuntimePolicyConfig(payload);
     applyChannelEnableConfig(
       store,
       channelConfig.value.map((channel) => ({
@@ -558,7 +609,13 @@ async function handleSave() {
       position: "top",
       timeout: 1500
     });
-    emit("saved", res?.data || payload);
+    emit("saved", {
+      channels: channelConfig.value.map((channel) => ({
+        key: channel.key,
+        name: channel.name,
+        enableConfig: channel.enableConfig !== false
+      }))
+    });
     visible.value = false;
   } catch (e) {
     console.error("[SettingsModal] save failed:", e);
@@ -567,6 +624,97 @@ async function handleSave() {
     $q.notify({ type: "negative", message: msg, position: "top", timeout: 3000 });
   } finally {
     saving.value = false;
+  }
+}
+
+async function handleTriggerReplyTask() {
+  if (!canTriggerReplyTask.value) return;
+  const client = aiRecruitClient.value;
+  triggeringReplyTask.value = true;
+  try {
+    const data = assertAiRecruitApiSuccess(
+      await triggerAiRecruitReplyTask({
+        clientSessionId: client.clientSessionId,
+        sessionEpoch: Number(client.sessionEpoch)
+      }),
+      {
+        fallbackCode: "REPLY_TASK_TRIGGER_FAILED",
+        fallbackMessage: "回复任务触发失败，请稍后重试"
+      }
+    );
+    store.commit("applyAiRecruitReplyTaskTrigger", data);
+    $q.notify({
+      type: "positive",
+      message: data.idempotent ? "回复任务已在执行队列中" : "回复任务已触发",
+      position: "top",
+      timeout: 1800
+    });
+  } catch (e) {
+    const msg =
+      e?.response?.data?.message || e?.message || "回复任务触发失败，请稍后重试";
+    $q.notify({ type: "negative", message: msg, position: "top", timeout: 3200 });
+  } finally {
+    triggeringReplyTask.value = false;
+  }
+}
+
+async function handleTriggerBossSnapshotCollection() {
+  if (!canTriggerBossCollection.value) return;
+  triggeringBossCollection.value = true;
+  try {
+    const result = await ensureBossSnapshot(store, {
+      force: true,
+      reason: "settings_manual_collection"
+    });
+    if (result?.status === "SUCCESS") {
+      $q.notify({
+        type: "positive",
+        message: "BOSS 账号、职位和权益已更新",
+        position: "top",
+        timeout: 2200
+      });
+      return;
+    }
+    if (result?.status === "PARTIAL") {
+      $q.notify({
+        type: "warning",
+        message: "BOSS 权益已部分更新，请查看控制台 [BOSS采集] 日志",
+        position: "top",
+        timeout: 4000
+      });
+      return;
+    }
+    if (result?.skipped) {
+      const skippedMessages = {
+        not_in_electron_client: "仅桌面客户端支持采集 BOSS 权益",
+        boss_disabled_by_user: "请先启用 BOSS 渠道",
+        boss_not_logged_in: "请先登录 BOSS 账号"
+      };
+      $q.notify({
+        type: "warning",
+        message:
+          skippedMessages[result.skipped] || "当前无法采集 BOSS 权益",
+        position: "top",
+        timeout: 3000
+      });
+      return;
+    }
+    $q.notify({
+      type: "negative",
+      message: "BOSS 权益采集失败，请查看控制台 [BOSS采集] 日志",
+      position: "top",
+      timeout: 4000
+    });
+  } catch (error) {
+    console.error("[SettingsModal] BOSS snapshot collection failed:", error);
+    $q.notify({
+      type: "negative",
+      message: "BOSS 权益采集失败，请稍后重试",
+      position: "top",
+      timeout: 4000
+    });
+  } finally {
+    triggeringBossCollection.value = false;
   }
 }
 
@@ -871,151 +1019,178 @@ function handleBackdropClick() {
   font-weight: 700;
 }
 
-// ===== 时段卡片 =====
-.sm-slot-list {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 8px;
+// ===== BOSS 权益采集 =====
+.sm-boss-status-chip {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f5f5f5;
+  color: #737373;
+  font-size: 10px;
+  font-weight: 700;
+
+  &.is-active {
+    background: #eff6ff;
+    color: #2563eb;
+  }
+  &.is-success {
+    background: #ecfdf5;
+    color: #0f766e;
+  }
+  &.is-warning {
+    background: #fffbeb;
+    color: #b45309;
+  }
+  &.is-muted {
+    background: #f5f5f5;
+    color: #a3a3a3;
+  }
 }
-.sm-slot-card {
+.sm-boss-collection-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   padding: 12px;
-  border-radius: 8px;
   border: 1px solid #e5e5e5;
-  background: rgba(255, 255, 255, 0.5);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover:not(.is-selected):not(.is-disabled) {
-    border-color: #d4d4d4;
-  }
-  &.is-selected {
-    background: #ffffff;
-    border-color: #15b8a6;
-    // 模拟 Tailwind ring-1 ring-primary-500/20
-    box-shadow: 0 0 0 1px rgba(21, 184, 166, 0.2);
-  }
-  &.is-disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-}
-.sm-slot-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.sm-slot-icon-box {
-  width: 32px;
-  height: 32px;
   border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #f5f5f5;
-  color: #a3a3a3;
-  transition: background 0.15s, color 0.15s;
-
-  svg {
-    width: 16px;
-    height: 16px;
-  }
-  &.is-selected {
-    background: #15b8a6;
-    color: #ffffff;
-  }
+  background: #ffffff;
 }
-.sm-slot-meta {
+.sm-boss-collection-meta {
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  line-height: 1.2;
+  gap: 4px;
 }
-.sm-slot-name {
+.sm-boss-collection-title {
+  color: #262626;
   font-size: 12px;
   font-weight: 700;
+}
+.sm-boss-collection-time {
   color: #737373;
-  &.is-selected {
-    color: #262626;
-  }
+  font-size: 10px;
 }
-.sm-slot-duration {
-  font-size: 9px;
-  color: #a3a3a3;
-}
-.sm-slot-check {
-  width: 16px;
-  height: 16px;
-  color: #15b8a6;
-  flex-shrink: 0;
-}
-
-// ===== 节假日复选框 =====
-.sm-holidays {
-  margin-top: 24px;
-  padding-top: 16px;
-  border-top: 1px solid rgba(229, 229, 229, 0.6);
-}
-.sm-holidays-row {
-  display: flex;
+.sm-boss-collection-btn {
+  min-width: 164px;
+  min-height: 34px;
+  padding: 7px 12px;
+  border: 1px solid #15b8a6;
+  border-radius: 8px;
+  background: #15b8a6;
+  color: #ffffff;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 
-  &.is-disabled {
-    opacity: 0.6;
+  svg {
+    width: 14px;
+    height: 14px;
+  }
+  &:hover:not(:disabled) {
+    background: #0d9488;
+    border-color: #0d9488;
+  }
+  &:disabled {
+    background: #f5f5f5;
+    border-color: #e5e5e5;
+    color: #a3a3a3;
     cursor: not-allowed;
   }
 }
-.sm-holidays-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.sm-checkbox {
-  width: 16px;
-  height: 16px;
-  border-radius: 3px;
-  border: 1px solid #d4d4d4;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #ffffff;
-  transition: all 0.15s;
 
-  svg {
-    width: 12px;
-    height: 12px;
-    color: #ffffff;
-  }
-  &.is-checked {
-    background: #15b8a6;
-    border-color: #15b8a6;
-  }
+// ===== 回复任务 =====
+.sm-reply-status-chip {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #0f766e;
+  font-size: 10px;
+  font-weight: 700;
 }
-.sm-holidays-label {
+.sm-reply-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  background: #ffffff;
+}
+.sm-reply-task-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sm-reply-task-title {
+  color: #262626;
   font-size: 12px;
   font-weight: 700;
-  color: #404040;
 }
-.sm-holidays-hint {
+.sm-reply-task-time {
+  color: #737373;
   font-size: 10px;
-  color: #a3a3a3;
+}
+.sm-reply-trigger-btn {
+  min-width: 148px;
+  min-height: 34px;
+  padding: 7px 12px;
+  border: 1px solid #15b8a6;
+  border-radius: 8px;
+  background: #15b8a6;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+
+  svg {
+    width: 14px;
+    height: 14px;
+  }
+  &:hover:not(:disabled) {
+    background: #0d9488;
+    border-color: #0d9488;
+  }
+  &:disabled {
+    background: #f5f5f5;
+    border-color: #e5e5e5;
+    color: #a3a3a3;
+    cursor: not-allowed;
+  }
 }
 
-// ===== 底部 hint + 校验错误 =====
+@media (max-width: 520px) {
+  .sm-boss-collection-row,
+  .sm-reply-task-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .sm-boss-collection-btn,
+  .sm-reply-trigger-btn {
+    width: 100%;
+  }
+}
+
+// ===== 底部 hint =====
 .sm-foot-hint {
   margin: 16px 0 0;
   font-size: 9px;
   color: #a3a3a3;
-  line-height: 1.2;
-}
-.sm-validation-error {
-  margin: 8px 0 0;
-  font-size: 10px;
-  color: #dc2626;
-  font-weight: 700;
   line-height: 1.2;
 }
 

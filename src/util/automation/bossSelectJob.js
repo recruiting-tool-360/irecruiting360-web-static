@@ -45,6 +45,7 @@
 
 import notify from "src/util/notify";
 import { normalizeBossJobId } from "src/util/bossSearchFilters";
+import { runBossRecommendClickWithVipMaskGuard } from "src/util/automation/bossRecommendMaskGuard";
 
 const DEFAULT_INITIAL_WAIT_TIMEOUT_MS = 15_000;    // 页面 DOM 就绪的最长等待，命中后提前继续
 const DEFAULT_DROPDOWN_READY_TIMEOUT_MS = 15_000;  // 下拉 DOM 就绪的最长等待，命中后提前继续
@@ -81,6 +82,12 @@ function buildOptionSelector(encryptJobId) {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function clickOnBossTab(tabId, options) {
+  return runBossRecommendClickWithVipMaskGuard(tabId, () =>
+    window.api.automation.clickOnTab(options)
+  );
 }
 
 function randomBetween(min, max) {
@@ -627,7 +634,7 @@ export async function selectJobInBossRecommend(tabId, encryptJobId, opts = {}) {
     // 的 offset 算 viewport 绝对坐标，所以这里直接传 selector 就行。
     onProgress("openingDropdown", { selector: triggerSelector });
     console.log(`[任务流程] [bossSelectJob] CDP click ${triggerSelector}（打开职位下拉）`);
-    const openRes = await window.api.automation.clickOnTab({
+    const openRes = await clickOnBossTab(tabId, {
       tabId,
       selector: triggerSelector,
       pressHoldMs: 50,
@@ -731,7 +738,7 @@ export async function selectJobInBossRecommend(tabId, encryptJobId, opts = {}) {
     if (currentSelectedJobId && currentSelectedJobId === encryptJobId) {
       // ★ 已经选中目标 → 不点 li，关闭下拉
       console.log(`[任务流程] [bossSelectJob] ✅ 已经选中目标职位 → 跳过 li click，关闭下拉`);
-      const closeRes = await window.api.automation.clickOnTab({
+      const closeRes = await clickOnBossTab(tabId, {
         tabId,
         selector: triggerSelector,
         pressHoldMs: 50,
@@ -802,7 +809,7 @@ export async function selectJobInBossRecommend(tabId, encryptJobId, opts = {}) {
     // 这个时间戳能保证 waitForResponse 只接收"click 之后"的响应，避免
     // 命中页面初始加载时的旧首屏数据。必须在滚动完成后记录。
     const liClickedAt = Date.now();
-    const selectRes = await window.api.automation.clickOnTab({
+    const selectRes = await clickOnBossTab(tabId, {
       tabId,
       selector: optionSelector,
       pressHoldMs: 50,

@@ -1,3 +1,5 @@
+import { sanitizeLogUrl, summarizeErrorForLog } from './logRedaction'
+
 /**
  * Electron 主进程端的 deep link 解析模块。
  * 与 SPA 端 src/util/deepLinkCodec.js 保持算法一致：
@@ -84,7 +86,10 @@ export function parseDeepLink(url: string): ParsedDeepLink | null {
     const payload = decodePayload(d)
     return { action, version, payload, rawUrl: url }
   } catch (e) {
-    console.error('[deepLinkCodec] parse failed for url:', url, e)
+    console.error('[deepLinkCodec] parse failed', {
+      url: sanitizeLogUrl(url),
+      error: summarizeErrorForLog(e)
+    })
     return null
   }
 }

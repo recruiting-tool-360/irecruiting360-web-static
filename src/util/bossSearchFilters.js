@@ -4,6 +4,12 @@ export const BOSS_FILTER_DEFAULTS = Object.freeze({
   exchangeResume: 1
 });
 
+export const AI_RECRUIT_BOSS_FILTER_DEFAULTS = Object.freeze({
+  activeness: 0,
+  viewResume: 0,
+  exchangeResume: 0
+});
+
 export const BOSS_ACTIVE_OPTIONS = [
   { value: 0, label: "不限" },
   { value: 1, label: "刚刚活跃" },
@@ -79,7 +85,7 @@ function normalizeValue(value, allowedValues, fallback) {
   return allowedValues.includes(mapped) ? mapped : fallback;
 }
 
-export function normalizeBossFilters(source) {
+function normalizeBossFiltersWithDefaults(source, defaults) {
   const raw = parseObject(source) || {};
   const criteria = parseObject(raw.criteria) || {};
   const merged = { ...criteria, ...raw };
@@ -87,19 +93,43 @@ export function normalizeBossFilters(source) {
     activeness: normalizeValue(
       merged.activeness !== undefined ? merged.activeness : merged.bossActiveLevel,
       BOSS_ACTIVE_OPTIONS.map((option) => option.value),
-      BOSS_FILTER_DEFAULTS.activeness
+      defaults.activeness
     ),
     viewResume: normalizeValue(
       merged.viewResume !== undefined ? merged.viewResume : merged.bossNotViewed,
       BOSS_NOT_VIEWED_OPTIONS.map((option) => option.value),
-      BOSS_FILTER_DEFAULTS.viewResume
+      defaults.viewResume
     ),
     exchangeResume: normalizeValue(
       merged.exchangeResume !== undefined ? merged.exchangeResume : merged.bossResumeExchange,
       BOSS_RESUME_EXCHANGE_OPTIONS.map((option) => option.value),
-      BOSS_FILTER_DEFAULTS.exchangeResume
+      defaults.exchangeResume
     )
   };
+}
+
+export function normalizeBossFilters(source) {
+  return normalizeBossFiltersWithDefaults(source, BOSS_FILTER_DEFAULTS);
+}
+
+/**
+ * AI 寻聘职位配置明确支持“三项均不限”。
+ * 缺失上下文的默认值单独使用全 0，避免恢复失败时回退到历史 BOSS 默认筛选并打开筛选弹窗。
+ */
+export function normalizeAiRecruitBossFilters(source) {
+  return normalizeBossFiltersWithDefaults(source, AI_RECRUIT_BOSS_FILTER_DEFAULTS);
+}
+
+export function buildBossFilterLabels(filters) {
+  const normalized = normalizeBossFilters(filters);
+  return [
+    ["活跃度", normalized.activeness, ["不限", "刚刚活跃", "今日活跃", "3日内活跃", "本周活跃", "本月活跃"]],
+    ["近期没有看过", normalized.viewResume, ["不限", "近14天没有"]],
+    ["是否与同事交换简历", normalized.exchangeResume, ["不限", "近一个月没有"]]
+  ]
+    .filter(([, value]) => Number(value) !== 0)
+    .map(([name, value, labels]) => ({ name, value: labels[Number(value)] || "" }))
+    .filter((item) => item.value);
 }
 
 export function extractBossFilters(condition) {

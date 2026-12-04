@@ -21,10 +21,22 @@
  */
 
 import { lookupGeekId } from "src/util/automation/recommendGeekIdMap";
+import {
+  createBossRecommendGreetingNotConfirmedResult,
+  isBossLoginLocation,
+  resolveBossRecommendGreetingProbe
+} from "src/util/automation/bossRecommendGreetingConfirmation";
+import {
+  BOSS_ENTITLEMENT_REQUIRED,
+  detectBossEntitlementDialog
+} from "src/util/automation/bossEntitlementDialog";
 
 const BOSS_CHANNEL = "boss";
 /** 推荐牛人列表的 URL 片段（宿主 chat 页 + 内嵌 iframe 页都算） */
 const RECOMMEND_URL_PATTERNS = ["/web/chat/recommend", "/web/frame/recommend"];
+const GREET_CONFIRM_ATTRIBUTE = "data-ikz-recommend-greet-confirm";
+const GREET_CONFIRM_TIMEOUT_MS = 6_000;
+const GREET_CONFIRM_POLL_MS = 300;
 
 function isInElectronClient() {
   return Boolean(
@@ -314,6 +326,240 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function buildGreetingConfirmationScript(geekIds, geekName) {
+  return `
+(function readBossRecommendGreetingConfirmation() {
+  var wantedIds = ${JSON.stringify(geekIds)};
+  var wantedName = ${JSON.stringify(geekName || "")};
+  var markerAttr = ${JSON.stringify(GREET_CONFIRM_ATTRIBUTE)};
+
+  function normId(value) {
+    return String(value == null ? '' : value).replace(/~+$/, '');
+  }
+  function normText(value) {
+    return String(value == null ? '' : value).replace(/\\s+/g, '').trim();
+  }
+  function isVisible(el) {
+    if (!el) return false;
+    var rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    var win = el.ownerDocument.defaultView || window;
+    var style = win.getComputedStyle(el);
+    return style.display !== 'none' &&
+      style.visibility !== 'hidden' &&
+      parseFloat(style.opacity || '1') > 0;
+  }
+  function documents() {
+    var result = [{ doc: document, label: 'mainFrame' }];
+    var iframes = document.querySelectorAll('iframe');
+    for (var i = 0; i < iframes.length; i++) {
+      try {
+        if (iframes[i].contentDocument) {
+          result.push({
+            doc: iframes[i].contentDocument,
+            label: iframes[i].src || ('iframe[' + i + ']')
+          });
+        }
+      } catch (error) {}
+    }
+    return result;
+  }
+  function readAction(wrap) {
+    var continueButton = wrap.querySelector('.btn-continue');
+    if (isVisible(continueButton) && !continueButton.disabled) {
+      return { action: 'continue', element: continueButton };
+    }
+    var greetButton = wrap.querySelector('.btn-greet');
+    if (isVisible(greetButton) && !greetButton.disabled) {
+      return { action: 'greet', element: greetButton };
+    }
+    var disabledAction = wrap.querySelector('.btn-continue, .btn-greet, .operate-side button');
+    if (disabledAction && isVisible(disabledAction)) {
+      return { action: 'disabled', element: disabledAction };
+    }
+    return { action: '', element: null };
+  }
+
+  var docs = documents();
+  var pageText = document.body ? String(document.body.innerText || '') : '';
+  var greetingDialogVisible = false;
+  var confirmSelector = '';
+
+  for (var di = 0; di < docs.length; di++) {
+    var oldTargets = docs[di].doc.querySelectorAll('[' + markerAttr + ']');
+    for (var oi = 0; oi < oldTargets.length; oi++) oldTargets[oi].removeAttribute(markerAttr);
+
+    var dialog = docs[di].doc.querySelector('.dialog-wrap.dialog-chat-greeting');
+    var confirm = dialog && dialog.querySelector('.buttons button.btn');
+    if (isVisible(dialog) && isVisible(confirm)) {
+      greetingDialogVisible = true;
+      confirm.setAttribute(markerAttr, 'confirm');
+      confirmSelector = '[' + markerAttr + '="confirm"]';
+    }
+  }
+
+  var wantedSet = {};
+  for (var wi = 0; wi < wantedIds.length; wi++) {
+    var wantedId = normId(wantedIds[wi]);
+    if (wantedId) wantedSet[wantedId] = true;
+  }
+
+  var candidates = [];
+  for (var fi = 0; fi < docs.length; fi++) {
+    var nodes = docs[fi].doc.querySelectorAll('[data-geekid],[data-geek]');
+    for (var ni = 0; ni < nodes.length; ni++) {
+      var id = nodes[ni].getAttribute('data-geekid') || nodes[ni].getAttribute('data-geek') || '';
+      var wrap = (nodes[ni].closest && (nodes[ni].closest('.candidate-card-wrap') || nodes[ni].closest('li.card-item'))) || nodes[ni].parentElement || nodes[ni];
+      var nameEl = wrap.querySelector('.name') || wrap.querySelector('.name-wrap .name');
+      candidates.push({
+        id: id,
+        normalizedId: normId(id),
+        name: normText(nameEl && nameEl.textContent),
+        wrap: wrap,
+        foundIn: docs[fi].label
+      });
+    }
+  }
+
+  var matched = null;
+  for (var ci = 0; ci < candidates.length; ci++) {
+    if (candidates[ci].normalizedId && wantedSet[candidates[ci].normalizedId]) {
+      matched = candidates[ci];
+      break;
+    }
+  }
+  if (!matched && wantedName) {
+    var nameMatches = candidates.filter(function(item) {
+      return item.name === normText(wantedName);
+    });
+    if (nameMatches.length === 1) matched = nameMatches[0];
+  }
+
+  if (!matched) {
+    return {
+      candidateFound: false,
+      greetingDialogVisible: greetingDialogVisible,
+      confirmSelector: confirmSelector,
+      url: location.href,
+      pageText: pageText.slice(0, 800)
+    };
+  }
+
+  var action = readAction(matched.wrap);
+  return {
+    candidateFound: true,
+    action: action.action,
+    actionText: String(action.element ? action.element.textContent : matched.wrap.innerText || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 240),
+    matchedId: matched.id,
+    foundIn: matched.foundIn,
+    greetingDialogVisible: greetingDialogVisible,
+    confirmSelector: confirmSelector,
+    url: location.href,
+    pageText: pageText.slice(0, 800)
+  };
+})();
+`;
+}
+
+async function readGreetingConfirmation(tabId, geekIds, geekName) {
+  const res = await window.api.automation.evalOnTab({
+    tabId,
+    code: buildGreetingConfirmationScript(geekIds, geekName)
+  });
+  if (!res?.ok) {
+    throw new Error(
+      res?.error?.message || res?.error?.code || "读取 BOSS 打招呼确认状态失败"
+    );
+  }
+  return res.result || {};
+}
+
+async function waitForGreetingConfirmation(tabId, geekIds, geekName) {
+  const startedAt = Date.now();
+  let dialogConfirmed = false;
+
+  while (Date.now() - startedAt < GREET_CONFIRM_TIMEOUT_MS) {
+    let currentTab = null;
+    try {
+      const tabs = await window.api.tabs.list();
+      currentTab = (Array.isArray(tabs) ? tabs : []).find((item) => item?.id === tabId);
+      if (currentTab && isBossLoginLocation(currentTab.url)) {
+        return {
+          ok: false,
+          code: "LOGIN_EXPIRED",
+          message: "BOSS 登录已失效，请重新登录后再试",
+          tabId
+        };
+      }
+    } catch (error) {
+      console.warn("[bossRecommendGreet] 读取 BOSS tab 状态失败（继续确认）:", error?.message || error);
+    }
+
+    let entitlement;
+    try {
+      entitlement = await detectBossEntitlementDialog(tabId);
+    } catch (error) {
+      if (currentTab?.url && isBossLoginLocation(currentTab.url)) {
+        return {
+          ok: false,
+          code: "LOGIN_EXPIRED",
+          message: "BOSS 登录已失效，请重新登录后再试",
+          tabId
+        };
+      }
+      throw error;
+    }
+    if (entitlement?.found) {
+      return {
+        ok: false,
+        code: BOSS_ENTITLEMENT_REQUIRED,
+        message: "BOSS直聘沟通权益不足，请开通权益后重试",
+        tabId
+      };
+    }
+
+    const probe = await readGreetingConfirmation(tabId, geekIds, geekName);
+    const resolved = resolveBossRecommendGreetingProbe(probe);
+    if (resolved.done) {
+      return { ...resolved, tabId, probe };
+    }
+
+    if (
+      resolved.needDialogConfirm &&
+      probe.confirmSelector &&
+      !dialogConfirmed
+    ) {
+      const confirmResult = await window.api.automation.clickOnTab({
+        tabId,
+        selector: probe.confirmSelector,
+        pressHoldMs: 50,
+        requireVisible: true
+      });
+      if (!confirmResult?.ok) {
+        return {
+          ok: false,
+          code: "GREETING_CONFIRM_FAILED",
+          message: confirmResult?.error?.message || "确认 BOSS 打招呼提示框失败",
+          tabId
+        };
+      }
+      dialogConfirmed = true;
+      await sleep(450);
+      continue;
+    }
+
+    await sleep(GREET_CONFIRM_POLL_MS);
+  }
+
+  return {
+    ...createBossRecommendGreetingNotConfirmedResult(),
+    tabId
+  };
+}
+
 /**
  * 在已打开的 BOSS 推荐牛人列表里，找到该牛人并自动点「打招呼」。
  *
@@ -478,7 +724,22 @@ export async function greetBossRecommendGeek(resume) {
     };
   }
 
-  return { ok: true, tabId };
+  try {
+    const confirmation = await waitForGreetingConfirmation(tabId, geekIds, geekName);
+    if (!confirmation.ok) return confirmation;
+    return {
+      ok: true,
+      tabId,
+      verificationReason: confirmation.reason
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "GREET_CONFIRM_READ_FAILED",
+      message: error?.message || "读取 BOSS 打招呼结果失败，请到推荐列表确认后重试",
+      tabId
+    };
+  }
 }
 
 export default {

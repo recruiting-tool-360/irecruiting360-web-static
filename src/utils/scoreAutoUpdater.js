@@ -1,4 +1,5 @@
 import { queryScoreList } from 'src/api/jobList/JobListApi';
+import { maskLogIdentifier } from 'src/util/logRedaction';
 
 /**
  * 把 AI 评分状态推到 Vuex（lazy 引入，避免 utils → store 循环依赖）。
@@ -227,7 +228,7 @@ class ScoreAutoUpdater {
     resumeList.forEach(resume => {
       // 确保简历对象有效
       if (!resume || typeof resume !== 'object') {
-        console.warn('[任务流程] 无效的简历对象:', resume);
+        console.warn('[任务流程] 无效的简历对象');
         return;
       }
 
@@ -244,7 +245,7 @@ class ScoreAutoUpdater {
           withoutScoreCount++;
           // console.log(`添加到待查询列表: ${resume.id}`);
         } else {
-          console.warn('[任务流程] 简历缺少ID:', resume);
+          console.warn('[任务流程] 简历缺少ID');
         }
       } else {
         // score >= 0 或 score === -2 的情况，都视为已有有效分数
@@ -252,7 +253,9 @@ class ScoreAutoUpdater {
       }
     });
 
-    console.log(`[任务流程] 简历分析完成: 有分数=${withScoreCount}, 无分数=${withoutScoreCount}, 待查询IDs=${Array.from(this.pendingResumeIds)}`);
+    console.log(`[任务流程] 简历分析完成: 有分数=${withScoreCount}, 无分数=${withoutScoreCount}`, {
+      pendingResumeIds: Array.from(this.pendingResumeIds).map(maskLogIdentifier)
+    });
     return withoutScoreCount;
   }
 
@@ -322,7 +325,9 @@ class ScoreAutoUpdater {
       //
       // 详细决策见 docs/11-task-channel-execute-and-detail.md §0.2。
       const data = await fetchScoresWithFallback(ids, this.channelKey, this.searchId);
-      console.log('[任务流程] API返回结果:', data);
+      console.log('[任务流程] API返回结果摘要:', {
+        count: Array.isArray(data) ? data.length : 0
+      });
 
       // 处理返回的分数
       if (data && Array.isArray(data) && data.length > 0) {

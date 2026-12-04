@@ -81,6 +81,8 @@ module.exports = configure(function (/* ctx */) {
         // ClientLauncher 根据这个值推断客户端发版渠道（release vs qa2 等）。
         // 由 CI 命令 export VUE_APP_ENV=test 注入。
         VUE_APP_ENV: process.env.VUE_APP_ENV || '',
+        VUE_APP_AI_RECRUIT_MANUAL_REPLY_TRIGGER_VISIBLE:
+          process.env.VUE_APP_AI_RECRUIT_MANUAL_REPLY_TRIGGER_VISIBLE || '',
         // 客户端发版渠道：决定 ClientLauncher 下载链接走 release 还是 qa2 等环境。
         //   - 'release' (默认) → http://download.ihr360.com/ikuaizhao/  i快招-<v>-<arch>.dmg
         //   - 'qa2'            → http://download.ihr360.com/ikuaizhao-qa2/  i快招 QA2-<v>-<arch>.dmg

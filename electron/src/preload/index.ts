@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import { redactSensitiveLogData } from '../main/util/logRedaction'
 
 /**
  * 渲染端可调用的业务能力（与 main 进程的 IPC handler 一一对应）
@@ -14,7 +15,7 @@ const recruitBridge = {
   openSiteWindow: (
     channel: string,
     url: string,
-    opts?: { bossMode?: 'main' | 'detail' }
+    opts?: { bossMode?: 'main' | 'detail'; background?: boolean }
   ): Promise<{ success: boolean; message?: string; tabId?: string }> =>
     ipcRenderer.invoke('recruit:openSiteWindow', channel, url, opts),
 
@@ -73,7 +74,7 @@ const recruitBridge = {
 
 /**
  * BOSS 常驻登录态监视：main 开一个常驻隐藏窗口加载 BOSS「我的职位列表」页，
- * 用导航 URL 判定登录态，并在登录时静默抓职位列表数据。
+ * 只用导航 URL 判定登录态，由 SPA 渠道同步流程决定是否自动触发本地快照采集。
  *
  * SPA（MainLayout）在客户端模式 + BOSS 渠道启用时调 start()，卸载/关闭渠道时 stop()。
  */
@@ -91,21 +92,6 @@ const bossWatcher = {
     const handler = (_e: unknown, data: { login: boolean; reason?: string }): void => callback(data)
     ipcRenderer.on('boss:loginStatusChanged', handler)
     return () => ipcRenderer.removeListener('boss:loginStatusChanged', handler)
-  },
-
-  /**
-   * 监听常驻页抓到的「我的职位列表」数据更新。
-   * @returns 取消订阅函数
-   */
-  onJobList: (
-    callback: (data: { ok: boolean; status?: number; url?: string; body?: unknown }) => void
-  ): (() => void) => {
-    const handler = (
-      _e: unknown,
-      data: { ok: boolean; status?: number; url?: string; body?: unknown }
-    ): void => callback(data)
-    ipcRenderer.on('boss:jobListUpdated', handler)
-    return () => ipcRenderer.removeListener('boss:jobListUpdated', handler)
   }
 }
 
@@ -122,6 +108,23 @@ const appWindow = {
     const handler = (): void => callback()
     ipcRenderer.on('app:window-focus', handler)
     return () => ipcRenderer.removeListener('app:window-focus', handler)
+  }
+}
+
+/** 客户端退出握手：SPA 发送已关闭会话心跳后通知主进程继续退出。 */
+const appLifecycle = {
+  onBeforeQuit: (callback: (data: { requestId: string }) => void): (() => void) => {
+    const handler = (_e: unknown, data: { requestId?: unknown }): void => {
+      const requestId = typeof data?.requestId === 'string' ? data.requestId : ''
+      if (requestId) callback({ requestId })
+    }
+    ipcRenderer.on('app:before-quit', handler)
+    return () => ipcRenderer.removeListener('app:before-quit', handler)
+  },
+  beforeQuitDone: (requestId: string): void => {
+    if (typeof requestId === 'string' && requestId) {
+      ipcRenderer.send('app:before-quit-done', requestId)
+    }
   }
 }
 
@@ -290,17 +293,23 @@ const ihrBridge = {
 
   assignPositions: (req: Record<string, unknown>): Promise<IhrApiResult> => {
     const phase = req?.isSelectPosition === true ? 'phase-2' : 'phase-1'
-    console.info(`[IHR Action][preload] assignPositions:${phase}:request`, req)
+    console.info(
+      `[IHR Action][preload] assignPositions:${phase}:request`,
+      redactSensitiveLogData(req)
+    )
     return ipcRenderer.invoke('ihrBridge:assignPositions', req).then((result) => {
-      console.info(`[IHR Action][preload] assignPositions:${phase}:response`, result)
+      console.info(
+        `[IHR Action][preload] assignPositions:${phase}:response`,
+        redactSensitiveLogData(result)
+      )
       return result as IhrApiResult
     })
   },
 
   addPools: (req: Record<string, unknown>): Promise<IhrApiResult> => {
-    console.info('[IHR Action][preload] addPools:invoke', req)
+    console.info('[IHR Action][preload] addPools:invoke', redactSensitiveLogData(req))
     return ipcRenderer.invoke('ihrBridge:addPools', req).then((result) => {
-      console.info('[IHR Action][preload] addPools:returned', result)
+      console.info('[IHR Action][preload] addPools:returned', redactSensitiveLogData(result))
       return result as IhrApiResult
     })
   },
@@ -347,7 +356,26 @@ const ihrBridge = {
     expireAt: number
     remainMs: number
     expired: boolean
+    tokenGeneration: number
   }> => ipcRenderer.invoke('ihrBridge:getAccessTokenStatus'),
+
+  onAuthExpired: (
+    callback: (event: {
+      tokenGeneration: number
+      code?: number | string
+      message: string
+      httpStatus?: number
+      sourcePath: string
+      occurredAt: number
+    }) => void
+  ): (() => void) => {
+    const handler = (_event: unknown, payload: unknown): void =>
+      callback(payload as Parameters<typeof callback>[0])
+    ipcRenderer.on('ihrBridge:authExpired', handler)
+    return () => {
+      ipcRenderer.removeListener('ihrBridge:authExpired', handler)
+    }
+  },
 
   /**
    * 引导用户登录 i 人事 manage 系统。
@@ -376,7 +404,7 @@ interface IhrApiResult<T = unknown> {
   message?: string
   data?: T
   httpStatus?: number
-  errorCode?: 'NOT_LOGGED_IN' | 'NETWORK' | 'PARSE' | 'OTHER'
+  errorCode?: 'NOT_LOGGED_IN' | 'AUTH_EXPIRED' | 'NETWORK' | 'PARSE' | 'OTHER'
 }
 
 /**
@@ -575,8 +603,25 @@ const automation = {
     channelName?: string
     /** 只覆盖这些 channel 的 tab（如 ['boss']）；缺省覆盖所有招聘站 tab */
     coverChannels?: string[]
-  }): Promise<{ ok: boolean }> => ipcRenderer.invoke('automation:showOverlay', payload ?? {}),
-  hideOverlay: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('automation:hideOverlay'),
+    ownerId?: string
+  }): Promise<{
+    ok: boolean
+    ready: boolean
+    ownerId: string
+    state: 'IDLE' | 'PREPARING' | 'VISIBLE' | 'CLOSING'
+    error?: string
+    ignored?: boolean
+  }> => ipcRenderer.invoke('automation:showOverlay', payload ?? {}),
+  hideOverlay: (payload?: {
+    ownerId?: string
+  }): Promise<{
+    ok: boolean
+    ready: boolean
+    ownerId: string
+    state: 'IDLE' | 'PREPARING' | 'VISIBLE' | 'CLOSING'
+    error?: string
+    ignored?: boolean
+  }> => ipcRenderer.invoke('automation:hideOverlay', payload ?? {}),
   isOverlayVisible: (): Promise<boolean> => ipcRenderer.invoke('automation:isOverlayVisible'),
 
   /**
@@ -608,6 +653,8 @@ const automation = {
     hoverSelector?: string
     /** hover 后等待目标按钮完成显示的时间。 */
     hoverWaitMs?: number
+    /** 敏感点击：按下前和释放前都要求明确命中目标。 */
+    strictHitTest?: boolean
   }): Promise<{
     ok: boolean
     data?: {
@@ -621,6 +668,26 @@ const automation = {
     error?: { code: string; message: string }
     logs: string[]
   }> => ipcRenderer.invoke('automation:clickOnTab', opts),
+
+  /** 仅向 BOSS 固定回复输入框写入受控文本。 */
+  typeBossReplyMessage: (opts: {
+    tabId: string
+    text: string
+  }): Promise<{
+    ok: boolean
+    data?: {
+      selector: string
+      textLength: number
+      inputMode?: 'hybridHumanize'
+      retryCount?: number
+      asciiKeyEventCount?: number
+      unicodeInsertCount?: number
+      correctionCount?: number
+      elapsedMs: number
+    }
+    error?: { code: string; message: string }
+    logs: string[]
+  }> => ipcRenderer.invoke('automation:typeBossReplyMessage', opts),
 
   mouseWheel: (opts: {
     tabId: string
@@ -798,7 +865,7 @@ const browserBridge = {
  *   if (r.ok) { const body = r.data.bodyJson }
  */
 ipcRenderer.on('siteNetwork:bossResumeTrace', (_event, entry) => {
-  console.log(`[任务流程] [网络监听] ${entry.stage}`, entry)
+  console.log(`[任务流程] [网络监听] ${entry?.stage || 'unknown'}`, redactSensitiveLogData(entry))
 })
 
 const siteNetwork = {
@@ -992,6 +1059,7 @@ if (process.contextIsolated) {
       recruitBridge,
       bossWatcher,
       appWindow,
+      appLifecycle,
       clientRecovery,
       handover,
       tabs,
@@ -1015,6 +1083,7 @@ if (process.contextIsolated) {
     recruitBridge,
     bossWatcher,
     appWindow,
+    appLifecycle,
     clientRecovery,
     handover,
     tabs,

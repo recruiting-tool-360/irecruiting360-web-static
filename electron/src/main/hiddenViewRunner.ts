@@ -23,6 +23,11 @@
  */
 
 import { BrowserWindow, ipcMain, session } from 'electron'
+import {
+  sanitizeLogText,
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from './util/logRedaction'
 
 /** 桌面 Chrome UA（与 TabManager 中保持一致，避免 BOSS 等站点感知到不同 UA） */
 const DESKTOP_CHROME_UA =
@@ -235,7 +240,9 @@ export async function captureFromHiddenView(
   const hostEtld = pageHost.split('.').slice(-2).join('.')
   /** main 进程日志前缀，方便从 dev:el:local 终端定位 */
   const tag = `[hiddenView ${pageHost}]`
-  console.log(`${tag} start partition=${req.partition} url=${req.pageUrl} timeoutMs=${timeoutMs}`)
+  console.log(
+    `${tag} start partition=${req.partition} url=${sanitizeLogUrl(req.pageUrl)} timeoutMs=${timeoutMs}`
+  )
 
   return await new Promise<HiddenCaptureResult>((resolve) => {
     const finish = (result: HiddenCaptureResult): void => {
@@ -279,13 +286,13 @@ export async function captureFromHiddenView(
           return '<unknown>'
         }
       })()
-      log(`finalUrl=${finalUrl}`)
+      log(`finalUrl=${sanitizeLogUrl(finalUrl)}`)
       if (seenZhipinUrls.length === 0) {
         log(`saw 0 requests on host=${hostEtld || pageHost} during ${timeoutMs}ms`)
       } else {
         log(`saw ${seenZhipinUrls.length} requests on host=${hostEtld || pageHost}:`)
         for (const r of seenZhipinUrls.slice(0, 30)) {
-          log(`  - ${r.method} ${r.status ?? '?'} ${r.url}`)
+          log(`  - ${r.method} ${r.status ?? '?'} ${sanitizeLogUrl(r.url)}`)
         }
         if (seenZhipinUrls.length > 30) {
           log(`  ... and ${seenZhipinUrls.length - 30} more`)
@@ -295,7 +302,7 @@ export async function captureFromHiddenView(
         ok: false,
         error: {
           code: 'TIMEOUT',
-          message: `timed out after ${timeoutMs}ms (matched=${candidate ? 'response_received_but_no_body' : 'none'}, finalUrl=${finalUrl}, seen=${seenZhipinUrls.length})`
+          message: `timed out after ${timeoutMs}ms (matched=${candidate ? 'response_received_but_no_body' : 'none'}, finalUrl=${sanitizeLogUrl(finalUrl)}, seen=${seenZhipinUrls.length})`
         }
       })
     }, timeoutMs)
@@ -325,14 +332,14 @@ export async function captureFromHiddenView(
     })
     win.webContents.on('did-stop-loading', () => {
       const u = win.isDestroyed() ? '<destroyed>' : win.webContents.getURL()
-      console.log(`${tag} did-stop-loading url=${u}`)
+      console.log(`${tag} did-stop-loading url=${sanitizeLogUrl(u)}`)
     })
     win.webContents.on('did-redirect-navigation', (_e, url) => {
-      console.log(`${tag} did-redirect-navigation → ${url}`)
+      console.log(`${tag} did-redirect-navigation → ${sanitizeLogUrl(url)}`)
     })
     win.webContents.on('did-finish-load', () => {
       const u = win.isDestroyed() ? '<destroyed>' : win.webContents.getURL()
-      console.log(`${tag} did-finish-load url=${u}`)
+      console.log(`${tag} did-finish-load url=${sanitizeLogUrl(u)}`)
     })
 
     win.webContents.debugger.on(
@@ -349,7 +356,7 @@ export async function captureFromHiddenView(
           try {
             const u = new URL(reqUrl)
             if (u.hostname.endsWith(hostEtld)) {
-              seenZhipinUrls.push({ url: reqUrl, method: reqMethod })
+              seenZhipinUrls.push({ url: sanitizeLogUrl(reqUrl), method: reqMethod })
             }
           } catch {
             // ignore
@@ -386,7 +393,9 @@ export async function captureFromHiddenView(
             responseHeaders: resp?.headers ?? {},
             receivedAt: Date.now()
           }
-          log(`matched response: ${method2} ${url} status=${candidate.status}`)
+          log(
+            `matched response: ${method2} ${sanitizeLogUrl(url)} status=${candidate.status}`
+          )
         } else if (method === 'Network.loadingFinished') {
           if (!candidate) return
           const requestId = String(params['requestId'])
@@ -463,10 +472,11 @@ export async function captureFromHiddenView(
         return win.loadURL(req.pageUrl)
       })
       .then(() => {
-        console.log(`${tag} loadURL resolved url=${win.isDestroyed() ? '<destroyed>' : win.webContents.getURL()}`)
+        const resolvedUrl = win.isDestroyed() ? '<destroyed>' : win.webContents.getURL()
+        console.log(`${tag} loadURL resolved url=${sanitizeLogUrl(resolvedUrl)}`)
       })
       .catch((e) => {
-        const msg = String((e as Error).message || '')
+        const msg = sanitizeLogText((e as Error).message || '')
         console.log(`${tag} loadURL/Network.enable error: ${msg}`)
         const isCdp = /Debugger is not attached|target is not attached|debugger/i.test(msg)
         const isAborted = /ERR_ABORTED/i.test(msg)
@@ -480,7 +490,7 @@ export async function captureFromHiddenView(
           ok: false,
           error: {
             code: isCdp ? 'CDP_ERROR' : 'PAGE_LOAD_FAILED',
-            message: msg
+            message: sanitizeLogText(msg)
           }
         })
       })
@@ -488,7 +498,7 @@ export async function captureFromHiddenView(
     // 页面加载失败兜底（DNS / 网络层错误）
     win.webContents.on('did-fail-load', (_e, code, desc, validatedURL, isMainFrame) => {
       console.log(
-        `${tag} did-fail-load mainFrame=${isMainFrame} code=${code} desc=${desc} url=${validatedURL}`
+        `${tag} did-fail-load mainFrame=${isMainFrame} code=${code} desc=${sanitizeLogText(desc)} url=${sanitizeLogUrl(validatedURL)}`
       )
       // 子资源失败常见，不影响主任务
       if (!isMainFrame) return
@@ -497,7 +507,10 @@ export async function captureFromHiddenView(
       clearTimeout(timer)
       finish({
         ok: false,
-        error: { code: 'PAGE_LOAD_FAILED', message: `${desc} (${code}) ${validatedURL}` }
+        error: {
+          code: 'PAGE_LOAD_FAILED',
+          message: `${sanitizeLogText(desc)} (${code}) ${sanitizeLogUrl(validatedURL)}`
+        }
       })
     })
 
@@ -529,7 +542,8 @@ export function registerHiddenViewIpc(): void {
           ok: false,
           error: {
             code: 'CDP_ERROR',
-            message: (e as Error).message || 'unexpected error'
+            message:
+              summarizeErrorForLog(e).message || 'unexpected error'
           }
         }
       }

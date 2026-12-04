@@ -1,4 +1,5 @@
 import type { WebContents } from 'electron'
+import { summarizeErrorForLog } from './util/logRedaction'
 
 export interface BossResumeTrace {
   stage: string
@@ -83,7 +84,10 @@ export function traceBossResumeNetwork(
     try {
       onTrace?.(payload)
     } catch (error) {
-      console.warn('[任务流程] [网络监听] 状态转发失败', error)
+      console.warn(
+        '[任务流程] [网络监听] 状态转发失败',
+        summarizeErrorForLog(error)
+      )
     }
   }
 
@@ -129,7 +133,12 @@ export function traceBossResumeNetwork(
       })
       emit({ stage: 'LISTENING', sessionId, url: wc.getURL() })
     } catch (error) {
-      emit({ stage: 'LISTENER_ERROR', sessionId, url: '', error: String(error) })
+      emit({
+        stage: 'LISTENER_ERROR',
+        sessionId,
+        url: '',
+        error: summarizeErrorForLog(error).message
+      })
     }
   }
 
@@ -233,7 +242,13 @@ export function traceBossResumeNetwork(
           }
           emit({ ...meta, stage: 'BODY', body, bodyBytes: Buffer.byteLength(text, 'utf8') })
         })
-        .catch((error) => emit({ ...meta, stage: 'BODY_ERROR', error: String(error) }))
+        .catch((error) =>
+          emit({
+            ...meta,
+            stage: 'BODY_ERROR',
+            error: summarizeErrorForLog(error).message
+          })
+        )
     }
   }
 

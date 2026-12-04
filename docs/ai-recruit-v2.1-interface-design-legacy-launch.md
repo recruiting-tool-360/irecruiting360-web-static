@@ -1,7 +1,7 @@
 # AI 寻聘助手 V2.1 接口设计（沿用现有登录与唤醒链路版）
 
 > 状态：待技术评审
-> 日期：2026-11-19
+> 日期：2026-11-23
 > 来源：[完整技术方案](./ai-recruit-v2.1-technical-design-legacy-launch.md)
 > 相关文档：[表设计](./ai-recruit-v2.1-table-design-legacy-launch.md)
 > 说明：本文由完整技术方案拆出，保留原第 11 章编号，避免跨文档引用失效。
@@ -68,6 +68,8 @@ GET /sseManager/connect?satoken={satoken}&clientSessionId={clientSessionId}&sess
 | `GET /ai-recruit/positions/{headcountId}/assistant-config` | 职位详情页聚合读取单个职位的 AI 寻聘配置、当前 BOSS 绑定、可绑定 BOSS 职位、客户端会话、权益、日计划和任务摘要 | 只读，校验职位权限；职位配置、职位权益和任务摘要按当前 `headcountId` 聚合，客户端和日计划按绑定账号上下文返回；客户端离线时仍返回配置，只把客户端相关摘要降级；本期只返回 BOSS 渠道 |
 | `PUT /ai-recruit/positions/{headcountId}/config` | 保存配置并生成新版本 | 写配置表、版本加 1并标记 `SYNCING`，同步调用 i快招；确认成功后标记 `SYNCED`，失败或超时返回错误；i快招把完整配置写入 `sync_inbox`。正在执行的任务继续使用旧快照，尚未开始的后续职位任务在首次执行时读取最新 `POSITION_CONFIG_PUBLISHED` |
 | `PUT /ai-recruit/positions/{headcountId}/bindings/{channelCode}` | 新增或编辑系统职位与指定渠道职位的关联 | 同一系统职位在同一渠道只能关联一个职位；编辑时原子覆盖当前关联、递增 `bindingVersion`、写 `operate_log` 并同步调用 i快招；确认成功后返回保存成功，失败返回错误；不支持主动解绑或传空渠道账号/职位 ID |
+| `GET /ai-recruit/assistant/positions/edit-context` | 读取助手页批量编辑所需的公共 BOSS 职位上下文 | 返回当前账号职位、`boundHeadcountId`、账号池额度上下文；职位 ID 使用字符串 |
+| `PUT /ai-recruit/assistant/positions/edit` | 批量保存助手页职位关联、解绑和配置 | item 支持 `binding`、`clearBinding`、`config`，至少一项非空且 `binding` 与 `clearBinding` 互斥；先统一校验整批权限，存在清除项时先解绑再绑定 |
 | `GET /ai-recruit/tasks` | 查询某业务日的搜索/回复任务列表 | 招聘后端调用 i快招二方任务查询接口；按当前用户职位权限过滤，支持状态和职位筛选；结果允许 2-5 秒短缓存 |
 | `GET /ai-recruit/tasks/{taskId}/candidates` | 统一查询搜索或回复任务的候选人结果 | 招聘后端先调用 i快招二方任务查询接口校验任务和权限，再调用候选人二方查询接口；搜索任务不返回列表预筛淘汰者 |
 | `PUT /internal/ai-recruit/positions/{headcountId}/bindings/{channelCode}` | 接收 i快招后端发起的系统职位与 BOSS 职位关联修改 | 不暴露给桌面端；先校验职位权限、账号、公司、BOSS 职位和当前关联，再原子覆盖绑定并返回 `bindingVersion`；绑定同步成功后才能创建手动搜索任务；不支持传空或解绑 |
@@ -258,7 +260,8 @@ GET /sseManager/connect?satoken={satoken}&clientSessionId={clientSessionId}&sess
 
 约束：
 
-- `channelCode`、`channelAccountId`、`externalCompanyId` 和 `externalJobId` 均不能为空，必须是当前招聘企业可绑定职位列表中的值；不提供删除字段或用空值表示解绑。
+- `channelCode`、`channelAccountId`、`externalCompanyId` 和 `externalJobId` 均不能为空，必须是当前招聘企业可绑定职位列表中的值；单职位绑定接口不能用空值表示解绑。
+- 助手页解除关联使用批量接口的 `clearBinding.expectedBindingVersion`，不能把空职位 ID 当作解绑请求。
 - 首次关联记为 `BIND`；已有其他关联时记为 `CHANGE`，并在一次事务中覆盖当前关联。
 - 同一目标重复提交按幂等成功处理，不递增 `bindingVersion`，不重复调用 i快招同步命令。
 - 招聘本地保存后同步调用 i快招；只有 i快招确认成功才返回 `SYNCED`。失败或超时返回错误并记录 `SYNC_FAILED/lastSyncError`。
@@ -500,6 +503,11 @@ GET /ai-recruit/client/manual-search-context?headcountId={headcountId}&chatId={c
   "chatId": "chat-1001",
   "channelCode": "BOSS",
   "channelAccountId": "ca-10001",
+  "currentAccount": {
+    "channelAccountId": "ca-10001",
+    "externalUserId": "535435066",
+    "externalCompanyId": "34716316"
+  },
   "config": {
     "aiEnabled": true,
     "filterMode": "FILTER_AND_GREET",
@@ -518,10 +526,14 @@ GET /ai-recruit/client/manual-search-context?headcountId={headcountId}&chatId={c
     "channelAccountId": "ca-10001",
     "externalCompanyId": "34716316",
     "externalJobId": "7f2392448ed78b4a03173N-8FVJZ",
+    "jobName": "产品经理",
     "bindingVersion": 6,
     "bindingStatus": "ACTIVE"
   },
-  "autoSearchCompleted": true
+  "autoSearchCompleted": false,
+  "manualSearchAllowed": true,
+  "manualSearchAllowedUntil": "2026-11-28T08:00+08:00",
+  "manualSearchBlockedReason": null
 }
 ```
 
@@ -539,15 +551,19 @@ GET /ai-recruit/client/manual-search-context?headcountId={headcountId}&chatId={c
 约束：
 
 - `requestId` 由 i快招桌面端为每次用户点击生成。同一请求超时重试复用同一值并返回同一任务，用户再次点击生成新值。
-- 手动搜索只允许在全部自动搜索任务完成后创建，且必须满足职位权限、`aiEnabled=true`、`expectedResumeCount>0`、当前绑定有效、BOSS 已登录、权益可用和时间窗口有效。
+- 正常情况下手动搜索只允许在全部自动搜索任务完成后创建；例外是凌晨日计划尚未完成时，`FILTER_ONLY` 职位可在 `00:00-08:00` 执行，`FILTER_AND_GREET` 职位返回 `GREETING_OUTSIDE_WORK_PERIOD`。无论自动还是手动任务，只有仅筛选搜索允许全天，打招呼搜索和回复任务只能在 `08:00-24:00` 执行。
+- 桌面端必须读取 `manualSearchAllowed/manualSearchAllowedUntil/manualSearchBlockedReason`，不能仅用 `autoSearchCompleted=false` 推断仅筛选任务不可执行；旧后端响应没有显式字段时才回退到 `autoSearchCompleted=true`。
 - 目标职位不要求存在于自动任务集合、`position_order_json` 或日计划 `execution_context_json`。当天新增职位或后来修复、变更关联的职位，只要用户点击时有效，都允许搜索。
+- `manual-search-context` 在 BOSS 账号或公司切换时返回原绑定和 `CHANNEL_ACCOUNT_MISMATCH/EXTERNAL_COMPANY_MISMATCH`，用于展示原职位名称并引导重新关联；只有 `bindingStatus=ACTIVE` 才能创建搜索任务。客户端不得把旧 `externalJobId` 当作当前可选项，也不得按名称或顺序猜测新职位。
 - 用户修改 BOSS 职位关联时，i快招桌面端先调用 i快招后端，由 i快招后端调用 `PUT /internal/ai-recruit/positions/{headcountId}/bindings/{channelCode}` 同步招聘后端。招聘更新成功后返回权威绑定和新的 `bindingVersion`，i快招后端把完整 `JOB_BINDING_PUBLISHED` 事件写入 `sync_inbox`，之后才能创建搜索任务。招聘保存、i快招事件写入或任务创建任一步失败，都不得用旧关联静默继续搜索。
 - 手动任务固定 `task_kind=SEARCH`、`task_type=INITIAL`、`trigger_source=USER_CLICK`，任务范围键为 `USER:{requestId}:JOB:{headcountId}`。
 - i快招后端从 `sync_inbox` 最新 `POSITION_CONFIG_PUBLISHED` 读取招聘同步配置，并在首次 `RUNNING` 时写入 `search_task.config_snapshot_json`；客户端提交的期望简历数、分数线或筛选条件字段无效。职位画像必须在同一时点通过招聘接口读取当前 `positionHarnessProfileId/profileContent`，任务固定画像 ID 但不冻结画像版本；后续预筛、详情评分和附件评分由招聘按该画像当前最新内容执行，客户端不得提交或覆盖画像内容。
 - 首次 `RUNNING` 时同时把本次账号、公司、系统职位、BOSS 职位、绑定版本和权益上下文写入 `search_task_channel.execution_snapshot_json`。后续关联修改不能覆盖该任务的职位执行快照。
+- `POST /search/task/create`、`GET /search/task/current` 和 `/search/taskChannel/{taskChannelId}/execute` 必须返回 AI 任务的 `aiRecruit/triggerSource/dayPlanId/headcountId/channelAccountId/externalCompanyId/configSnapshotJson` 及当前渠道 `executionSnapshotJson`。桌面端 `/current` 恢复时不得用缺失字段覆盖本地已有快照；自动任务继续优先读取任务配置，手动任务优先读取渠道执行快照。
 - 日计划处于 `REPLY_WAITING` 时任务进入手动搜索队列；处于 `REPLY_RUNNING` 时，当前回复轮次完成并按正常规则生成下一次 `nextReplyAt` 后执行。手动队列串行执行，之后不再次重置 `nextReplyAt`。
 - 同一职位允许使用不同 `requestId` 在同一天多次搜索；每次都要重新校验职位开放状态、渠道登录状态、职位日分配额度和渠道剩余权益。
-- 以下情况返回明确业务错误，不创建可执行任务：`AUTO_SEARCH_NOT_COMPLETED`、`JOB_NOT_EXECUTABLE`、`CLIENT_SESSION_NOT_READY`、`NO_REMAINING_RIGHTS`、`OUT_OF_WORK_PERIOD`、`CONFIG_NOT_SYNCED`、`EXPECTED_RESUME_COUNT_EMPTY`。
+- 以下情况返回明确业务错误，不创建可执行任务：`AUTO_SEARCH_NOT_COMPLETED`、`GREETING_OUTSIDE_WORK_PERIOD`、`JOB_NOT_EXECUTABLE`、`CLIENT_SESSION_NOT_READY`、`NO_REMAINING_RIGHTS`、`OUT_OF_WORK_PERIOD`、`CONFIG_NOT_SYNCED`、`EXPECTED_RESUME_COUNT_EMPTY`。
+- `CLIENT_SESSION_NOT_READY` 的 `errorMessage` 必须区分“当前用户和企业下没有 BOSS 客户端会话”“存在会话但当前生命周期状态不可执行”和“会话已到执行态但渠道账号/公司身份缺失”；不得统一描述为 BOSS 未登录。桌面端只在自身会话进入 `READY/BUSY` 后读取该上下文，历史只读卡和已执行配置卡不发起请求。
 
 内部绑定同步响应示例：
 
@@ -584,11 +600,16 @@ GET /ai-recruit/client/manual-search-context?headcountId={headcountId}&chatId={c
 | `POST /ai-recruit/client/session/heartbeat` | 上报客户端存活状态、会话内渠道状态和当前任务 | 10 秒一次；请求至少包含 `clientSessionId/sessionEpoch/channelCode/channelAccountId/state/channelLoginState/currentTaskId/taskLeaseEpoch/appVersion` |
 | `POST /ai-recruit/client/channel-state` | 上报 BOSS 登录态、账号/公司上下文，以及可选的账号权益和全量职位列表 | 只登录或退出时只传状态；首次登录或刷新权益时附带完整 `snapshot`；同一 `clientSessionId` 不得混用两个 `channelAccountId + externalCompanyId` 的采集结果；账号或公司变化时必须关闭旧会话并重新 `session/open` |
 | `GET /ai-recruit/client/manual-search-context` | 现有手动简历搜索打开时由桌面端调用 i快招后端，读取招聘同步配置、当前有效关联和自动搜索完成状态 | 按 `headcountId/chatId` 校验当前用户和企业范围；i快招后端从 `sync_inbox` 最新 `POSITION_CONFIG_PUBLISHED/JOB_BINDING_PUBLISHED` 事件读取当前配置和绑定；不返回完整招聘配置编辑模型，不允许客户端覆盖配置 |
-| `POST /ai-recruit/task/{taskId}/prefilter` | 对单个候选人使用当前渠道列表字段执行硬规则预筛 | 返回 PASS/REJECTED/UNKNOWN；请求必须带同一职位执行单元内单调递增的 `prefilterRequestNo`；新序号原子增加 `prefilter_total_count`，重复序号返回上次结果，旧序号返回 `STALE_REQUEST`；REJECTED 不落候选人表、不占 batchSize；字段由适配器归一化 |
+| `PUT /ai-recruit/client/positions/{headcountId}/bindings/{channelCode}` | 桌面端修改系统职位与 BOSS 职位关联 | 先调用招聘内部绑定接口保存权威关联，成功后由 i快招写入 `JOB_BINDING_PUBLISHED` inbox；招聘内部接口不得反向回调 i快招，避免同步回环 |
+| `POST /ai-recruit/task/{taskId}/prefilter-batch` | 对一批 BOSS 推荐列表候选人执行结构化 Harness 预筛 | 单批最多 100 人；按 `taskChannelId + prefilterBatchNo` 幂等；提交时一次性增加 `prefilter_total_count`；返回受理状态，最终逐候选人结果由 `AI_RECRUIT_PREFILTER_BATCH_COMPLETED` SSE 推送；不新增批次表 |
+| `POST /ai-recruit/task/{taskId}/prefilter` | 旧单候选人预筛接口，仅为兼容保留 | V2.1 新桌面端链路不调用；仍按 `prefilterRequestNo` 保持原语义 |
+| `POST /ai-recruit/task/reply-task/trigger` | 桌面端设置弹窗手动创建或重新排队当前账号回复任务 | 携带 `clientSessionId/sessionEpoch`；校验当前用户、企业、BOSS 登录态和自动搜索完成状态；仅创建有效回复职位；同一轮重复请求幂等 |
 | `POST /ai-recruit/task/candidate-action-result` | 统一上报搜索任务自动打招呼和回复任务各动作结果 | `taskType/actionType/status/idempotencyKey` 必填；搜索任务 `GREETING SUCCESS` 只能写入 `communication_type=0` 并增加 AI 已沟通；固定文案成功后不重发，失败动作可补做 |
 | `POST /internal/ai-recruit/tasks/query` | 招聘后端查询任务列表、职位任务摘要和计数 | 二方只读接口；按 `companyId`、授权职位、业务日、任务类型和状态过滤；直接读取 i快招任务事实，不依赖招聘投影表 |
 | `POST /internal/ai-recruit/tasks/{taskId}/candidates/query` | 招聘后端查询搜索或回复任务的候选人结果 | 二方只读接口；返回任务上下文和分页结果；按招聘侧传入的授权职位过滤，搜索任务不返回列表预筛淘汰者 |
 | `POST /internal/ai-recruit/sync/commands` | 同步接收招聘侧配置、绑定、自动任务执行上下文和启用状态命令 | 业务更新与 `sync_inbox` 写入同事务；保存完整 payload，按 `consumer + eventId` 幂等，并以 `companyId + consumer + aggregateId + aggregateVersion` 查询最新配置/绑定；不覆盖已进入 `RUNNING` 的任务配置或已生成自动任务的日计划职位集合 |
+
+所有 `/internal/**` 二方接口统一复用现有内部认证：调用方在请求头传 `X-Ihire-Service-Token`，服务端使用现有服务令牌配置校验。本期不新增 OAuth、launch ticket 或独立服务凭证体系；招聘前端不得直接访问内部接口。
 
 `POST /internal/ai-recruit/sync/events` 只由招聘侧实现，用于接收 i快招同步的会话、账号权益、全量职位当前列表和任务终止通知事件；任务状态和候选人结果改由招聘实时调用 i快招二方查询接口，不再异步投影到招聘数据库。招聘侧不新增 inbox，事件按账号、职位和通知业务幂等键处理。`POST /internal/ai-recruit/sync/commands` 只由 i快招侧实现，用于同步接收招聘配置、职位关联、执行上下文和启用状态，成功写入 `sync_inbox` 后才向招聘返回成功。
 
@@ -603,6 +624,53 @@ IKZ_JOB_BINDING + headcountId
 ```
 
 任务首次进入 `RUNNING` 时必须在同一事务内查询并固化任务快照。每个职位最新成功配置和绑定事件不得清理；`payload_json` 不能只保存审计摘要。
+
+#### 11.3.0 列表批量预筛契约
+
+桌面端按职位执行单元提交新批次：
+
+```json
+{
+  "taskChannelId": 101,
+  "channelCode": "BOSS",
+  "channelAccountId": "ca-10001",
+  "externalCompanyId": "boss-company-1",
+  "externalJobId": "encrypt-job-id",
+  "clientSessionId": "session-uuid",
+  "sessionEpoch": 3,
+  "taskLeaseEpoch": 7,
+  "executionAttemptId": "attempt-uuid",
+  "prefilterBatchNo": 3,
+  "candidates": [
+    {"uniqSign": "rec_123", "candidate": {"geekId": "123", "geekCard": {}}}
+  ]
+}
+```
+
+受理结果包含 `prefilterBatchNo/status/candidateCount/acceptedCount/duplicate`。最终事件固定为：
+
+```json
+{
+  "scenario": "AI_RECRUIT_PREFILTER_BATCH_COMPLETED",
+  "data": {
+    "taskId": 91,
+    "taskChannelId": 101,
+    "prefilterBatchNo": 3,
+    "status": "COMPLETED",
+    "results": [
+      {"uniqSign": "rec_123", "prefilterStatus": "PASS", "hardRulePass": true, "vetoHit": false}
+    ]
+  }
+}
+```
+
+约束：
+
+- 客户端必须先注册 SSE waiter 再提交 POST，避免 Harness 回调早于 HTTP 响应。
+- 事件只由 `taskId + taskChannelId + prefilterBatchNo` 全部匹配的等待器消费；结果按 `uniqSign` 回填。
+- `PASS/UNKNOWN` 进入详情评分，`REJECTED` 不进入详情。事件缺失的候选人按 `UNKNOWN` 处理。
+- `activePrefilterBatch` 保存在 `search_task_channel.scan_cursor_json`；同一批次号不同请求指纹返回冲突，上一批未完成时拒绝新批次。
+- 批次完成只使用 `AI_RECRUIT_PREFILTER_BATCH_COMPLETED` SSE，不提供状态查询或轮询兜底。POST 失败后保留 30 秒观察窗口，窗口内仍无匹配事件或 5 分钟总等待超时则停止当前爬取流程。
 
 #### 11.3.1 任务二方查询契约
 
@@ -683,7 +751,7 @@ IKZ_JOB_BINDING + headcountId
 - `taskIds` 非空时按任务 ID 精确查询；`taskType` 为空时同时返回搜索和回复任务。
 - 本期 `channelCode` 固定为 `BOSS`，由招聘后端显式传入，不能依赖 i快招服务端从历史数据推断。
 - `prefilterTotalCount/qualifiedCount/greetedCount/aiCommunicatedCount` 是查询时按职位执行单元、结果行和详情行聚合的响应字段，不是任务表累计列；`configVersion` 从任务配置快照读取，对外状态为 `QUEUED`（内部持久化 `WAITING`）且尚未生成执行快照时返回 `null`。渠道职位、账号和公司信息通过任务及职位执行单元关联。
-- `triggerSource` 返回现有任务触发来源。自动搜索和回复任务为 `SYSTEM`，现有手动简历搜索为 `USER_CLICK`；前端可据此区分任务来源，但不能用它判断候选人沟通是自动还是手动。
+- `triggerSource` 返回现有任务触发来源。自动搜索任务和自动物化回复任务为 `SYSTEM`，现有手动简历搜索和设置弹窗手动触发的回复任务为 `USER_CLICK`；前端可据此区分任务来源，但不能用它判断候选人沟通是自动还是手动。
 - `summary` 和 `dayPlanSummary` 仅在按单职位、单账号和单业务日聚合时返回，避免任务列表承担额外聚合成本。
 - 任务列表查询允许招聘侧按 `companyId + businessDate + filter` 做 2-5 秒短缓存；任务详情和终态查询不得使用本地持久化副本替代。
 
@@ -732,7 +800,7 @@ IKZ_JOB_BINDING + headcountId
 - `taskType=REPLY` 时，回复调度、动作和导入状态来自 `reply_task_candidate`；附件摘要来自 `resume_detail2`，评分历史来自 `resume_score_record`，其中 `reply_candidate_id` 指向 `reply_task_candidate.id`。接口统一返回固定文案、求简历、换电话、换微信、附件简历评分和导入状态，不读取 `condition_resume` 作为回复候选人来源。
 - 响应中的 `task` 与 `items` 必须来自同一查询快照或同一可接受的一致性窗口，避免任务已终止但结果仍显示运行中。
 - 招聘后端负责将结果中的 `headcountId` 补充为招聘职位名称，并在返回招聘前端前再次按当前用户权限过滤。
-- 二方接口只允许服务间调用，必须使用内部认证、超时、熔断和链路日志；招聘前端不得直接访问 `/internal/**`。
+- 二方接口只允许服务间调用。本期沿用现有内部认证：调用方在请求头传递 `X-Ihire-Service-Token`，服务端使用现有服务令牌配置校验；不新增 launch ticket、OAuth 客户端或其他认证体系。接口仍需配置超时、熔断和链路日志，招聘前端不得直接访问 `/internal/**`。
 - 链路日志只记录 `traceId/companyId/taskId/taskType/page/pageSize/resultCount/latencyMs/errorCode`，不得记录候选人姓名、手机号、简历正文、附件内容或完整响应体。
 
 `POST /ai-recruit/client/channel-state` 合并渠道状态上报和采集结果上报。仅登录或退出时：
@@ -806,6 +874,8 @@ IKZ_JOB_BINDING + headcountId
 ```
 
 服务端按 `clientSessionId + sessionEpoch + channelStateVersion` 处理乱序：状态先落库；携带完整账号和职位数据时，更新 `channel_account` 当前态、同步招聘侧全量职位投影，并等待招聘侧回传绑定职位执行上下文。职位列表不完整时允许分阶段同步，但客户端会话不得在没有完整职位版本时进入 `READY`。旧 `sessionEpoch` 或旧 `channelStateVersion` 的请求直接拒绝。
+
+当前客户端实现中，本地采集保留全部 BOSS 职位，但 `channel-state.snapshot.jobs` 只提交 `normalizedJobStatus=OPEN` 且具有 `externalJobId` 的职位；`NOT_OPEN/UNKNOWN` 不进入招聘侧职位投影。
 
 SSE 建连继续复用 `GET /sseManager/connect?satoken=...`。客户端在会话达到可建立任务 SSE 的状态后，追加 `clientSessionId + sessionEpoch` 建连。服务端以 `satoken` 确认用户身份，再校验该客户端会话的归属、状态和当前 epoch；SSE 消息只路由给对应 `clientSessionId`。建连成功后先发送 `DAY_PLAN_SNAPSHOT`，再发送 `DAY_PLAN_CHANGED` 和任务事件；客户端重启、断线重连和首次进入 `READY` 均通过同一快照恢复，不提供独立的日计划查询接口。
 

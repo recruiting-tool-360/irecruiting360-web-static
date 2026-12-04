@@ -49,7 +49,7 @@
 1. 招聘前端直接承载 `/client-launcher` 页面并直接唤起客户端，不再套 i快招 `/client-launcher` iframe。
 2. 当前 deep link、`ssoConfig`、`accessToken`、桌面端 `/sso-login` 和 i快招 token 使用方式保持不变。
 3. 当前 deep link 会携带用户敏感数据和约 24 小时 bearer token，该风险作为本期已接受的安全债务；launch ticket 改造后续单独立项。
-4. 招聘配置、职位关联和职位画像正文是权威源；画像正文继续复用现有 Harness 能力，但只能通过招聘侧入口读取和修改，i快招不独立维护可编辑画像。i快招修改画像时必须先调用招聘接口保存成功，再读取招聘返回的当前 `positionHarnessProfileId/profileContent`；评分请求只传 `positionHarnessProfileId`，招聘调用 Harness 时按该画像当前最新内容评分，不传也不校验画像版本。i快招不新增配置投影表，而是把 `sync_inbox` 作为追加式同步事件流。`POSITION_CONFIG_PUBLISHED` 和 `JOB_BINDING_PUBLISHED` 保存完整 payload，按 `companyId + consumer + aggregateId + aggregateVersion` 查询当前最新成功事件。职位关联只支持新增或编辑，不提供解绑；停止寻聘用 AI 开关表达。招聘保存成功后同步调用 i快招，失败直接返回给用户；`search_task` 首次开始执行时从最新同步事件读取配置并把画像 ID 固化到 `config_snapshot_json`，完整画像内容继续复用现有 `search_condition.harness_profile_content` 快照。任务筛选配置在首次 `RUNNING` 后冻结；画像评分不冻结版本，同一任务执行期间画像内容更新后，后续评分使用最新内容。自动任务集合和职位执行上下文在首个自动任务创建时固定；现有手动搜索按用户点击时的当前有效关联实时校验，并在任务职位执行单元保存自己的执行快照。
+4. 招聘配置、职位关联和职位画像正文是权威源；画像正文继续复用现有 Harness 能力，但只能通过招聘侧入口读取和修改，i快招不独立维护可编辑画像。i快招修改画像时必须先调用招聘接口保存成功，再读取招聘返回的当前 `positionHarnessProfileId/profileContent`；评分请求只传 `positionHarnessProfileId`，招聘调用 Harness 时按该画像当前最新内容评分，不传也不校验画像版本。i快招不新增配置投影表，而是把 `sync_inbox` 作为追加式同步事件流。`POSITION_CONFIG_PUBLISHED` 和 `JOB_BINDING_PUBLISHED` 保存完整 payload，按 `companyId + consumer + aggregateId + aggregateVersion` 查询当前最新成功事件。职位关联支持新增、编辑和助手页主动解绑；解绑发布 `JOB_BINDING_PUBLISHED.action=UNBIND`，绑定版本继续递增。招聘保存成功后同步调用 i快招，失败直接返回给用户；`search_task` 首次开始执行时从最新同步事件读取配置并把画像 ID 固化到 `config_snapshot_json`，完整画像内容继续复用现有 `search_condition.harness_profile_content` 快照。任务筛选配置在首次 `RUNNING` 后冻结；画像评分不冻结版本，同一任务执行期间画像内容更新后，后续评分使用最新内容。自动任务集合和职位执行上下文在首个自动任务创建时固定；现有手动搜索按用户点击时的当前有效关联实时校验，并在任务职位执行单元保存自己的执行快照。
 5. 渠道登录后才形成可执行的客户端会话。仅完成招聘授权或 SSO 登录但未登录三方招聘渠道时，不能领取任务。
 6. 客户端会话在桌面端完成现有 SSO 登录后创建，不依赖 launch ticket。本期一个 `ai_client_session` 同时承载一次客户端运行生命周期和当前 BOSS 渠道运行态，不再拆独立渠道会话表。
 7. 渠道账号采用通用模型：`channelCode + externalUserId` 识别账号，`externalCompanyId` 表达公司上下文；渠道原始 ID 只作为外部标识，业务关联统一使用内部 `channelAccountId`。
@@ -196,12 +196,14 @@ clientSessionId = 一次客户端运行上下文
 - 一个渠道账号下的同一个外部职位不能同时绑定多个系统职位。
 - 通用唯一约束按渠道拆分：`companyId + headcountId + channelCode` 唯一；渠道职位侧 `companyId + channelCode + channelAccountId + externalCompanyId + externalJobId` 唯一。
 - 未来接入猎聘等渠道后，同一个系统职位可以分别绑定一个 BOSS 职位和一个猎聘职位，但仍不能在同一渠道绑定多个账号。
-- 不支持主动解绑，也不提供解绑接口；用户只能新增或编辑关联关系，每次变更保留历史。
-- 编辑关联是一次原子替换，不产生“先解绑、再绑定”的中间状态，也不产生解绑业务事件。
-- 用户要停止该职位执行 AI 寻聘时，关闭 AI 寻聘开关，不清空或删除 BOSS 职位关联。
+- 助手页支持主动解除当前 BOSS 关联；职位详情仍通过重新选择关联，不单独提供详情页清空入口。
+- 解绑不物理删除绑定行，而是更新为 `UNBOUND` 占位并递增 `binding_version`，随后同步 `UNBIND` 事件；占位行不参与列表、详情、执行上下文和占用判断。
+- 批量编辑同一 BOSS 职位转绑时，服务端先执行全部清除，再执行新增或改绑，避免唯一键和重复占用冲突。
+- 用户只想停止执行但仍保留恢复能力时，可以关闭 AI 寻聘开关；关闭开关不清空 BOSS 职位关联。
 - 招聘侧是关联配置的权威源。编辑时招聘后端先在本地事务内更新当前关联、递增 `bindingVersion`、写入 `operate_log` 并标记为同步中，随后同步调用 i快招；只有 i快招确认成功后才向用户返回保存成功。
 - i快招按 `eventId` 幂等、按 `aggregateVersion` 防旧请求覆盖，更新后续自动任务和手动搜索读取的关联；已创建任务继续使用自己的任务配置和职位执行快照，不因本次编辑改变。
 - 切换渠道账号或同一账号切换公司后，原关联记录不会被清空或自动改绑；账号不一致标记 `CHANNEL_ACCOUNT_MISMATCH`，公司上下文不一致标记 `EXTERNAL_COMPANY_MISMATCH`，用户需要重新编辑关联。
+- 桌面端读取手动搜索上下文时仍需获得原关联职位名称和当前渠道会话账号；失效状态用于展示和重新选择，不自动按名称或顺序匹配。只有重新保存关联并回到 `ACTIVE` 后才允许执行搜索。
 
 `bossJobId` 解析规则：
 
@@ -1020,7 +1022,7 @@ activeOwner = clientSessionId
 - 正在执行的任务使用首次开始时固定的任务配置。配置首次进入 `RUNNING` 时从 `sync_inbox` 最新 `POSITION_CONFIG_PUBLISHED` 事件读取并固化；自动任务的职位、账号和权益通过 `day_plan_id + external_job_id` 读取日计划职位执行上下文，手动任务从 `sync_inbox` 最新 `JOB_BINDING_PUBLISHED` 事件校验关联后读取 `execution_snapshot_json`。上述快照均不受后续配置或关联编辑影响。
 - 现有手动搜索在每次用户点击时重新校验当前有效关联和招聘同步配置，因此可以搜索客户端启动后新增的职位，也可以搜索后来修复或变更关联的职位；不会补建自动任务。
 - `channelFiltersJson` 按 `channelCode` 分组保存渠道独有筛选配置，例如 `{"BOSS": {...}, "LIEPIN": {...}}`。通用配置字段不写入该 JSON。
-- 职位关联也由招聘侧维护。编辑某渠道的职位关联时，不通过“解绑”实现，而是直接覆盖该渠道当前关联并同步通知 i快招；其他渠道关联不受影响，新关联从下一次日计划或任务生成开始生效。
+- 职位关联也由招聘侧维护。编辑某渠道的职位关联时直接覆盖当前关联并同步通知 i快招；助手页清除当前关联时写入 `UNBOUND` 占位并同步 `UNBIND`。其他渠道关联不受影响，新增、改绑和解绑从下一次手动搜索、任务快照或日计划生成开始生效。
 - 关闭 AI 寻聘只改变 `aiEnabled`，不删除职位关联；重新打开后继续使用当前有效关联，若关联已失效则必须先编辑关联或完成恢复。
 
 ### 6.2 渠道数据采集与 BOSS 适配器
@@ -1211,13 +1213,15 @@ effectiveRemainingCount = min(jobRemainingAllocation, channelRemainingCount)
 ```text
 timezone = Asia/Shanghai
 businessDate = 服务器本地日期的 00:00
-executionWindow = 08:00-24:00
+filterOnlySearchWindow = 00:00-24:00
+greetingSearchWindow = 08:00-24:00
+replyWindow = 08:00-24:00
 replyRandomWindow = 0.5-2 hours
 ```
 
 - 00:00 后属于新业务日，但 `00:00` 只切换 `businessDate`，不触发面向全量用户的日计划批处理。日计划采用按需创建：客户端会话进入 `READY` 且招聘侧执行上下文已就绪时，i快招按当前企业、渠道账号、公司上下文和业务日幂等创建或复用当天计划。
 - 用户当天未登录客户端或 BOSS 未进入 `READY` 时，不生成可执行日计划，也不保留空的执行任务。客户端跨天保持在线时，在新业务日首次执行调度或建立 SSE 快照时幂等创建新 `dayPlanId`，旧业务日计划只结束和留档。
-- 08:00 前任务可创建，但状态为 `QUEUED`，原因为 `OUT_OF_WORK_PERIOD`。
+- 08:00 前 `FILTER_ONLY` 搜索任务可创建并执行；`FILTER_AND_GREET` 自动任务直接进入 `STOPPED/GREETING_OUTSIDE_WORK_PERIOD`，当天不再恢复，回复任务继续等待 08:00 后执行。筛选模式缺失或未知时按打招呼任务失败关闭。
 - 到 24:00 仍未执行的任务停止或等待下一业务日，不跨午夜继续回复任务。
 - 日计划按 `companyId + channelCode + channelAccountId + externalCompanyId + businessDate` 唯一；同一渠道账号和公司上下文重启客户端时复用当天计划，账号或公司上下文变化时生成新计划。
 - 本期每个 `clientSessionId` 只承载一个 BOSS 日计划。未来同一客户端接入多个渠道时，每个渠道账号分别生成日计划，并由桌面端按渠道 worker 串行或受控并行执行，避免多个 RPA 页面争用同一客户端。
@@ -1380,8 +1384,9 @@ graph TD
 graph TD
     A[当前渠道适配器打开推荐候选人页并选中关联职位] --> B[监听推荐列表接口]
     B --> C[取得当前列表候选人]
-    C --> D[使用列表现有字段调用硬规则预筛]
-    D --> E{preFilterStatus}
+    C --> D[批量提交列表现有字段，由 i快招调用 Harness 硬规则预筛]
+    D --> Q[按 taskId + taskChannelId + prefilterBatchNo 等待批次 SSE]
+    Q --> E{preFilterStatus}
     E -->|REJECTED| F[桌面端本地跳过并记录执行日志]
     F --> C
     E -->|PASS or UNKNOWN| G[加入当前评分候选集合]
@@ -1406,7 +1411,7 @@ graph TD
 
 ### 8.4 批次定义
 
-单批硬上限为 5，但当前 `batchSize` 不是固定 5。任务首次开始执行时按当时配置的 `targetCount > 0 ? min(targetCount, 5) : 5` 解析，例如 `targetCount=3` 时每批最多 3 个，`targetCount=10` 时每批最多 5 个。桌面端保留扫描、预筛拒绝和批次调度明细用于本地执行日志；后端不保存预筛拒绝候选人明细，也不单独保存预筛通过数或拒绝数。桌面端对同一职位执行单元按 `prefilterRequestNo` 单调递增且串行调用预筛接口；后端仅在新序号大于 `search_task_channel.scan_cursor_json.lastPrefilterRequestNo` 时，把 `prefilter_total_count` 原子加 1，并把序号和本次结果写回游标。相同序号直接返回上次结果，旧序号返回 `STALE_REQUEST` 且不计数：
+单批硬上限为 5，但当前 `batchSize` 不是固定 5。任务首次开始执行时按当时配置的 `targetCount > 0 ? min(targetCount, 5) : 5` 解析，例如 `targetCount=3` 时每批最多 3 个，`targetCount=10` 时每批最多 5 个。桌面端保留扫描、预筛拒绝和批次调度明细用于本地执行日志；后端不保存预筛拒绝候选人明细，也不单独保存预筛通过数或拒绝数。桌面端对同一职位执行单元按 `prefilterBatchNo` 单调递增，一次提交本批候选人；提交前先注册 `AI_RECRUIT_PREFILTER_BATCH_COMPLETED` SSE，事件必须同时匹配 `taskId/taskChannelId/prefilterBatchNo`，结果按 `uniqSign` 回填。POST 返回失败时保留 30 秒观察窗口，避免后端已受理但响应丢失时提前丢弃随后到达的完成事件。后端在批次首次受理时把本批候选人数一次性加入 `search_task_channel.prefilter_total_count`，并在 `scan_cursor_json.activePrefilterBatch` 保存请求指纹和逐候选人提交/终态；相同批次号不同载荷返回冲突，上一批未完成时拒绝新批次，整批完成只发送一次 SSE：
 
 ```text
 desktopScannedCandidateCount
@@ -1416,7 +1421,7 @@ desktopPreFilterRejectedCount
   = 列表预筛 REJECTED 人数
 
 prefilterTotalCount
-  = 当前职位累计调用预筛接口的人数，包含 PASS/REJECTED/UNKNOWN
+  = 当前职位累计被批量预筛受理的人数，包含 PASS/REJECTED/UNKNOWN
 
 scoringCandidateCount
   = condition_resume 中当前 taskId + scoreBatchNo 的实际结果行数，最多当前 batchSize
@@ -1684,8 +1689,8 @@ aiCommunicatedCount
 - 按渠道账号所属企业及 `channelAccountId + externalCompanyId + businessDate` 每天一个，不按职位拆成多个回复任务；企业范围和渠道编码通过 `channel_account_id` 关联 `channel_account` 获取。
 - 只处理当前招聘职位绑定、开启了“回复并求简历”且渠道适配器具备 `REPLY_RESUME` 能力的职位。
 - 只处理未读消息。
-- 在全部自动搜索任务结束后才创建 `task_kind=REPLY` 的 `search_task` 根记录，并为可回复职位创建 `search_task_channel`，随后开始随机计时。
-- 触发后重新随机计时下一次。
+- 自动物化开启时，在全部自动搜索任务结束后创建 `task_kind=REPLY` 的 `search_task` 根记录，并为可回复职位创建 `search_task_channel`，随后开始随机计时；触发后重新随机计时下一次。
+- 当前调试阶段 `ai-recruit.reply-task.auto-provision-enabled=false`：自动搜索完成后日计划只进入 `COMPLETED`，不创建回复任务。桌面端设置弹窗在确认自动搜索完成后手动调用 `POST /ai-recruit/task/reply-task/trigger`，以当前客户端会话创建一轮 `trigger_source=USER_CLICK` 回复任务；本轮结束后回到 `COMPLETED`。
 - 手动搜索不会重新进入自动搜索阶段，也不会补建自动任务；它执行期间暂停下一轮回复，队列清空后恢复原回复计时。
 
 客户端重启会创建新的 `clientSessionId`，但只要 `channelCode + channelAccountId + externalCompanyId + businessDate` 不变，就复用同一 `task_kind=REPLY` 的 `search_task` 根记录。固定文案继续使用永久幂等键，作为跨会话二次防重。
@@ -1694,7 +1699,7 @@ aiCommunicatedCount
 
 ```mermaid
 graph TD
-    A["全部自动搜索任务完成 searchPlan.completed"] -->|搜索执行期间不提前计时| B["创建 task_kind=REPLY 回复任务"]
+    A["自动物化开启且全部自动搜索任务完成"] -->|搜索执行期间不提前计时| B["创建 task_kind=REPLY 回复任务"]
     B --> C["next_executable_time = now + random(30min, 120min)"]
     C --> D{"scheduledAt >= 次日 00:00"}
     D -->|是| E["当天不再触发"]
@@ -1708,6 +1713,8 @@ graph TD
 ```
 
 不在搜索任务执行过程中提前计时。
+
+当前测试阶段自动物化关闭时，上图不执行。桌面端手动触发后将 `next_executable_time` 设为当前时间，由当前在线客户端会话领取一轮；轮次结束直接进入 `COMPLETED`。
 
 ### 9.3 回复流程
 
@@ -2014,10 +2021,10 @@ i快招 -> 招聘：
 
 说明：
 
-- `action` 只允许 `BIND` 或 `CHANGE`，不设计 `UNBIND/UNBOUND` 动作。
+- `action` 只允许 `BIND`、`CHANGE` 或 `UNBIND`；`UNBIND` 使用递增后的 `aggregateVersion`，并携带解绑前的账号、公司和外部职位身份。
 - 首次建立某渠道关联发送 `BIND`；改绑到该渠道另一个职位发送 `CHANGE`。
 - 关联未变化时接口幂等返回当前结果，不重复递增版本或调用 i快招同步命令。
-- 旧关联只保留在招聘侧 `operate_log` 中，不发送单独的删除或解绑事件。
+- 解绑同时写入招聘侧 `operate_log` 和 `UNBIND` 同步事件；i快招按最新聚合事件把该职位视为不可执行，不回退更早的 `BIND/CHANGE`。
 
 ### 10.4 一致性与重试
 

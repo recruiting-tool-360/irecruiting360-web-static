@@ -25,11 +25,14 @@
 <script setup>
 import { onMounted, ref, onUnmounted } from 'vue';
 import { useRouter } from 'vue-router';
-import { generateSsoToken, ssoLogin } from 'src/api/user/UserApi';
+import { generateSsoToken, ssoLogin, getUserInfo } from 'src/api/user/UserApi';
 import { createChat } from 'src/api/chat/ChatApi';
 import { useStore } from 'vuex';
 import notify from 'src/util/notify';
 import Cookies from 'js-cookie'
+import { summarizeErrorForLog } from 'src/util/logRedaction';
+import { isElectronClient } from 'src/util/openChannelLoginUrl';
+import { ensureAiRecruitClientSession } from 'src/util/aiRecruitClientSession';
 
 const router = useRouter();
 const store = useStore();
@@ -82,9 +85,32 @@ const handleSSOLogin = async () => {
         if (loginResponse.data) {
           Cookies.set('satoken', loginResponse.data, {path: '/', expires: 30}); // 更新 Cookie
         }
-        // if (loginResponse.data && loginResponse.data.userInfo) {
-        //   store.commit('changeUserInfo', loginResponse.data.userInfo);
-        // }
+        try {
+          const { data, success } = await getUserInfo();
+          if (success === 'success' && data) {
+            store.commit('changeUserInfo', data);
+            if (isElectronClient()) {
+              const authorizationRecovered = Boolean(
+                store.state.AiRecruitClient?.recruitAuthFailure?.code
+              );
+              await ensureAiRecruitClientSession({
+                store,
+                userInfo: data,
+                recruitCompanyId: store.getters.getLastRecruitCompanyId,
+                force: authorizationRecovered,
+                authorizationRecovered,
+              });
+            }
+          }
+        } catch (sessionError) {
+          console.warn(
+            '[SSOLogin2] AI 寻聘客户端会话创建失败:',
+            summarizeErrorForLog(sessionError)
+          );
+            if (store.state.AiRecruitClient?.recruitAuthFailure?.code) {
+              store.commit("setIhrAuthModalVisible", true);
+            }
+        }
 
         // 步骤3: 创建聊天
         const chatData = [
@@ -128,11 +154,17 @@ const handleSSOLogin = async () => {
             router.push('/');
           } else {
             notify.error(chatResponse.errorMessage || '创建聊天失败');
-            console.error('创建聊天失败:', chatResponse);
+            console.error(
+              '创建聊天失败:',
+              summarizeErrorForLog({
+                code: chatResponse?.code,
+                message: chatResponse?.errorMessage || chatResponse?.message
+              })
+            );
             loading.value = false;
           }
         } catch (chatError) {
-          console.error('创建聊天时发生错误:', chatError);
+          console.error('创建聊天时发生错误:', summarizeErrorForLog(chatError));
           notify.error('创建聊天时发生错误');
           // 尽管创建聊天失败，但用户已登录，仍然可以跳转到首页
           setTimeout(() => {
@@ -141,7 +173,13 @@ const handleSSOLogin = async () => {
         }
       } else {
         notify.error(loginResponse.errorMessage || 'SSO登录失败');
-        console.error('SSO登录失败:', loginResponse);
+        console.error(
+          'SSO登录失败:',
+          summarizeErrorForLog({
+            code: loginResponse?.code,
+            message: loginResponse?.errorMessage || loginResponse?.message
+          })
+        );
         loading.value = false;
       }
     } else {
@@ -149,7 +187,7 @@ const handleSSOLogin = async () => {
       loading.value = false;
     }
   } catch (error) {
-    console.error('SSO登录过程中发生错误:', error);
+    console.error('SSO登录过程中发生错误:', summarizeErrorForLog(error));
     notify.error('登录过程中发生错误');
     loading.value = false;
   }

@@ -208,11 +208,12 @@ const aiScoringEverStarted = computed(() => {
  */
 const aiActiveForThisTask = computed(() => {
   const t = task.value;
-  if (!t?.chatId) return false;
+  const taskChatId = t?.uiChatId || t?.chatId;
+  if (!taskChatId) return false;
   // task 已经异常停止 → 不再认为 AI 在跑
   if (t.taskStatus === 'FAILED' || t.taskStatus === 'STOPPED') return false;
   const getter = store.getters['SearchTasks/isAiAnalyzingForChat'];
-  return typeof getter === 'function' ? !!getter(t.chatId) : false;
+  return typeof getter === 'function' ? !!getter(taskChatId) : false;
 });
 
 /**

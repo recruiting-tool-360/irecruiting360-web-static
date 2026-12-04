@@ -32,9 +32,10 @@ import {
   showOverlay,
   hideOverlay,
   isOverlayVisible,
+  type OverlayHidePayload,
   type OverlayPayload
 } from './automationOverlay'
-import { dispatchClick as cdpDispatchClick } from './cdpInputDispatcher'
+import { dispatchClick as cdpDispatchClick, dispatchBossReplyText } from './cdpInputDispatcher'
 import {
   startBossLoginWatcher,
   stopBossLoginWatcher,
@@ -100,6 +101,7 @@ import {
 } from './util/launcherStore'
 import { parseDeepLink, isPayloadFresh, type ParsedDeepLink } from './util/deepLinkCodec'
 import { startProbeServer, setHomeWebContentsForProbe } from './probeServer'
+import { sanitizeLogUrl, summarizeErrorForLog } from './util/logRedaction'
 
 /**
  * 远端 SPA 部署地址。
@@ -203,6 +205,63 @@ function pathForAction(action: string): string | null {
 }
 
 let mainWindow: BrowserWindow | null = null
+
+const CLIENT_CLOSE_WAIT_MS = 1500
+let clientCloseCompletedWebContentsId: number | null = null
+let clientCloseWait: Promise<void> | null = null
+let quitRequestedByApp = false
+let pendingClientCloseRequest: {
+  requestId: string
+  timer: NodeJS.Timeout
+  finish: () => void
+} | null = null
+
+function resetClientLifecycleCloseState(): void {
+  clientCloseCompletedWebContentsId = null
+  clientCloseWait = null
+  quitRequestedByApp = false
+}
+
+function finishClientCloseRequest(): void {
+  const pending = pendingClientCloseRequest
+  if (!pending) return
+  pendingClientCloseRequest = null
+  clearTimeout(pending.timer)
+  pending.finish()
+}
+
+function requestClientLifecycleClose(): Promise<void> {
+  const home = tabManager.getHomeWebContents()
+  if (!home || home.isDestroyed()) return Promise.resolve()
+  if (clientCloseCompletedWebContentsId === home.id) return Promise.resolve()
+  if (clientCloseWait) return clientCloseWait
+
+  const homeWebContentsId = home.id
+  const requestId = `ai-recruit-close-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  clientCloseWait = new Promise<void>((resolve) => {
+    const finish = (): void => resolve()
+    const timer = setTimeout(() => {
+      console.warn(
+        `[AI寻聘会话] 客户端退出关闭心跳等待超时，homeWebContentsId=${homeWebContentsId}`
+      )
+      finishClientCloseRequest()
+    }, CLIENT_CLOSE_WAIT_MS)
+    pendingClientCloseRequest = { requestId, timer, finish }
+    try {
+      home.send('app:before-quit', { requestId })
+    } catch (error) {
+      console.warn(
+        '[AI寻聘会话] 发送客户端退出握手失败:',
+        summarizeErrorForLog(error)
+      )
+      finishClientCloseRequest()
+    }
+  }).finally(() => {
+    clientCloseCompletedWebContentsId = homeWebContentsId
+    clientCloseWait = null
+  })
+  return clientCloseWait
+}
 
 /**
  * 后台 WebContentsView 不能用 capturePage：
@@ -330,7 +389,7 @@ function rememberPendingDeepLink(parsed: ParsedDeepLink): void {
 function handleDeepLink(url: string): void {
   const parsed = parseDeepLink(url)
   if (!parsed) {
-    console.warn('[main] handleDeepLink: failed to parse url:', url)
+    console.warn('[main] handleDeepLink: failed to parse url:', sanitizeLogUrl(url))
     return
   }
   console.log('[main] deep link received:', parsed.action, 'v=' + parsed.version)
@@ -371,7 +430,7 @@ function handleDeepLink(url: string): void {
   try {
     persistDeepLinkPayload(parsed.payload as Record<string, unknown>)
   } catch (e) {
-    console.warn('[main] persist launcher payload failed:', e)
+    console.warn('[main] persist launcher payload failed:', summarizeErrorForLog(e))
   }
 
   rememberPendingDeepLink(parsed)
@@ -439,7 +498,7 @@ function handleDeepLink(url: string): void {
       try {
         tabManager.focusHomeTab()
       } catch (e) {
-        console.warn('[main] focusHomeTab failed:', e)
+        console.warn('[main] focusHomeTab failed:', summarizeErrorForLog(e))
       }
     }
     refocusHome()
@@ -584,28 +643,47 @@ function createMainWindow(): BrowserWindow {
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
 
+  // SPA 先通过客户端会话心跳上报 CLOSED，主进程收到确认或短超时后再销毁页面。
+  // 如果渲染进程已经崩溃或页面无响应，则这里无法产生正常关闭心跳，后端最终按心跳超时判异常。
+  mainWindow.on('close', (event) => {
+    const windowToClose = mainWindow
+    const home = tabManager.getHomeWebContents()
+    if (!windowToClose || !home || clientCloseCompletedWebContentsId === home.id) return
+    event.preventDefault()
+    void requestClientLifecycleClose().then(() => {
+      if (quitRequestedByApp) {
+        app.quit()
+      } else if (windowToClose && !windowToClose.isDestroyed()) {
+        windowToClose.close()
+      }
+    })
+  })
+
   // ★ 客户端窗口获得焦点 → 通知主页 SPA（LeftMenu 据此刷新职位列表，及时获取新增/隐藏的职位）。
   //   这是"客户端聚焦"而非"网页聚焦"：即使当前停在 BOSS tab，app 一回到前台也会触发。
   mainWindow.on('focus', () => {
-    // ★ 拦截"隐藏监视视图 reload 把整个 app 顶到前台"的非法聚焦：
-    //   后台 BOSS 登录监视 tab（隐藏）每 3 分钟 reload 职位管理页，reload 后页面 autofocus
-    //   会让这个隐藏子视图获得焦点 → macOS 激活 app → 窗口跳到最前打断用户。
-    //   若判定本次聚焦来自这种隐藏加载（且加载前 app 不在前台）→ 立即 blur 退回后台，
+    // ★ 拦截"后台监视视图 reload 把整个 app 顶到前台"的非法聚焦：
+    //   后台 BOSS 登录监视 tab 每 3 分钟 reload 职位管理页，reload 后页面 autofocus
+    //   会让这个后台子视图获得焦点 → macOS 激活 app → 窗口跳到最前打断用户。
+    //   若判定本次聚焦来自这种后台加载（且加载前 app 不在前台）→ 立即 blur 退回后台，
     //   且**不**发 app:window-focus（避免触发 LeftMenu 刷新职位等一连串副作用）。
     try {
-      if (tabManager.shouldRejectFocusFromHiddenLoad()) {
-        console.log('[main] 拦截隐藏监视视图引起的非法聚焦 → blur 退回后台，不打扰用户')
+      if (tabManager.shouldRejectFocusFromBackgroundLoad()) {
+        console.log('[main] 拦截后台监视视图引起的非法聚焦 → blur 退回后台，不打扰用户')
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.blur()
         return
       }
     } catch (e) {
-      console.warn('[main] hidden-load focus guard error (ignored):', (e as Error)?.message || e)
+      console.warn('[main] background-load focus guard error (ignored):', summarizeErrorForLog(e))
     }
     try {
       const wc = tabManager.getHomeWebContents()
       if (wc && !wc.isDestroyed()) wc.send('app:window-focus')
     } catch (e) {
-      console.warn('[main] send app:window-focus failed:', (e as Error)?.message || e)
+      console.warn(
+        '[main] send app:window-focus failed:',
+        summarizeErrorForLog(e)
+      )
     }
   })
 
@@ -639,7 +717,7 @@ function createMainWindow(): BrowserWindow {
     const baseUrl = resolveTargetUrl()
     const path = pendingDeepLink ? pathForAction(pendingDeepLink.action) : null
     const homeUrl = path ? joinPath(baseUrl, path) : baseUrl
-    console.log('[main] creating home tab:', homeUrl)
+    console.log('[main] creating home tab:', sanitizeLogUrl(homeUrl))
 
     const homeTabId = tabManager.createHomeTab({
       url: homeUrl,
@@ -650,6 +728,7 @@ function createMainWindow(): BrowserWindow {
     // 让 header 抓取事件、浏览器侧 POST /__ikuaizhao/dispatch 都能推到 SPA
     const homeWc = tabManager.getHomeWebContents()
     if (homeWc) {
+      resetClientLifecycleCloseState()
       setHomeWebContentsForBridge(homeWc)
       setHomeWebContentsForProbe(homeWc)
       setHomeWebContentsForBossWatcher(homeWc)
@@ -702,6 +781,12 @@ function registerIpc(): void {
   registerClientRecoveryIpc()
   ipcMain.on('ping', () => console.log('pong'))
 
+  ipcMain.on('app:before-quit-done', (_event, requestId: unknown) => {
+    if (typeof requestId === 'string' && pendingClientCloseRequest?.requestId === requestId) {
+      finishClientCloseRequest()
+    }
+  })
+
   // preload 无法直接读取 app.isPackaged。运行时配置的 set/reset 需要在
   // 非打包开发模式和 QA2 包中开放，因此由主进程提供同步环境标记。
   ipcMain.on('app:getRuntimeConfigPermission', (event) => {
@@ -731,7 +816,7 @@ function registerIpc(): void {
     try {
       return loadStoredLauncherData()
     } catch (e) {
-      console.warn('[main] launcher:getStored failed:', e)
+      console.warn('[main] launcher:getStored failed:', summarizeErrorForLog(e))
       return {}
     }
   })
@@ -861,20 +946,26 @@ function registerIpc(): void {
   // 避免用户同步操作触发风控。蒙层是一个独立的 WebContentsView 叠在所有 tab 之上。
   // 详见 automationOverlay.ts 顶部注释。
   ipcMain.handle('automation:showOverlay', async (_e, payload: OverlayPayload) => {
-    showOverlay(payload || {})
-    return { ok: true }
+    const normalized = payload || {}
+    const normalizedCover = (normalized.coverChannels || []).map((channel) => channel.toLowerCase())
+    // BOSS 主签由登录监视常驻创建；先确保拓扑存在，避免任务运行中首次挂载主签把 BOSS
+    // view 加到已挂载蒙层之上。这里仍保持 background，不主动激活 BOSS。
+    if (normalizedCover.length === 0 || normalizedCover.includes('boss')) {
+      tabManager.ensureBossSingletonTab()
+    }
+    return showOverlay(normalized)
   })
-  ipcMain.handle('automation:hideOverlay', async () => {
-    hideOverlay()
-    return { ok: true }
+  ipcMain.handle('automation:hideOverlay', async (_e, payload: OverlayHidePayload) => {
+    return hideOverlay(payload || {})
   })
   ipcMain.handle('automation:isOverlayVisible', async () => isOverlayVisible())
 
   // ========== BOSS 常驻登录态监视 ==========
   //
   // SPA（MainLayout）在客户端模式 + BOSS 渠道启用时调 boss:startLoginWatcher：
-  // main 开一个常驻隐藏窗口加载 BOSS「我的职位列表」页，靠导航 URL 判定登录态、
-  // 并在登录时静默抓职位列表数据推回 SPA（boss:loginStatusChanged / boss:jobListUpdated）。
+  // main 创建一个可见的 background BOSS 主签加载「我的职位列表」页，只靠导航 URL 判定登录态，
+  // active 仍停留在 i快招。
+  // 登录态变化只通知 SPA 更新状态，由 SPA 渠道同步流程决定是否自动启动快照采集。
   // 详见 bossLoginWatcher.ts 顶部注释。
   ipcMain.handle('boss:startLoginWatcher', async () => {
     startBossLoginWatcher()
@@ -884,7 +975,6 @@ function registerIpc(): void {
     stopBossLoginWatcher()
     return { ok: true }
   })
-
   // ========== CDP Input dispatch：同进程 CDP 模拟点击 ==========
   //
   // 用途：在招聘站 tab 上"以用户身份"点击元素。同进程 CDP（webContents.debugger）
@@ -903,6 +993,7 @@ function registerIpc(): void {
         requireVisible?: boolean
         hoverSelector?: string
         hoverWaitMs?: number
+        strictHitTest?: boolean
       }
     ) => {
       if (!opts || typeof opts.tabId !== 'string' || typeof opts.selector !== 'string') {
@@ -927,7 +1018,8 @@ function registerIpc(): void {
         pressHoldMs: opts.pressHoldMs,
         requireVisible: opts.requireVisible,
         hoverSelector: opts.hoverSelector,
-        hoverWaitMs: opts.hoverWaitMs
+        hoverWaitMs: opts.hoverWaitMs,
+        strictHitTest: opts.strictHitTest
       })
       if (guardWin && !wasFocusedBeforeClick) {
         const restoreIfStolen = (): void => {
@@ -942,6 +1034,23 @@ function registerIpc(): void {
         setTimeout(restoreIfStolen, 120)
       }
       return clickResult
+    }
+  )
+
+  ipcMain.handle(
+    'automation:typeBossReplyMessage',
+    async (_e, opts: { tabId: string; text: string }) => {
+      if (!opts || typeof opts.tabId !== 'string' || typeof opts.text !== 'string') {
+        return { ok: false, error: { code: 'BAD_REQUEST', message: 'tabId & text required' } }
+      }
+      const wc = tabManager.getWebContentsById(opts.tabId)
+      if (!wc) {
+        return {
+          ok: false,
+          error: { code: 'TAB_NOT_FOUND', message: `tabId=${opts.tabId} not found` }
+        }
+      }
+      return dispatchBossReplyText(wc, opts.text)
     }
   )
 
@@ -1381,4 +1490,8 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
+})
+
+app.on('before-quit', () => {
+  quitRequestedByApp = true
 })

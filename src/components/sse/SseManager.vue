@@ -11,10 +11,21 @@ import sseClient from 'src/api/sse'
 import { getUserInfo, userlogout } from "src/api/user/UserApi"
 import Cookies from 'js-cookie'
 import { redirectToLogin } from "src/util/redirectToLogin"
+import { teardownAiRecruitClientForLogout } from "src/util/aiRecruitLogoutCleanup"
+import { getAiRecruitTaskSseContext } from "src/util/aiRecruitTaskSse"
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction"
 
 const store = useStore();
 const userInfo = computed(() => store.getters.getUserInfo);
 const allChannel = computed(() => store.getters.getChannelConf);
+const aiRecruitClient = computed(() => store.state.AiRecruitClient);
+const aiRecruitTaskSseContext = computed(() =>
+  getAiRecruitTaskSseContext(aiRecruitClient.value)
+);
+let sseListenersBound = false;
 
 // 处理认证错误 - 自动退出登录
 async function handleAuthError(data) {
@@ -30,7 +41,7 @@ async function handleAuthError(data) {
       errorMsg = data.message
     }
   } catch (e) {
-    console.warn('解析认证错误消息失败:', e)
+    console.warn('解析认证错误消息失败:', summarizeErrorForLog(e))
   }
 
   notify.error(errorMsg, {
@@ -95,14 +106,16 @@ const updateChannelScore = (msg) => {
 
 // 退出登录函数 - 从Header.vue复制过来的逻辑
 async function logout() {
-  Cookies.remove('satoken', {path: '/'});
+  await teardownAiRecruitClientForLogout('USER_LOGOUT_SSE_AUTH_ERROR');
   try {
     await userlogout();
-    store.commit('changeUserInfo', null);
-    store.commit('clearSearchConditionId');
   } catch (e) {
-    console.log(e)
+    console.warn('[SseManager] 注销接口失败:', summarizeErrorForLog(e))
   }
+  Cookies.remove('satoken', {path: '/'});
+  store.commit('changeUserInfo', null);
+  store.commit('clearSearchConditionId');
+  store.commit('clearAiRecruitClientSession');
   // 客户端模式拦截跳转 → 弹 IhrAuthModal；浏览器模式照旧跳 /login
   redirectToLogin({ reason: 'sse_auth_error_logout' });
 }
@@ -122,7 +135,7 @@ async function userInfoInit() {
     }
   } catch (ex) {
     store.commit('changeUserInfo', null)
-    console.log(ex)
+    console.warn('[SseManager] 获取用户信息失败:', summarizeErrorForLog(ex))
     // ★ 网络层失败（超时 / 断网 / 请求被取消）不是登录态问题 → 只提示连接异常，**不弹登录授权框**。
     //   判定：axios 这类失败没有 HTTP 响应（ex.response 为空）。真正的 token 失效是 200 响应里
     //   success!=='success' 且含 'token'，已由 request.js 拦截并弹 IhrAuthModal；带 401/403 响应的
@@ -161,15 +174,16 @@ function connectSse() {
 
   // 使用用户ID连接SSE
   const userId = userInfo.value.id
+  if (!sseListenersBound) {
+    sseClient.on('connect', handleSseConnect)
+    sseClient.on('broadcast', handleSseBroadcast)
+    sseClient.on('message', handleSseMessage)
+    sseClient.on('error', handleSseError)
+    sseClient.on('connectionFailed', handleConnectionFailed)
+    sseClient.on('authError', handleAuthError)
+    sseListenersBound = true
+  }
   sseClient.connect(userId)
-
-  // 添加消息处理
-  sseClient.on('connect', handleSseConnect)
-  sseClient.on('broadcast', handleSseBroadcast)
-  sseClient.on('message', handleSseMessage)
-  sseClient.on('error', handleSseError)
-  sseClient.on('connectionFailed', handleConnectionFailed)
-  sseClient.on('authError', handleAuthError) // 添加认证错误处理
 }
 
 // SSE事件处理函数
@@ -183,11 +197,11 @@ function handleSseConnect(data) {
     if (message.scenario && message.data) {
       // 根据场景处理不同的连接消息
       if (message.scenario === 'connect') {
-        console.warn('连接场景:', message.data);
+        console.log('[SseManager] SSE connect 场景已建立')
       }
     }
   } catch (e) {
-    console.warn('解析连接消息失败:', e);
+    console.warn('解析连接消息失败:', summarizeErrorForLog(e));
   }
 }
 
@@ -201,8 +215,6 @@ async function handleSseBroadcast(data) {
     // 如果是新格式消息，取出场景和数据
     if (message.scenario && message.data !== undefined) {
       // 根据场景处理不同的广播消息
-      console.log(typeof message.scenario)
-      console.log(message.scenario)
       switch (message.scenario) {
         case 'notification':
           notify.info(message.data.content || String(message.data), {
@@ -211,18 +223,16 @@ async function handleSseBroadcast(data) {
           break;
         case 'system':
           // 处理系统通知
-          console.log('系统通知:', message.data);
+          console.log('[SseManager] 收到 system 广播')
           break;
         default:
-          console.log(`未知场景(${message.scenario})的广播:`, message.data);
+          console.log(`[SseManager] 未知广播场景 scenario=${message.scenario}`)
       }
     } else {
-      // 兼容处理旧格式消息
-      let displayMessage = typeof message === 'object' ? JSON.stringify(message) : message;
-      console.log('旧格式广播:', displayMessage);
+      console.log('[SseManager] 收到旧格式广播')
     }
   } catch (e) {
-    console.warn('处理广播消息出错:', e);
+    console.warn('处理广播消息出错:', summarizeErrorForLog(e));
   }
 }
 
@@ -239,7 +249,7 @@ function handleSseMessage(data) {
       switch (message.scenario) {
         case 'chat':
           // 处理聊天消息（小写：保留向后兼容）
-          console.log('聊天消息:', message.data);
+          console.log('[SseManager] 收到 chat 消息')
           break;
         case 'CHAT': {
           // 服务端主动推聊天消息（如任务完成卡片 TASK_COMPLETION_CARD），content 是 HTML 富文本
@@ -248,10 +258,16 @@ function handleSseMessage(data) {
           const chatId = payload.chatId;
           const msgObj = payload.message;
           if (!chatId || !msgObj) {
-            console.warn('[SseManager] CHAT 消息缺 chatId 或 message:', payload);
+            console.warn(
+              '[SseManager] CHAT 消息缺 chatId 或 message',
+              `chatId=${maskLogIdentifier(chatId) || '-'}`
+            );
             break;
           }
-          console.log(`[SseManager] CHAT push chatId=${chatId} type=${msgObj.messageType} id=${msgObj.id}`);
+          console.log(
+            `[SseManager] CHAT push chatId=${maskLogIdentifier(chatId)}` +
+              ` type=${msgObj.messageType || '-'} id=${maskLogIdentifier(msgObj.id) || '-'}`
+          );
           // 通过 store 派发，ChatCard watch serverPushedMessage 触发渲染
           store.commit('SET_SERVER_PUSHED_MESSAGE', { chatId, message: msgObj });
           break;
@@ -277,21 +293,37 @@ function handleSseMessage(data) {
           );
           break;
         }
+        case 'AI_RECRUIT_PREFILTER_BATCH_COMPLETED': {
+          const d = message.data || {};
+          console.log(
+            `[任务流程] [SseManager] 列表预筛批次完成 taskId=${d.taskId ?? '-'} taskChannelId=${
+              d.taskChannelId ?? '-'
+            } prefilterBatchNo=${d.prefilterBatchNo ?? '-'} results=${d.results?.length ?? 0}`
+          );
+          break;
+        }
+        case 'AI_RECRUIT_DAY_PLAN':
+          void store.dispatch('handleAiRecruitDayPlanEvent', message.data || {});
+          break;
+        case 'AI_TASK':
+          store.commit('setAiRecruitTaskEvent', message.data || {});
+          void store.dispatch('handleAiRecruitTaskEvent', message.data || {});
+          break;
         default:
-          console.log(`[任务流程] 未知场景(${message.scenario})的消息:`, message.data);
+          console.log(
+            `[任务流程] 未知消息场景 scenario=${message.scenario || '-'}`
+          );
       }
     } else {
-      // 兼容处理旧格式消息
-      let displayMessage = typeof message === 'object' ? JSON.stringify(message) : message;
-      // console.log('旧格式消息:', displayMessage);
+      console.log('[任务流程] 收到旧格式个人消息');
     }
   } catch (e) {
-    console.warn('[任务流程] 处理个人消息出错:', e);
+    console.warn('[任务流程] 处理个人消息出错:', summarizeErrorForLog(e));
   }
 }
 
 function handleSseError(error) {
-  console.error('[任务流程] SSE连接错误:', error)
+  console.error('[任务流程] SSE连接错误:', summarizeErrorForLog(error))
 }
 
 // 监听用户信息变化
@@ -306,6 +338,23 @@ watch(() => userInfo.value, (newVal, oldVal) => {
     sseClient.disconnect()
   }
 })
+
+// session/open 通常发生在 SSO 页，MainLayout 的 SSE 可能先于会话建立。会话进入
+// READY/RUNNING 后才重新建连并携带 clientSessionId/sessionEpoch，避免未授权会话接收任务。
+watch(
+  () => [
+    aiRecruitTaskSseContext.value?.clientSessionId || "",
+    aiRecruitTaskSseContext.value?.sessionEpoch || 0,
+    aiRecruitTaskSseContext.value ? "READY" : "INACTIVE"
+  ],
+  ([clientSessionId, sessionEpoch], [oldClientSessionId, oldSessionEpoch]) => {
+    if (
+      !userInfo.value?.id ||
+      (clientSessionId === oldClientSessionId && sessionEpoch === oldSessionEpoch)
+    ) return;
+    connectSse()
+  }
+)
 
 onMounted(async () => {
   // 初始化用户信息
@@ -323,6 +372,7 @@ onUnmounted(() => {
   sseClient.off('error')
   sseClient.off('connectionFailed')
   sseClient.off('authError') // 移除认证错误监听
+  sseListenersBound = false
 })
 
 // 导出函数以便其他组件调用

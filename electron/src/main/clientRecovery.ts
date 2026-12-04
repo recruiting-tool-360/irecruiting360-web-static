@@ -23,6 +23,7 @@ import {
 } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
+import { sanitizeLogText, sanitizeLogUrl } from './util/logRedaction'
 
 const HOME_PARTITION_DIR_NAME = 'ihr360-main'
 const PENDING_FILE_NAME = 'client-recovery-pending.json'
@@ -327,7 +328,8 @@ export function monitorHomeWebContents(win: BrowserWindow, wc: WebContents): voi
   wc.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
     if (!isMainFrame || code === -3) return // -3 = ERR_ABORTED，常见于正常重定向/新导航
     console.warn(
-      `[clientRecovery] home did-fail-load code=${code} description=${description} url=${url}`
+      `[clientRecovery] home did-fail-load code=${code}` +
+        ` description=${sanitizeLogText(description)} url=${sanitizeLogUrl(url)}`
     )
     // 网络暂时不可用也会走 did-fail-load；保留 30s 观察窗口，避免立刻把网络问题当数据损坏。
   })

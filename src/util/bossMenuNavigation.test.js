@@ -1,0 +1,125 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  BOSS_NAVIGATION_TARGET,
+  buildBossMenuProbeScript,
+  findBossMainTab,
+  inspectBossMenuNavigationState,
+  isBossNavigationTargetUrl,
+  resolveBossNavigationFallback,
+} from "./automation/bossMenuNavigation.js";
+
+test("BOSS menu navigation recognizes supported paths on zhipin hosts", () => {
+  assert.equal(
+    isBossNavigationTargetUrl(
+      "https://www.zhipin.com/web/chat/job/list?ka=menu-manager-job",
+      BOSS_NAVIGATION_TARGET.JOBS
+    ),
+    true
+  );
+  assert.equal(
+    isBossNavigationTargetUrl(
+      "https://www.zhipin.com/web/chat/index",
+      BOSS_NAVIGATION_TARGET.CHAT
+    ),
+    true
+  );
+  assert.equal(
+    isBossNavigationTargetUrl(
+      "https://www.zhipin.com/web/chat/user-center/",
+      BOSS_NAVIGATION_TARGET.USER_CENTER
+    ),
+    true
+  );
+  assert.equal(
+    isBossNavigationTargetUrl(
+      "https://example.com/web/chat/index",
+      BOSS_NAVIGATION_TARGET.CHAT
+    ),
+    false
+  );
+});
+
+test("BOSS main tab excludes candidate detail tabs and prefers boss-main", () => {
+  const selected = findBossMainTab([
+    {
+      id: "detail",
+      channel: "boss",
+      role: "boss-detail",
+      url: "https://www.zhipin.com/web/chat/recommend",
+    },
+    {
+      id: "legacy-main",
+      channel: "boss",
+      role: "site",
+      url: "https://www.zhipin.com/web/chat/job/list",
+    },
+    {
+      id: "resident-main",
+      channel: "boss",
+      role: "boss-main",
+      url: "https://www.zhipin.com/web/chat/job/list",
+    },
+  ]);
+
+  assert.equal(selected?.id, "resident-main");
+});
+
+test("BOSS navigation readiness requires both URLs, settled DOM and selectors", () => {
+  const probe = {
+    href: "https://www.zhipin.com/web/chat/index",
+    readyState: "complete",
+    hasBody: true,
+    targetFound: true,
+    targetVisible: true,
+    triggerFound: true,
+    triggerVisible: true,
+    readySelectorResults: [true],
+  };
+  const ready = inspectBossMenuNavigationState({
+    tabUrl: "https://www.zhipin.com/web/chat/index",
+    target: BOSS_NAVIGATION_TARGET.CHAT,
+    probe,
+  });
+
+  assert.equal(ready.ready, true);
+  assert.equal(
+    inspectBossMenuNavigationState({
+      tabUrl: "https://www.zhipin.com/web/chat/job/list",
+      target: BOSS_NAVIGATION_TARGET.CHAT,
+      probe,
+    }).ready,
+    false
+  );
+  assert.equal(
+    inspectBossMenuNavigationState({
+      tabUrl: "https://www.zhipin.com/web/chat/index",
+      target: BOSS_NAVIGATION_TARGET.CHAT,
+      probe: { ...probe, readySelectorResults: [false] },
+    }).ready,
+    false
+  );
+});
+
+test("BOSS menu navigation uses one intermediate page for forced refresh", () => {
+  assert.equal(
+    resolveBossNavigationFallback(BOSS_NAVIGATION_TARGET.JOBS),
+    BOSS_NAVIGATION_TARGET.CHAT
+  );
+  assert.equal(
+    resolveBossNavigationFallback(BOSS_NAVIGATION_TARGET.CHAT),
+    BOSS_NAVIGATION_TARGET.JOBS
+  );
+  assert.equal(
+    resolveBossNavigationFallback(BOSS_NAVIGATION_TARGET.USER_CENTER),
+    BOSS_NAVIGATION_TARGET.JOBS
+  );
+});
+
+test("BOSS user center probe uses the top profile dropdown selectors", () => {
+  const script = buildBossMenuProbeScript(BOSS_NAVIGATION_TARGET.USER_CENTER);
+  assert.match(script, /nav-item\.nav-logout/);
+  assert.match(script, /menu_dropdown_usecenter/);
+  assert.doesNotMatch(script, /tabs\.loadUrl/);
+});

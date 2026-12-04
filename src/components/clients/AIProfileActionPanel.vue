@@ -54,22 +54,29 @@
                 <circle cx="12" cy="12" r="6"></circle>
                 <circle cx="12" cy="12" r="2"></circle>
               </svg>
-              <span class="row-label">匹配 BOSS直聘职位</span>
+              <span class="row-label">BOSS直聘职位</span>
             </div>
             <div class="select-wrap">
               <select
                 v-model="matchedBossJobId"
                 class="native-select"
                 :class="{ 'native-select--unset': matchedBossJobId === null }"
-                :disabled="bossJobOptions.length === 0 || locked"
+                :disabled="
+                  availableBossJobOptions.length === 0 ||
+                  locked ||
+                  bindingSaving ||
+                  !canPersistManualBinding
+                "
                 @change="onBossJobManualChange"
               >
-                <option v-if="bossJobOptions.length === 0" :value="null">暂无 BOSS 我的职位</option>
+                <option v-if="availableBossJobOptions.length === 0" :value="null">
+                  {{ bossJobPlaceholder }}
+                </option>
                 <!-- 占位项：未匹配/未选中时显示，避免原生 select 默认显示成第一项（看起来像已选中） -->
                 <option v-else-if="matchedBossJobId === null" :value="null" disabled>
-                  {{ bossMatchState === "matching" ? "正在匹配职位…" : "请选择匹配的 BOSS 职位" }}
+                  {{ bossJobPlaceholder }}
                 </option>
-                <option v-for="opt in bossJobOptions" :key="opt.value" :value="opt.value">
+                <option v-for="opt in availableBossJobOptions" :key="opt.value" :value="opt.value">
                   {{ opt.label }}
                 </option>
               </select>
@@ -112,7 +119,25 @@
             </span>
           </div>
 
+          <div v-if="manualContextWaitingForSession" class="manual-context-state">
+            {{ manualContextWaitingMessage }}
+          </div>
+          <div v-else-if="manualContextLoading" class="manual-context-state">
+            正在读取招聘侧配置…
+          </div>
+          <div v-else-if="manualContextError" class="manual-context-state manual-context-state--error">
+            <span>{{ manualContextErrorMessage }}</span>
+            <button type="button" @click="loadManualSearchContext(true)">重试</button>
+          </div>
+          <div
+            v-else-if="manualSearchState && !manualSearchState.ready"
+            class="manual-context-state manual-context-state--warning"
+          >
+            {{ manualBlockedMessage }}
+          </div>
+
           <!-- 行 2：本次期望最大搜索"简历数" -->
+          <template v-if="legacySearchConfigVisible">
           <div class="config-row">
             <div class="config-left">
               <svg
@@ -211,7 +236,7 @@
             />
           </div>
 
-          <!-- 行 3：输入简历数后展开 Schedule Info（参考 ihraisaas predictSchedule 简化版）
+          <!-- 行 3：输入简历数后展开接口返回的 Schedule Info
                ★ 启动搜索后（disabled=true）只保留「预计本次时长」，隐藏「预计开始/结束时间」：
                  开始/结束时间随排队动态变化，启动后再显示静态预估值会误导用户，仅在设置阶段展示。 -->
           <div v-if="resumeCountNum > 0" class="schedule-info">
@@ -230,6 +255,7 @@
               </div>
             </template>
           </div>
+          </template>
         </div>
       </div>
     </Transition>
@@ -336,6 +362,25 @@ import {
   isBossJobOpen
 } from "src/util/bossSearchFilters";
 import { getCurrentConditionByChatId } from "src/api/chat/ChatApi";
+import {
+  getAiRecruitManualSearchContext,
+  updateAiRecruitBossBinding
+} from "src/api/aiRecruit/ManualSearchApi";
+import {
+  assertAiRecruitApiSuccess,
+  normalizeAiRecruitApiError
+} from "src/util/aiRecruitApiError";
+import {
+  canDisplayManualSearchBossJobs,
+  createAiRecruitManualSearchRequestId,
+  deriveManualSearchState,
+  filterManualBossJobOptions,
+  manualSearchContextRefreshDelay,
+  resolveManualBindingEchoJobId,
+  resolveManualSearchAccount,
+  shouldLoadManualSearchDisplayContext
+} from "src/util/aiRecruitManualSearch";
+import { isElectronClient } from "src/util/openChannelLoginUrl";
 import notify from "src/util/notify";
 
 const props = defineProps({
@@ -363,6 +408,8 @@ const emit = defineEmits([
 ]);
 
 const store = useStore();
+const desktopManualSearchMode = isElectronClient();
+const legacySearchConfigVisible = !desktopManualSearchMode;
 
 /**
  * retryMode：消息带 previousSearchTaskId + searchConditionId（streamChat 新增字段）时，
@@ -427,14 +474,18 @@ const bossJobList = computed(() => store.getters.getBossJobList || []);
 const bossJobOptions = computed(() =>
   bossJobList.value
     .filter(isBossJobOpen)
-    .map((job) => ({
-      value:
-        job.encryptJobId || job.encryptId || String(job.jobId || job.positionName || job.jobName),
-      label: `${job.jobName || job.positionName || "未命名职位"}${
-        job.salaryDesc ? ` (${job.salaryDesc})` : ""
-      }`,
-      raw: job
-    }))
+    .map((job) => {
+      const externalJobId = String(job.externalJobId || job.encryptJobId || "").trim();
+      if (!externalJobId) return null;
+      return {
+        value: externalJobId,
+        label: `${job.jobName || job.positionName || "未命名职位"}${
+          job.salaryDesc ? ` (${job.salaryDesc})` : ""
+        }`,
+        raw: job
+      };
+    })
+    .filter(Boolean)
 );
 
 // 推荐牛人匹配到的 BOSS 职位 encryptJobId。
@@ -462,10 +513,14 @@ const locked = computed(() => props.disabled || searchLocked.value);
 // BOSS 职位匹配状态：'idle' 未匹配 / 'matching' 匹配中 / 'matched' 已命中 / 'no-match' 无匹配
 const bossMatchState = ref("idle");
 const bossMatchReason = ref(""); // 无匹配时后端给的原因，用于提示
-function onBossJobManualChange() {
+async function onBossJobManualChange() {
   _userPickedBoss = true;
+  pendingBossJobId.value = String(matchedBossJobId.value || "");
   // 用户手动选了 → 视为已选定，清掉"无匹配"提示
   bossMatchState.value = "matched";
+  if (desktopManualSearchMode && manualContext.value) {
+    await persistManualBossBinding(matchedBossJobId.value);
+  }
 }
 
 function parseSearchTaskConfig(value) {
@@ -603,6 +658,7 @@ const bossFilterCache = new Map();
 const bossFilterPromise = new Map();
 
 async function hydrateBossFilters() {
+  if (desktopManualSearchMode) return;
   const chatId = panelChatId.value;
   if (!chatId) return;
   if (bossFilterCache.has(chatId)) {
@@ -679,6 +735,351 @@ const cfgList = computed(() => store.getters.getUserChannelConfig || []);
 const latestChatId = computed(() => store.getters.getLatestChatId || "");
 const latestPositionId = computed(() => store.getters.getLatestPositionId || "");
 
+const manualContext = ref(null);
+const manualContextLoading = ref(false);
+const manualContextError = ref("");
+const manualContextErrorCode = ref("");
+const bindingSaving = ref(false);
+const acceptedBossJobId = ref("");
+const pendingBossJobId = ref("");
+let manualContextSeq = 0;
+let manualContextRefreshTimer = null;
+
+const manualHeadcountId = computed(() =>
+  String(
+    props.message?.headcountId ||
+      props.message?.positionId ||
+      latestPositionId.value ||
+      ""
+  )
+);
+const aiRecruitClientState = computed(() =>
+  String(store.state.AiRecruitClient?.state || "").toUpperCase()
+);
+const shouldRequestManualContext = computed(() =>
+  shouldLoadManualSearchDisplayContext({
+    desktopMode: desktopManualSearchMode,
+    disabled: props.disabled,
+    headcountId: manualHeadcountId.value,
+    chatId: panelChatId.value
+  })
+);
+const manualContextWaitingForSession = computed(
+  () =>
+    desktopManualSearchMode &&
+    !props.disabled &&
+    Boolean(manualHeadcountId.value && panelChatId.value) &&
+    !manualContext.value &&
+    !manualContextLoading.value &&
+    !shouldRequestManualContext.value
+);
+const manualContextWaitingMessage = computed(() => {
+  const labels = {
+    SSO_AUTHENTICATED: "客户端会话已建立，等待 BOSS 账号、职位和权益完整上报…",
+    CHANNEL_LOGIN_REQUIRED: "BOSS 登录态需要重新确认，请完成登录后再试…",
+    CHANNEL_LOGGED_IN: "BOSS 已登录，等待完整职位和权益快照…",
+    SYNCING_CHANNEL_DATA: "BOSS 数据正在同步到招聘侧，等待执行上下文就绪…",
+    SYNC_FAILED: "BOSS 渠道数据同步失败，请重新采集或重试…"
+  };
+  return (
+    labels[aiRecruitClientState.value] ||
+    "客户端正在建立可执行会话，进入可执行状态后会自动读取招聘侧配置…"
+  );
+});
+
+const manualSearchState = computed(() =>
+  manualContext.value ? deriveManualSearchState(manualContext.value) : null
+);
+const bossAccount = computed(() => store.getters.getBossAccount || {});
+const bossJobSnapshotMeta = computed(() => store.getters.getBossJobListMeta || {});
+const currentManualAccount = computed(() =>
+  resolveManualSearchAccount(manualContext.value || {}, bossAccount.value)
+);
+const bossJobSnapshotCurrent = computed(() =>
+  canDisplayManualSearchBossJobs({
+    snapshotAccount: bossAccount.value,
+    currentAccount: manualSearchState.value?.currentAccount,
+    jobsComplete: bossJobSnapshotMeta.value.jobsComplete,
+    collecting: bossJobSnapshotMeta.value.collecting,
+    optionCount: bossJobOptions.value.length
+  })
+);
+
+const manualContextErrorMessage = computed(() => {
+  if (manualContextErrorCode.value === "CLIENT_SESSION_NOT_READY") {
+    return "BOSS 渠道账号、职位和配置尚未同步完成，客户端进入可执行状态后会自动重试";
+  }
+  return manualContextError.value;
+});
+
+const canPersistManualBinding = computed(
+  () =>
+    Boolean(manualContext.value) &&
+    Boolean(currentManualAccount.value.channelAccountId) &&
+    Boolean(currentManualAccount.value.externalUserId) &&
+    Boolean(currentManualAccount.value.externalCompanyId)
+);
+
+const availableBossJobOptions = computed(() => {
+  if (!bossJobSnapshotCurrent.value) return [];
+  return filterManualBossJobOptions(
+    bossJobOptions.value,
+    manualContext.value || {},
+    bossAccount.value
+  );
+});
+
+const bossJobPlaceholder = computed(() => {
+  if (!bossJobSnapshotCurrent.value) return "正在同步当前 BOSS 账号职位…";
+  if (availableBossJobOptions.value.length === 0) {
+    return bossJobOptions.value.length > 0
+      ? "BOSS 职位均已关联其他系统职位"
+      : "暂无 BOSS 我的职位";
+  }
+  if (manualSearchState.value?.bindingSelectionRequired) {
+    return "请重新选择当前 BOSS 职位";
+  }
+  return bossMatchState.value === "matching" ? "正在匹配职位…" : "请选择匹配的 BOSS 职位";
+});
+
+const manualBlockedMessage = computed(() => {
+  const state = manualSearchState.value;
+  const reasons = state?.blockingReasons || [];
+  const labels = {
+    AUTO_SEARCH_NOT_COMPLETED: "今日自动搜索任务完成后才能发起手动搜索",
+    GREETING_OUTSIDE_WORK_PERIOD: "当前职位包含自动打招呼，08:00 前不能手动搜索，请 08:00 后重试",
+    AI_DISABLED: "当前职位的 AI 寻聘未开启",
+    EXPECTED_RESUME_COUNT_EMPTY: "招聘配置中的期望简历数为空",
+    BINDING_INACTIVE: "当前 BOSS 职位关联无效，请重新选择",
+    CHANNEL_ACCOUNT_MISMATCH: "BOSS 账号已切换，请重新选择当前账号下的职位",
+    EXTERNAL_COMPANY_MISMATCH: "BOSS 公司已切换，请重新选择当前公司下的职位",
+    JOB_NOT_FOUND: "当前 BOSS 账号下未找到原关联职位，请重新选择",
+    JOB_NOT_OPEN: "原关联 BOSS 职位当前不可执行，请重新选择",
+    JOB_STATUS_UNKNOWN: "原关联 BOSS 职位状态待确认，请重新选择",
+    CHANNEL_NOT_LOGGED_IN: "BOSS 未登录，请登录后重新选择职位",
+    CONFIG_NOT_SYNCED: "招聘配置尚未同步到客户端",
+    CLIENT_SESSION_NOT_READY: "BOSS 当前账号仍在同步，会话就绪后才能发起搜索"
+  };
+  const messages = reasons.map((reason) => labels[reason] || reason);
+  if (state?.bindingSelectionRequired && state.previousBindingMessage) {
+    messages.unshift(state.previousBindingMessage);
+  }
+  return [...new Set(messages)].join("；");
+});
+
+function clearManualSearchContextRefresh() {
+  if (manualContextRefreshTimer) clearTimeout(manualContextRefreshTimer);
+  manualContextRefreshTimer = null;
+}
+
+function scheduleManualSearchContextRefresh(context) {
+  clearManualSearchContextRefresh();
+  const delay = manualSearchContextRefreshDelay(context);
+  if (delay == null) return;
+  manualContextRefreshTimer = setTimeout(() => {
+    manualContextRefreshTimer = null;
+    void loadManualSearchContext(true);
+  }, delay);
+}
+
+async function loadManualSearchContext(force = false) {
+  clearManualSearchContextRefresh();
+  if (!shouldRequestManualContext.value) return;
+  const headcountId = manualHeadcountId.value;
+  const chatId = panelChatId.value;
+  if (!headcountId || !chatId) {
+    manualContext.value = null;
+    manualContextError.value = "缺少职位或会话信息，无法读取招聘配置";
+    return;
+  }
+  const seq = ++manualContextSeq;
+  manualContextLoading.value = true;
+  manualContextError.value = "";
+  manualContextErrorCode.value = "";
+  try {
+    const response = await getAiRecruitManualSearchContext({
+      headcountId,
+      chatId,
+      force,
+      displayOnly: true
+    });
+    const data = assertAiRecruitApiSuccess(response, {
+      fallbackCode: "MANUAL_SEARCH_CONTEXT_FAILED",
+      fallbackMessage: "读取招聘侧搜索配置失败"
+    });
+    if (seq !== manualContextSeq) return;
+    manualContext.value = data;
+    const nextState = deriveManualSearchState(data);
+    acceptedBossJobId.value = nextState.bindingActive
+      ? String(data?.binding?.externalJobId || "")
+      : "";
+    const echoBossJobId = resolveManualBindingEchoJobId(data, bossAccount.value);
+    const pendingJobId = String(pendingBossJobId.value || "");
+    if (
+      echoBossJobId &&
+      (force || !pendingJobId || pendingJobId === acceptedBossJobId.value) &&
+      (!_userPickedBoss || force || pendingJobId === acceptedBossJobId.value)
+    ) {
+      matchedBossJobId.value = echoBossJobId;
+      bossMatchState.value = "matched";
+      if (pendingJobId === acceptedBossJobId.value) pendingBossJobId.value = "";
+    } else if (!echoBossJobId && !pendingJobId) {
+      matchedBossJobId.value = null;
+    }
+    const expectedCount = Number(data?.config?.expectedResumeCount) || 0;
+    resumeCountInput.value = expectedCount > 0 ? String(expectedCount) : "0";
+    const configuredFilters = data?.config?.channelFilters?.BOSS;
+    if (configuredFilters && typeof configuredFilters === "object") {
+      bossFilters.value = {
+        ...BOSS_FILTER_DEFAULTS,
+        ...configuredFilters
+      };
+      bossFiltersTouched.value = true;
+    }
+    scheduleManualSearchContextRefresh(data);
+  } catch (error) {
+    if (seq !== manualContextSeq) return;
+    const normalized = normalizeAiRecruitApiError(
+      error,
+      "MANUAL_SEARCH_CONTEXT_FAILED",
+      "读取招聘侧搜索配置失败"
+    );
+    manualContext.value = null;
+    clearManualSearchContextRefresh();
+    manualContextError.value = normalized.message;
+    manualContextErrorCode.value = normalized.code;
+  } finally {
+    if (seq === manualContextSeq) manualContextLoading.value = false;
+  }
+}
+
+async function persistManualBossBinding(nextJobId) {
+  if (!desktopManualSearchMode || !manualContext.value) return false;
+  const externalJobId = String(nextJobId || "").trim();
+  if (!externalJobId) {
+    pendingBossJobId.value = "";
+    return true;
+  }
+  if (externalJobId === acceptedBossJobId.value) {
+    pendingBossJobId.value = "";
+    return true;
+  }
+  const headcountId = manualHeadcountId.value;
+  const previousJobId = acceptedBossJobId.value || null;
+  const previousBindingVersion =
+    Number(manualSearchState.value?.previousBinding?.bindingVersion) || 0;
+  const currentAccount = currentManualAccount.value;
+  const channelAccountId = String(
+    currentAccount.channelAccountId || bossAccount.value?.channelAccountId || ""
+  ).trim();
+  const externalUserId = String(
+    currentAccount.externalUserId || bossAccount.value?.externalUserId || ""
+  ).trim();
+  const externalCompanyId = String(
+    currentAccount.externalCompanyId || bossAccount.value?.externalCompanyId || ""
+  ).trim();
+  if (!channelAccountId || !externalUserId || !externalCompanyId) {
+    pendingBossJobId.value = "";
+    matchedBossJobId.value = previousJobId;
+    bossMatchState.value = previousJobId ? "matched" : "idle";
+    bossMatchReason.value = "";
+    notify.error("BOSS 当前账号信息尚未同步，请等待采集完成后重试", {
+      group: "boss-binding-update"
+    });
+    return false;
+  }
+  bindingSaving.value = true;
+  try {
+    const response = await updateAiRecruitBossBinding(headcountId, {
+      channelCode: "BOSS",
+      channelAccountId,
+      externalUserId,
+      externalCompanyId,
+      externalJobId,
+      expectedBindingVersion: previousBindingVersion || null
+    });
+    assertAiRecruitApiSuccess(response, {
+      fallbackCode: "BOSS_BINDING_UPDATE_FAILED",
+      fallbackMessage: "保存 BOSS 职位关联失败"
+    });
+    await loadManualSearchContext(true);
+    if (manualSearchState.value?.bindingActive === true) {
+      pendingBossJobId.value = "";
+      return true;
+    }
+    pendingBossJobId.value = "";
+    matchedBossJobId.value = previousJobId;
+    bossMatchState.value = previousJobId ? "matched" : "idle";
+    bossMatchReason.value = "";
+    notify.error("BOSS 职位关联保存后尚未生效，请刷新后重试", {
+      group: "boss-binding-update"
+    });
+    return false;
+  } catch (error) {
+    const normalized = normalizeAiRecruitApiError(
+      error,
+      "BOSS_BINDING_UPDATE_FAILED",
+      "保存 BOSS 职位关联失败"
+    );
+    pendingBossJobId.value = "";
+    matchedBossJobId.value = previousJobId || null;
+    bossMatchState.value = previousJobId ? "matched" : "no-match";
+    bossMatchReason.value = normalized.message;
+    notify.error(normalized.message, { group: "boss-binding-update" });
+    return false;
+  } finally {
+    bindingSaving.value = false;
+  }
+}
+
+watch(
+  [panelChatId, manualHeadcountId],
+  ([chatId, headcountId], [oldChatId, oldHeadcountId]) => {
+    if (!desktopManualSearchMode) return;
+    if (chatId === oldChatId && headcountId === oldHeadcountId && manualContext.value) {
+      return;
+    }
+    manualContextSeq += 1;
+    clearManualSearchContextRefresh();
+    manualContext.value = null;
+    manualContextLoading.value = false;
+    manualContextError.value = "";
+    manualContextErrorCode.value = "";
+    _userPickedBoss = false;
+    acceptedBossJobId.value = "";
+    pendingBossJobId.value = "";
+    if (!shouldRequestManualContext.value) return;
+    void loadManualSearchContext();
+  },
+  { immediate: true }
+);
+
+watch(
+  [aiRecruitClientState, () => Boolean(props.disabled)],
+  () => {
+    if (!shouldRequestManualContext.value || manualContextLoading.value) return;
+    void loadManualSearchContext();
+  }
+);
+
+watch(
+  [manualContext, bossJobSnapshotCurrent, matchedBossJobId],
+  async () => {
+    const pendingJobId = String(pendingBossJobId.value || "");
+    if (
+      !manualContext.value ||
+      !bossJobSnapshotCurrent.value ||
+      bindingSaving.value ||
+      !pendingJobId ||
+      pendingJobId !== String(matchedBossJobId.value || "") ||
+      pendingJobId === acceptedBossJobId.value
+    ) {
+      return;
+    }
+    await persistManualBossBinding(pendingJobId);
+  }
+);
+
 /* ===========================================================================
  * 推荐牛人：自动把「当前 i人事 职位」匹配到 BOSS「我的职位」里最合适的一个
  *   接口：POST /search/matchBestPosition（后端按当前登录用户 + positionId/chatId 取当前职位名，
@@ -687,6 +1088,7 @@ const latestPositionId = computed(() => store.getters.getLatestPositionId || "")
  * ========================================================================== */
 let _matchSeq = 0; // 防 race：晚返回的旧匹配请求丢弃
 async function autoMatchBossPosition() {
+  if (desktopManualSearchMode) return;
   // ★ 搜索已启动（点过启动/重搜/增量，或卡片 disabled）→ 配置已锁定提交给后端，绝不再调匹配接口/改动选中职位。
   //   否则任务执行期间 latestChatId/latestPositionId/bossJobOptions 变化会重新匹配，
   //   匹配不中时把已选中的 BOSS 职位重置成 null（用户反馈：搜索后匹配职位丢失）。
@@ -758,6 +1160,7 @@ watch(latestChatId, () => {
 watch(
   [bossJobOptions, () => selectedModules.value.recommend, latestChatId, latestPositionId],
   ([opts, recommend]) => {
+    if (desktopManualSearchMode) return;
     if (restoreHistoricalBossPosition()) return;
     // ★ 搜索已启动 → 卡片只读，保持已选匹配职位不动（不清空、不重新匹配）
     if (props.disabled || searchLocked.value) return;
@@ -803,6 +1206,11 @@ function scheduleEstimate() {
   _estimateTimer = setTimeout(runEstimate, 300);
 }
 async function runEstimate() {
+  if (desktopManualSearchMode) {
+    estimateRemote.value = null;
+    estimateLoading.value = false;
+    return;
+  }
   // 简历数为 0（用户没填）→ 不调接口；UI 自然显示 '--'
   if (resumeCountNum.value <= 0) {
     estimateRemote.value = null;
@@ -846,8 +1254,8 @@ async function runEstimate() {
     };
   } catch (e) {
     if (seq !== _estimateSeq) return;
-    console.warn("[任务流程] [AIProfileActionPanel] estimate 接口失败，回落本地公式:", e?.message || e);
-    estimateRemote.value = null; // fallback 走本地公式
+    console.warn("[任务流程] [AIProfileActionPanel] estimate 接口失败，清空预估值:", e?.message || e);
+    estimateRemote.value = null;
   } finally {
     if (seq === _estimateSeq) estimateLoading.value = false;
   }
@@ -912,6 +1320,7 @@ const scheduledEndDisplay = computed(() => {
 
 onBeforeUnmount(() => {
   if (_estimateTimer) clearTimeout(_estimateTimer);
+  clearManualSearchContextRefresh();
 });
 
 function getState() {
@@ -920,7 +1329,11 @@ function getState() {
     matchedBossJobId: matchedBossJobId.value,
     matchedBossJobName: matchedBossJobName.value,
     resumeCount: resumeCountInput.value === "" ? null : Number(resumeCountInput.value),
-    bossFilters: { ...bossFilters.value }
+    bossFilters: { ...bossFilters.value },
+    headcountId: manualHeadcountId.value,
+    channelCode: "BOSS",
+    externalJobId: String(matchedBossJobId.value || ""),
+    manualSearch: manualSearchState.value
   };
 }
 
@@ -931,6 +1344,15 @@ function getState() {
  * （用户反馈：匹配过职位、点搜索后又被重新匹配，匹配不中就把已选职位丢了）
  */
 function lockMatchAndEmit(eventName) {
+  if (
+    desktopManualSearchMode &&
+    (!manualSearchState.value?.ready ||
+      bindingSaving.value ||
+      String(matchedBossJobId.value || "") !== acceptedBossJobId.value)
+  ) {
+    notify.warning(manualBlockedMessage.value || "招聘配置尚未就绪，请稍后再试");
+    return;
+  }
   searchLocked.value = true;
   // ★ 启动搜索时把「本次实际提交的勾选」固化到本会话记忆里（即便用户没手动 toggle 过、
   //   勾选来自默认值也固化），保证任务进行中/排队中时回到本职位卡片还原的是它自己的勾选。
@@ -938,7 +1360,10 @@ function lockMatchAndEmit(eventName) {
     chatId: panelChatId.value,
     modules: selectedModules.value
   });
-  emit(eventName, getState());
+  emit(eventName, {
+    ...getState(),
+    requestId: createAiRecruitManualSearchRequestId()
+  });
 }
 
 /**
@@ -956,6 +1381,16 @@ watch(getState, (val) => emit("change", val), { deep: true, immediate: true });
 const aggregateDisabled = computed(() => {
   // 该画像卡后面已有结果卡片（已发起过搜索）→ 全部按钮禁用
   if (props.disabled) return true;
+  if (
+    desktopManualSearchMode &&
+    (!manualSearchState.value?.ready ||
+      manualContextLoading.value ||
+      bindingSaving.value ||
+      manualSearchState.value?.bindingActive !== true ||
+      String(matchedBossJobId.value || "") !== acceptedBossJobId.value)
+  ) {
+    return true;
+  }
   if (!selectedModules.value.search && !selectedModules.value.recommend) return true;
   if (
     selectedModules.value.recommend &&
@@ -1181,6 +1616,44 @@ $accent-border: #ccfbf1;
   font-size: 12px;
   line-height: 1.5;
   color: #b45309; /* amber-700 */
+}
+
+.manual-context-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.7);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #71717a;
+}
+
+.manual-context-state--warning {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.manual-context-state--error {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.manual-context-state button {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 /* input */

@@ -10,6 +10,7 @@ import { useStore } from 'vuex';
 import notify from 'src/util/notify';
 import Cookies from 'js-cookie'
 import { redirectToLogin } from 'src/util/redirectToLogin';
+import { teardownAiRecruitClientForLogout } from 'src/util/aiRecruitLogoutCleanup';
 
 const router = useRouter();
 const store = useStore();
@@ -17,9 +18,11 @@ const loading = ref(true);
 
 const logout = async () => {
   try {
+    await teardownAiRecruitClientForLogout('USER_LOGOUT_PAGE');
     await userlogout();
     Cookies.remove('satoken', {path: '/'});
     store.commit('changeUserInfo', null);
+    store.commit('clearAiRecruitClientSession');
     // store.commit('clearSearchConditionId');
     notify.success('退出登录成功');
     // 客户端模式拦截跳转 → 弹 IhrAuthModal；浏览器模式照旧跳 /login

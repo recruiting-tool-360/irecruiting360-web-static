@@ -374,6 +374,10 @@ import { useRouter, useRoute } from "vue-router";
 import { useClientLauncher, probeClient } from "src/hooks/useClientLauncher";
 import { isElectronClient } from "src/util/openChannelLoginUrl";
 import { detectOS, osLabel as osLabelOf, isInsideEmbeddedWebview } from "src/util/clientPlatform";
+import {
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 const INSTALL_GUIDE_URL =
   "https://wxvsfhdklsi.feishu.cn/wiki/Dvz9wVmcwiwKQekTOVGcyrswncg";
@@ -478,11 +482,16 @@ async function fetchLatestVersion() {
       const text = await resp.text();
       const m = text.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m);
       if (m && m[1]) {
-        console.log(`[ClientLauncher] fetchLatestVersion ok url=${url} version=${m[1]}`);
+        console.log(
+          `[ClientLauncher] fetchLatestVersion ok url=${sanitizeLogUrl(url)} version=${m[1]}`
+        );
         return m[1];
       }
     } catch (e) {
-      console.warn(`[ClientLauncher] fetchLatestVersion fail url=${url}:`, e?.message || e);
+      console.warn(
+        `[ClientLauncher] fetchLatestVersion fail url=${sanitizeLogUrl(url)}:`,
+        summarizeErrorForLog(e)
+      );
     }
   }
   return null;
@@ -623,7 +632,10 @@ async function tryFetchAccessToken() {
     // IframeMessenger 把 handler 的 return 值包成 { data: <result> }
     const body = res?.data;
     if (body?.error) {
-      console.warn("[ClientLauncher] parent reported launch error:", body.error);
+      console.warn(
+        "[ClientLauncher] parent reported launch error:",
+        summarizeErrorForLog({ errorMessage: body.error })
+      );
       return null;
     }
     if (!body || !body.accessToken) {
@@ -647,7 +659,10 @@ async function tryFetchAccessToken() {
     };
   } catch (e) {
     // 常见原因：父页没注册 handler / 15s 超时 / 父页 fetch 失败
-    console.warn("[ClientLauncher] request-launch-token failed:", e?.message || e);
+    console.warn(
+      "[ClientLauncher] request-launch-token failed:",
+      summarizeErrorForLog(e)
+    );
     return null;
   }
 }
@@ -761,7 +776,7 @@ async function launchWithPayload(payload, prefetchedTokenInfo = null) {
     // 非内嵌浏览器下 !ok 多为浏览器禁止访问 localhost 的探测误报，并不代表客户端没装/没打开，故不再提示「未检测到」
     // 成功时也不显示任何提示——焦点已切到客户端窗口
   } catch (e) {
-    console.error("[ClientLauncher] tryLaunch failed:", e);
+    console.error("[ClientLauncher] tryLaunch failed:", summarizeErrorForLog(e));
     currentLaunchHandle = null;
     isLaunching.value = false;
     errorMsg.value = e?.message || "唤起客户端时发生错误";

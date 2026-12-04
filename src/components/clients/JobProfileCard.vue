@@ -14,15 +14,22 @@
       </div>
       <div class="header-actions">
         <template v-if="isEditing">
-          <button class="hdr-btn" type="button" @click="cancelEdit">取消</button>
+          <button
+            class="hdr-btn"
+            type="button"
+            :disabled="savePending"
+            @click="cancelEdit"
+          >
+            取消
+          </button>
           <button
             class="hdr-save"
             type="button"
-            :disabled="!canSave"
+            :disabled="!canSave || savePending"
             @click="saveEdit"
           >
             <q-icon name="save" size="13px" />
-            <span>保存修改</span>
+            <span>{{ savePending ? "保存中..." : "保存修改" }}</span>
           </button>
         </template>
         <template v-else>
@@ -261,11 +268,12 @@ const props = defineProps({
   }
 });
 
-// 注意：卡片内的「保存修改」只改本地，不调接口；接口在聚合搜索前由父组件统一提交
-const emit = defineEmits(["copy"]);
+// 卡片只负责产出待保存 payload；父组件收到后端权威画像后再调用 completeSave。
+const emit = defineEmits(["copy", "save"]);
 
 const ruleOptions = RULE_TYPES;
 const isEditing = ref(false);
+const savePending = ref(false);
 const collapsed = ref(false);
 const rows = ref([]);
 const structuredRows = computed(() => rows.value.filter((row) => !row.isTag));
@@ -365,6 +373,7 @@ watch(
 
 function startEdit() {
   if (!props.enabled) return;
+  if (savePending.value) return;
   collapsed.value = false;
 
   let editable;
@@ -385,6 +394,7 @@ function startEdit() {
 }
 
 function cancelEdit() {
+  if (savePending.value) return;
   const source = Array.isArray(localItems) && localItems.length ? localItems : baselineItems;
   isEditing.value = false;
   rows.value = buildRows(cloneItems(source));
@@ -481,29 +491,19 @@ function buildPayload() {
   return toSaveArrays(rows.value.map((r) => r.item));
 }
 
-function commitLocalItems() {
-  localItems = cloneItems(rows.value.map((row) => row.item));
-}
-
-/**
- * 头部「保存修改」：只保存到本地并退出编辑态，不调接口。
- * 聚合搜索前由 flushEdit + 父组件统一提交到后端。
- */
+/** 头部「保存修改」：仅通知父组件发起后端保存，失败时保持当前编辑态。 */
 function saveEdit() {
-  if (!canSave.value) return false;
-  commitLocalItems();
-  isEditing.value = false;
+  if (!canSave.value || savePending.value) return false;
+  savePending.value = true;
+  emit("save", buildPayload());
   return true;
 }
 
-/** 聚合搜索前调用：编辑中则校验并提交；不合法返回 null（阻止搜索） */
+/** 聚合搜索前调用：编辑中则校验并产出 payload；不合法返回 null（阻止搜索） */
 function flushEdit() {
   if (!isEditing.value) return buildPayload();
   if (!canSave.value) return null;
-  const payload = buildPayload();
-  commitLocalItems();
-  isEditing.value = false;
-  return payload;
+  return buildPayload();
 }
 
 /** 是否有未保存改动（聚合搜索前用来决定是否调 updateHarnessProfile） */
@@ -512,7 +512,35 @@ function isDirty() {
   return current !== JSON.stringify(baselineItems);
 }
 
-defineExpose({ flushEdit, saveEdit, buildPayload, isDirty, isEditing });
+/** 后端保存成功：应用重新读取到的权威画像并退出编辑态。 */
+function completeSave(profile) {
+  const { items } = normalizeProfile(profile);
+  baselineItems = cloneItems(items);
+  localItems = cloneItems(items);
+  rows.value = buildRows(items);
+  isEditing.value = false;
+  savePending.value = false;
+}
+
+/** 后端保存失败：保留当前编辑内容，允许用户直接重试。 */
+function failSave() {
+  savePending.value = false;
+}
+
+function isSavePending() {
+  return savePending.value;
+}
+
+defineExpose({
+  flushEdit,
+  saveEdit,
+  buildPayload,
+  isDirty,
+  isEditing,
+  isSavePending,
+  completeSave,
+  failSave
+});
 </script>
 
 <style scoped lang="scss">

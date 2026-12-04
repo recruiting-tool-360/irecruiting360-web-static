@@ -19,6 +19,7 @@
 export const BOSS_ENTITLEMENT_REQUIRED = "BOSS_ENTITLEMENT_REQUIRED";
 
 const DIALOG_SELECTOR = '.dialog-wrap.active[data-type="boss-dialog"]';
+const CLOSE_ATTRIBUTE = "data-ai-recruit-entitlement-close";
 
 /** 新皮肤独有结构：标题区 / 新支付区。两边都有的 .business-block-wrap 不当判别条件。 */
 const CURRENT_LAYOUT_SELECTOR = [
@@ -44,9 +45,29 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function classifyBossEntitlementDialog({
+  currentLayout = false,
+  legacyLayout = false,
+  title = "",
+  text = ""
+} = {}) {
+  const compactTitle = String(title || "").replace(/\s+/g, "");
+  const compactText = String(text || "").replace(/\s+/g, "");
+  const hasCurrentCopy =
+    compactTitle.includes("权益不足") || compactText.includes("权益不足");
+  if (currentLayout && hasCurrentCopy) return "current";
+
+  const hasLegacyCopy =
+    compactText.includes("每日沟通总量") &&
+    (compactText.includes("VIP账号") || compactText.includes("商品需付"));
+  if (legacyLayout && hasLegacyCopy) return "legacy";
+  return "";
+}
+
 function buildDetectBossEntitlementDialogScript() {
   return `
 (function detectBossEntitlementDialog() {
+  var classifyBossEntitlementDialog = ${classifyBossEntitlementDialog.toString()};
   function isVisible(el) {
     if (!el) return false;
     var rect = el.getBoundingClientRect();
@@ -78,17 +99,25 @@ function buildDetectBossEntitlementDialogScript() {
     return String(text || '').replace(/\\s+/g, '');
   }
 
-  function matchCurrent(dialog, title, compactText) {
-    var hasLayout = !!dialog.querySelector(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)});
-    var hasCopy = title.indexOf('权益不足') >= 0 || compactText.indexOf('权益不足') >= 0;
-    return hasLayout && hasCopy;
-  }
-
-  function matchLegacy(dialog, compactText) {
-    var hasLayout = !!dialog.querySelector(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)});
-    var hasCopy = compactText.indexOf('每日沟通总量') >= 0 &&
-      (compactText.indexOf('VIP账号') >= 0 || compactText.indexOf('商品需付') >= 0);
-    return hasLayout && hasCopy;
+  function markCloseTarget(dialog) {
+    var doc = dialog.ownerDocument || document;
+    var candidates = [
+      dialog.querySelector('.boss-popup__close'),
+      dialog.querySelector('.boss-popup__close .icon-close')
+    ];
+    var closeTarget = null;
+    for (var ci = 0; ci < candidates.length; ci++) {
+      if (isVisible(candidates[ci])) {
+        closeTarget = candidates[ci];
+        break;
+      }
+    }
+    if (!closeTarget) return null;
+    doc.querySelectorAll('[${CLOSE_ATTRIBUTE}]').forEach(function (node) {
+      node.removeAttribute('${CLOSE_ATTRIBUTE}');
+    });
+    closeTarget.setAttribute('${CLOSE_ATTRIBUTE}', '1');
+    return '[${CLOSE_ATTRIBUTE}="1"]';
   }
 
   var docs = documents();
@@ -102,22 +131,19 @@ function buildDetectBossEntitlementDialogScript() {
       var title = normalize(titleEl && titleEl.textContent);
       var compactText = normalize(dialog.textContent);
       var rawText = String(dialog.textContent || '').replace(/\\s+/g, ' ').trim();
-
-      if (matchCurrent(dialog, title, compactText)) {
+      var variant = classifyBossEntitlementDialog({
+        currentLayout: !!dialog.querySelector(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)}),
+        legacyLayout: !!dialog.querySelector(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)}),
+        title: title,
+        text: rawText
+      });
+      if (variant) {
         return {
           found: true,
-          variant: 'current',
+          variant: variant,
           foundIn: docs[di].label,
-          text: rawText.slice(0, 500)
-        };
-      }
-
-      if (matchLegacy(dialog, compactText)) {
-        return {
-          found: true,
-          variant: 'legacy',
-          foundIn: docs[di].label,
-          text: rawText.slice(0, 500)
+          text: rawText.slice(0, 500),
+          closeSelector: markCloseTarget(dialog)
         };
       }
     }
@@ -167,7 +193,64 @@ export async function detectBossEntitlementDialog(
   return { ...last, found: false, elapsedMs: Date.now() - startedAt };
 }
 
+/**
+ * 只点击权益弹窗右上角关闭按钮，不操作购买、支付或遮罩下层页面。
+ * 关闭失败不抛出，调用方仍应使用 BOSS_ENTITLEMENT_REQUIRED 结束当前职位。
+ */
+export async function closeBossEntitlementDialog(tabId, detected = null) {
+  if (
+    !tabId ||
+    typeof window === "undefined" ||
+    typeof window.api?.automation?.clickOnTab !== "function"
+  ) {
+    return { closed: false, errorCode: "BOSS_ENTITLEMENT_CLOSE_UNAVAILABLE" };
+  }
+
+  let current = detected?.found ? detected : null;
+  try {
+    if (!current) {
+      current = await detectBossEntitlementDialog(tabId, {
+        timeoutMs: 250,
+        pollMs: 100,
+      });
+    }
+    if (!current?.found) return { closed: true, skipped: true };
+    if (!current.closeSelector) {
+      return { closed: false, errorCode: "BOSS_ENTITLEMENT_CLOSE_NOT_FOUND" };
+    }
+
+    const clickResult = await window.api.automation.clickOnTab({
+      tabId,
+      selector: current.closeSelector,
+      requireVisible: true,
+    });
+    if (!clickResult?.ok) {
+      return {
+        closed: false,
+        errorCode:
+          clickResult?.error?.code || "BOSS_ENTITLEMENT_CLOSE_CLICK_FAILED",
+      };
+    }
+
+    const remaining = await detectBossEntitlementDialog(tabId, {
+      timeoutMs: 600,
+      pollMs: 120,
+    });
+    return remaining?.found
+      ? { closed: false, errorCode: "BOSS_ENTITLEMENT_DIALOG_REMAINS" }
+      : { closed: true };
+  } catch (error) {
+    return {
+      closed: false,
+      errorCode: error?.code || "BOSS_ENTITLEMENT_CLOSE_FAILED",
+      errorMessage: error?.message || String(error),
+    };
+  }
+}
+
 export default {
   BOSS_ENTITLEMENT_REQUIRED,
+  classifyBossEntitlementDialog,
+  closeBossEntitlementDialog,
   detectBossEntitlementDialog,
 };

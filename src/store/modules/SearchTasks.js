@@ -27,6 +27,29 @@ import taskSse from "src/api/taskSse";
 import { runActionList } from "src/util/automation/searchTaskActionRunner";
 import { resolveScoreBatchSize } from "src/config/searchTaskConfig";
 import { normalizeBossJobId } from "src/util/bossSearchFilters";
+import {
+  buildAiRecruitSearchExecutionContext,
+  buildAiRecruitTaskLeaseContext,
+  mergeAiRecruitExecutionResult,
+  mergeAiRecruitTaskMetadata,
+  normalizeAiRecruitTaskKind,
+  normalizeAiRecruitTriggerSource
+} from "src/util/aiRecruitTaskContext";
+import { assertAiRecruitApiSuccess } from "src/util/aiRecruitApiError";
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
+import {
+  buildAiRecruitRecommendFinishPayload,
+  resolveAiRecruitRecommendTaskStatus
+} from "src/util/aiRecruitRecommendOutcome";
+import {
+  findChatItemByJobId,
+  findLatestTaskForChat,
+  matchesTaskChatIdentity,
+  resolveTaskUiChatId
+} from "src/util/chatSelection";
 
 // ---------- 类型 / 常量 ----------
 
@@ -47,6 +70,58 @@ function hasBossRecommendChannel(task) {
   return (task?.channels || []).some(
     (ch) => ch?.businessChannel === "RECOMMEND" && ch?.channelSubType === "BOSS"
   );
+}
+
+function isRetryableCreateNetworkError(error) {
+  const code = String(error?.code || "").toUpperCase();
+  return (
+    !error?.response ||
+    ["ECONNABORTED", "ETIMEDOUT", "ERR_NETWORK", "ECONNRESET"].includes(code)
+  );
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function textId(value) {
+  if (value == null) return "";
+  return String(value).trim();
+}
+
+/**
+ * 自动日计划任务可能以 headcountId 作为执行 chatId；界面、历史和 SSE 使用会话 UUID。
+ * 这里只补 UI 身份，不覆盖 task.chatId，后端 /execute、/results、/finish 仍按执行键工作。
+ */
+function enrichTaskChatIdentity(chatList, task) {
+  if (!task) return task;
+  const uiChatId = resolveTaskUiChatId(chatList, task);
+  const chatItem = findChatItemByJobId(chatList, uiChatId);
+  const positionId = textId(
+    task.positionId ?? chatItem?.positionId ?? task.headcountId
+  );
+  if (!uiChatId && !positionId) return task;
+  return {
+    ...task,
+    ...(uiChatId ? { uiChatId } : {}),
+    ...(positionId ? { positionId } : {})
+  };
+}
+
+async function createSearchTaskWithRetry(payload) {
+  try {
+    return await taskApi.createSearchTask(payload);
+  } catch (firstError) {
+    if (!isRetryableCreateNetworkError(firstError)) throw firstError;
+    console.warn(
+      "[任务流程] [SearchTasks] create 网络失败，使用同一 requestId 重试一次",
+      {
+        requestId: maskLogIdentifier(payload?.requestId)
+      }
+    );
+    await delay(300);
+    return taskApi.createSearchTask(payload);
+  }
 }
 
 function shouldRunRestartCleanup(task) {
@@ -117,7 +192,7 @@ async function runRestartCleanupStep({ taskId, task, commit }) {
   ) {
     patchCleanup({ status: "SKIPPED" });
     console.warn(
-      `[任务流程] [SearchTasks] RESTART 取消收藏跳过：当前不是桌面客户端 taskId=${taskId}`
+      `[任务流程] [SearchTasks] RESTART 取消收藏跳过：当前不是桌面客户端 taskId=${maskLogIdentifier(taskId)}`
     );
     return;
   }
@@ -158,8 +233,8 @@ async function runRestartCleanupStep({ taskId, task, commit }) {
             cancelled: cleanupState.cancelled + 1
           });
           console.log(
-            "[任务流程]", `[SearchTasks] RESTART 取消收藏成功 taskId=${taskId}` +
-              ` geekId=${detail?.geekId || ""} remaining=${detail?.remaining ?? ""}`
+            "[任务流程]", `[SearchTasks] RESTART 取消收藏成功 taskId=${maskLogIdentifier(taskId)}` +
+              ` geekId=${maskLogIdentifier(detail?.geekId)} remaining=${detail?.remaining ?? ""}`
           );
         }
       }
@@ -184,15 +259,23 @@ async function runRestartCleanupStep({ taskId, task, commit }) {
       unresolved,
       failed
     });
-    console.log(`[任务流程] [SearchTasks] RESTART 取消收藏完成 taskId=${taskId}:`, result);
+    console.log(
+      `[任务流程] [SearchTasks] RESTART 取消收藏完成 taskId=${maskLogIdentifier(taskId)}`,
+      {
+        cancelled: result?.cancelled ?? 0,
+        alreadyMissing: result?.alreadyMissing ?? 0,
+        unresolved: result?.unresolved ?? 0,
+        failed: result?.failed ?? 0
+      }
+    );
   } catch (error) {
     patchCleanup({
       status: "FAILED",
       failed: Math.max(1, Number(cleanupState.failed) || 0)
     });
     console.warn(
-      `[任务流程] [SearchTasks] RESTART 取消收藏失败，继续执行后续任务 taskId=${taskId}:`,
-      error?.message || error
+      `[任务流程] [SearchTasks] RESTART 取消收藏失败，继续执行后续任务 taskId=${maskLogIdentifier(taskId)}:`,
+      summarizeErrorForLog(error)
     );
   } finally {
     commit("setBossRecommendRpaActive", false);
@@ -453,16 +536,20 @@ const mutations = {
     if (!task?.taskId) return;
     state.tasksById = { ...state.tasksById, [task.taskId]: { ...task } };
     pushTaskIdToChat(state, task.chatId, task.taskId);
+    pushTaskIdToChat(state, task.uiChatId, task.taskId);
   },
 
   /** 更新任务级状态（commandResult 返回 / SSE TASK_DONE 时同步） */
   patchTask(state, { taskId, patch }) {
     const t = state.tasksById[taskId];
     if (!t) return;
+    const nextTask = { ...t, ...patch };
     state.tasksById = {
       ...state.tasksById,
-      [taskId]: { ...t, ...patch }
+      [taskId]: nextTask
     };
+    pushTaskIdToChat(state, nextTask.chatId, taskId);
+    pushTaskIdToChat(state, nextTask.uiChatId, taskId);
   },
 
   /** 更新某个 channel 的状态 */
@@ -522,7 +609,7 @@ const mutations = {
   finishTask(state, { taskId, taskStatus, error, isManualStopped }) {
     const t = state.tasksById[taskId];
     if (!t) return;
-    console.log(`[任务流程] [任务结束] taskId=${taskId} chatId=${t.chatId} status=${taskStatus}`, {
+    console.log(`[任务流程] [任务结束] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(t.chatId)} status=${taskStatus}`, {
       isManualStopped: !!isManualStopped,
       totalResultsCount: t.totalResultsCount,
       errorCode: error?.code,
@@ -700,13 +787,21 @@ const getters = {
   getPendingFinishChannels: (state) => state.pendingFinishChannels || {},
 
   /** 拿某个 chat（职位）最新的任务 */
-  getLatestTaskByChat: (state) => (chatId) => {
+  getLatestTaskByChat: (state, gtrs, rootState, rootGetters) => (chatId) => {
     const ids = state.chatTaskIdx[chatId] || [];
     for (const id of ids) {
       const t = state.tasksById[id];
       if (t) return t;
     }
-    return null;
+    const chatItem = findChatItemByJobId(rootGetters?.getChatList, chatId);
+    const fallback = findLatestTaskForChat(
+      state.tasksById,
+      chatId,
+      chatItem?.positionId
+    );
+    return fallback
+      ? enrichTaskChatIdentity(rootGetters?.getChatList, fallback)
+      : null;
   },
 
   /**
@@ -865,10 +960,11 @@ const getters = {
     // ★ 检查该 chat 的**所有**任务（不只 latest）：只要有任一活跃任务（WAITING/RUNNING/RESTING）
     //   就不允许再创建——一个会话只允许一个任务。这样即便"去重保留的是较旧的 RUNNING、较新的被停"，
     //   也不会因为 latest 已 STOPPED 而误判可创建。
-    const ids = state.chatTaskIdx[chatId] || [];
-    for (const id of ids) {
-      const t = state.tasksById[id];
-      if (!t) continue;
+    const chatItem = findChatItemByJobId(gtrs.getChatList, chatId);
+    const identityTasks = Object.values(state.tasksById || {}).filter((task) =>
+      matchesTaskChatIdentity(task, chatId, chatItem?.positionId)
+    );
+    for (const t of identityTasks) {
       if (
         t.taskStatus === TASK_STATUS.RUNNING ||
         t.taskStatus === TASK_STATUS.WAITING ||
@@ -879,8 +975,8 @@ const getters = {
     }
     // 任务收敛 COMPLETED 了，但**本 chat 的** AI 分析（评分 + 任务队列）还在跑 → 也算"未真正完成"
     if (gtrs.isAiAnalyzingForChat(chatId)) {
-      const hasCompleted = ids.some(
-        (id) => state.tasksById[id]?.taskStatus === TASK_STATUS.COMPLETED
+      const hasCompleted = identityTasks.some(
+        (task) => task.taskStatus === TASK_STATUS.COMPLETED
       );
       if (hasCompleted) return false;
     }
@@ -970,7 +1066,7 @@ const actions = {
    *
    * 失败静默 console.warn，不阻塞主流程。
    */
-  async fetchTaskQueue({ commit, state }) {
+  async fetchTaskQueue({ commit, state, rootState, rootGetters }) {
     try {
       const resp = await taskApi.getTaskQueue();
       const data = resp?.data || null;
@@ -987,7 +1083,9 @@ const actions = {
       // 跟 enqueue 隔离：这里只更新 tasksById（数据源同步），**不动 runtime queue**——
       // runtime queue 由 create / runNext 维护，是"本客户端这次会话内的执行队列"，跟后端
       // 全局排队是两个层面。
-      const items = Array.isArray(data?.items) ? data.items : [];
+      const items = (Array.isArray(data?.items) ? data.items : []).filter(
+        (item) => String(item?.taskKind || "").toUpperCase() !== "REPLY"
+      );
       let hydrated = 0;
       for (const item of items) {
         if (!item?.taskId || !item?.chatId) continue;
@@ -1044,6 +1142,8 @@ const actions = {
           ...(existing || {}),
           taskId: String(item.taskId),
           chatId: String(item.chatId),
+          positionId: item.positionId ?? existing?.positionId,
+          headcountId: item.headcountId ?? existing?.headcountId,
           taskType: item.taskType || existing?.taskType,
           sourceTaskId:
             item.sourceTaskId || item.source_task_id || existing?.sourceTaskId || null,
@@ -1064,7 +1164,10 @@ const actions = {
             existing?.createdAt ||
             (item.estimatedStartTime ? new Date(item.estimatedStartTime).getTime() : Date.now())
         };
-        commit("setTask", merged);
+        commit(
+          "setTask",
+          enrichTaskChatIdentity(rootGetters?.getChatList, merged)
+        );
         hydrated++;
       }
       console.log(
@@ -1103,28 +1206,54 @@ const actions = {
           );
           const keep = list[0];
           for (const dup of list.slice(1)) {
-            // 本地始终标 STOPPED（即便已处理过，兜底纠正 hydrate 又把它写回活跃）
-            commit("patchTask", { taskId: dup.taskId, patch: { taskStatus: TASK_STATUS.STOPPED } });
             if (_dedupHandledTaskIds.has(String(dup.taskId))) continue;
-            _dedupHandledTaskIds.add(String(dup.taskId));
             console.warn(
               `[任务流程] [SearchTasks] fetchTaskQueue: chat ${cid} 有多个活跃任务 → 保留 ${keep.taskId}(${keep.taskStatus})，停止重复任务 ${dup.taskId}(${dup.taskStatus})`
             );
+            const dupTask = state.tasksById[dup.taskId] || dup;
+            const leaseContext = buildAiRecruitTaskLeaseContext(
+              dupTask,
+              rootState?.AiRecruitClient || {}
+            );
+            let finishSucceeded = true;
             for (const ch of Array.isArray(dup.channels) ? dup.channels : []) {
               if (!ch?.taskChannelId) continue;
               if (TERMINAL.includes(ch.taskChannelStatus)) continue;
-              taskApi
-                .postFinishChannel(ch.taskChannelId, {
+              try {
+                const response = await taskApi.postFinishChannel(ch.taskChannelId, {
                   status: "STOPPED",
                   errorCode: "DUPLICATE_TASK",
-                  errorMessage: "同一职位仅允许一个任务，已自动停止重复任务"
-                })
-                .catch((e) =>
-                  console.warn(
-                    `[任务流程] [SearchTasks] fetchTaskQueue: 停止重复任务 channel 失败 (${ch.channelSubType}):`,
-                    e?.message || e
-                  )
+                  errorMessage: "同一职位仅允许一个任务，已自动停止重复任务",
+                  ...leaseContext
+                });
+                assertAiRecruitApiSuccess(response, {
+                  fallbackCode: "DUPLICATE_TASK_FINISH_FAILED",
+                  fallbackMessage: "停止重复任务失败"
+                });
+                commit("patchChannel", {
+                  taskId: dup.taskId,
+                  taskChannelId: ch.taskChannelId,
+                  patch: {
+                    taskChannelStatus: TASK_STATUS.STOPPED,
+                    finishedAt: Date.now()
+                  }
+                });
+              } catch (e) {
+                finishSucceeded = false;
+                console.warn(
+                  `[任务流程] [SearchTasks] fetchTaskQueue: 停止重复任务 channel 失败 (${ch.channelSubType}):`,
+                  e?.message || e
                 );
+              }
+            }
+            if (finishSucceeded) {
+              _dedupHandledTaskIds.add(String(dup.taskId));
+              commit("finishTask", {
+                taskId: dup.taskId,
+                taskStatus: TASK_STATUS.STOPPED,
+                isManualStopped: true,
+                error: { code: "DUPLICATE_TASK", message: "同一职位重复任务已自动停止" }
+              });
             }
           }
         }
@@ -1181,7 +1310,7 @@ const actions = {
       // 触发条件：totalCount > 0（后端有任务）AND 本地无活跃任务（runningTaskId / queue 都空）
       // poller.start 幂等：已 running 时直接跳过；拿到 current task 后会自动 stop。
       try {
-        const totalCount = Number(data?.totalCount) || 0;
+        const totalCount = items.length;
         const hasActiveLocal =
           !!state.runningTaskId || (Array.isArray(state.queue) ? state.queue.length > 0 : false);
         if (totalCount > 0 && !hasActiveLocal) {
@@ -1231,7 +1360,7 @@ const actions = {
    *
    * 顺序很重要：先 queue → 清理 → 等 finish 完成 → 再 current
    */
-  async cleanupOrphanRunningAndResume({ state, dispatch }) {
+  async cleanupOrphanRunningAndResume({ state, dispatch, rootState }) {
     try {
       const queueData = await dispatch("fetchTaskQueue");
       if (queueData?.items?.length) {
@@ -1248,20 +1377,29 @@ const actions = {
           // 串行调 finish，每个 channel 一次
           for (const t of orphanTasks) {
             const channels = Array.isArray(t.channels) ? t.channels : [];
+            const leaseContext = buildAiRecruitTaskLeaseContext(
+              state.tasksById[t.taskId] || t,
+              rootState?.AiRecruitClient || {}
+            );
             for (const ch of channels) {
               if (!ch.taskChannelId) continue;
               try {
-                await taskApi.postFinishChannel(ch.taskChannelId, {
+                const response = await taskApi.postFinishChannel(ch.taskChannelId, {
                   status: "FAILED",
                   errorCode: "USER_INTERRUPTED",
-                  errorMessage: "客户端重启时清理孤立 RUNNING 任务"
+                  errorMessage: "客户端重启时清理孤立 RUNNING 任务",
+                  ...leaseContext
+                });
+                assertAiRecruitApiSuccess(response, {
+                  fallbackCode: "ORPHAN_TASK_FINISH_FAILED",
+                  fallbackMessage: "清理孤立任务失败"
                 });
                 console.log(
-                  `[任务流程] [SearchTasks] cleanupOrphan: finish FAILED ok taskId=${t.taskId} channelId=${ch.taskChannelId}`
+                  `[任务流程] [SearchTasks] cleanupOrphan: finish FAILED ok taskId=${maskLogIdentifier(t.taskId)} channelId=${maskLogIdentifier(ch.taskChannelId)}`
                 );
               } catch (e) {
                 console.warn(
-                  `[任务流程] [SearchTasks] cleanupOrphan: finish failed taskId=${t.taskId} channelId=${ch.taskChannelId}:`,
+                  `[任务流程] [SearchTasks] cleanupOrphan: finish failed taskId=${maskLogIdentifier(t.taskId)} channelId=${maskLogIdentifier(ch.taskChannelId)}:`,
                   e?.message || e
                 );
               }
@@ -1304,7 +1442,7 @@ const actions = {
    *
    * 返回：`{ ok, stoppedChannels, errors, message? }`
    */
-  async stopForChat({ state, commit, getters, dispatch, rootGetters }, payload) {
+  async stopForChat({ state, commit, getters, dispatch, rootGetters, rootState }, payload) {
     // 兼容两种入参：字符串 chatId（用户点停止）/ 对象 { chatId, skipFinish }（登录失效暂停，不 finish channel）
     const chatId = typeof payload === "string" ? payload : payload?.chatId;
     const skipFinish = typeof payload === "object" && payload ? !!payload.skipFinish : false;
@@ -1339,7 +1477,7 @@ const actions = {
 
     const taskId = task.taskId;
     console.log(
-      "[任务流程]", `[SearchTasks/stopForChat] 用户主动停止 taskId=${taskId} chatId=${chatId}` +
+      "[任务流程]", `[SearchTasks/stopForChat] 用户主动停止 taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(chatId)}` +
         ` isTaskAlive=${isTaskAlive} isScoringActive=${isScoringActive}`
     );
 
@@ -1393,6 +1531,10 @@ const actions = {
     //   实现：finishChannel 仍按每条 record 单独调；统计用 Set 去重 channelSubType。
     const channels = Array.isArray(task.channels) ? task.channels : [];
     const finalStatuses = ["COMPLETED", "FAILED", "STOPPED"];
+    const leaseContext = buildAiRecruitTaskLeaseContext(
+      task,
+      rootState?.AiRecruitClient || {}
+    );
     const stoppedSubTypes = new Set();
     const errors = [];
     // skipFinish：登录失效暂停场景 —— 不 finish channel（等重新登录+AI跑完再延迟 finish）
@@ -1401,10 +1543,15 @@ const actions = {
         if (!ch.taskChannelId) continue;
         if (finalStatuses.includes(ch.taskChannelStatus)) continue;
         try {
-          await taskApi.postFinishChannel(ch.taskChannelId, {
+          const response = await taskApi.postFinishChannel(ch.taskChannelId, {
             status: "STOPPED",
             errorCode: stopErrorCode,
-            errorMessage: stopErrorMessage
+            errorMessage: stopErrorMessage,
+            ...leaseContext
+          });
+          assertAiRecruitApiSuccess(response, {
+            fallbackCode: "TASK_STOP_FAILED",
+            fallbackMessage: "停止任务失败"
           });
           // 本地 channel 也标 STOPPED 终态：让仍在跑的 runTask 收尾循环识别为终态、不再重复 finish
           commit("patchChannel", {
@@ -1539,7 +1686,7 @@ const actions = {
    * @param {string}   [payload.chatId]      限定只处理某个 chat 的任务；不传则扫所有进行中任务
    * @returns {Promise<{ ok: boolean, stoppedChannels: number, stoppedTasks: number, errors: Array }>}
    */
-  async stopDisabledChannels({ state, commit, dispatch }, payload) {
+  async stopDisabledChannels({ state, commit, dispatch, rootState }, payload) {
     const disabledSet = new Set(
       (payload?.disabledKeys || []).map((k) => String(k).toUpperCase()).filter(Boolean)
     );
@@ -1569,6 +1716,10 @@ const actions = {
 
     for (const task of tasks) {
       const channels = Array.isArray(task.channels) ? task.channels : [];
+      const leaseContext = buildAiRecruitTaskLeaseContext(
+        task,
+        rootState?.AiRecruitClient || {}
+      );
       // ★ 只 finish「被禁用且未终态」的那几个渠道，**不停整个任务**：
       //   其它没被禁用的渠道继续跑。finish(status=FAILED, errorCode=CHANNEL_DISABLED) 通知后端，
       //   本地 patchChannel 标 FAILED → reduceTaskStatus 自动收敛（仍有在跑渠道则任务保持进行中；
@@ -1583,10 +1734,15 @@ const actions = {
 
       for (const ch of disabledChannels) {
         try {
-          await taskApi.postFinishChannel(ch.taskChannelId, {
+          const response = await taskApi.postFinishChannel(ch.taskChannelId, {
             status: "FAILED",
             errorCode: "CHANNEL_DISABLED",
-            errorMessage: "该渠道已在客户端设置中禁用"
+            errorMessage: "该渠道已在客户端设置中禁用",
+            ...leaseContext
+          });
+          assertAiRecruitApiSuccess(response, {
+            fallbackCode: "CHANNEL_DISABLE_FINISH_FAILED",
+            fallbackMessage: "停止已禁用渠道失败"
           });
           commit("patchChannel", {
             taskId: task.taskId,
@@ -1595,7 +1751,7 @@ const actions = {
           });
           stoppedChannels++;
           console.log(
-            `[任务流程] [SearchTasks/stopDisabledChannels] 已 finish 被禁用渠道 ${ch.channelSubType}-${ch.businessChannel}（taskChannelId=${ch.taskChannelId}），其它渠道继续`
+            `[任务流程] [SearchTasks/stopDisabledChannels] 已 finish 被禁用渠道 ${ch.channelSubType}-${ch.businessChannel}（taskChannelId=${maskLogIdentifier(ch.taskChannelId)}），其它渠道继续`
           );
         } catch (e) {
           errors.push({ taskId: task.taskId, channel: ch.channelSubType, message: e?.message || String(e) });
@@ -1632,21 +1788,28 @@ const actions = {
    * @param {string} [payload.status='COMPLETED']
    */
   async finishPendingChannelsForChannel(
-    { state, commit, getters },
+    { state, commit, getters, rootState },
     { channelKey, status = "COMPLETED" }
   ) {
     const entries = Object.entries(state.pendingFinishChannels || {});
     for (const [taskChannelId, info] of entries) {
       if (!info || info.channelKey !== channelKey) continue;
+      const task = info.chatId ? getters.getLatestTaskByChat(info.chatId) : null;
       try {
-        const finishPayload = { status };
+        const finishPayload = {
+          status,
+          ...buildAiRecruitTaskLeaseContext(task || {}, rootState?.AiRecruitClient || {})
+        };
         if (status !== "COMPLETED") finishPayload.errorCode = "LOGIN_EXPIRED";
-        await taskApi.postFinishChannel(taskChannelId, finishPayload);
+        const response = await taskApi.postFinishChannel(taskChannelId, finishPayload);
+        assertAiRecruitApiSuccess(response, {
+          fallbackCode: "PENDING_FINISH_FAILED",
+          fallbackMessage: "延迟结束渠道任务失败"
+        });
         console.log(
           `[任务流程] [SearchTasks] 延迟 finish ${status} channel=${channelKey} channelId=${taskChannelId}（重新登录+AI分析完成后）`
         );
         // 本地 channel 也补成终态，让任务收敛（之前延迟 finish 时保持了非终态）
-        const task = info.chatId ? getters.getLatestTaskByChat(info.chatId) : null;
         if (task) {
           commit("patchChannel", {
             taskId: task.taskId,
@@ -1658,10 +1821,13 @@ const actions = {
             }
           });
         }
+        commit("clearPendingFinishChannel", taskChannelId);
       } catch (e) {
-        console.warn("[任务流程] [SearchTasks] 延迟 finish 失败:", e?.message || e);
+        console.warn(
+          "[任务流程] [SearchTasks] 延迟 finish 失败，保留 pending 待下次重试:",
+          e?.message || e
+        );
       }
-      commit("clearPendingFinishChannel", taskChannelId);
     }
   },
 
@@ -1692,17 +1858,24 @@ const actions = {
       };
     }
 
-    console.log("[任务流程] [SearchTasks] create → POST /search/task/create", payload);
+    console.log("[任务流程] [SearchTasks] create → POST /search/task/create", {
+      chatId: maskLogIdentifier(payload?.chatId),
+      positionId: maskLogIdentifier(payload?.positionId),
+      fieldNames: Object.keys(payload || {})
+    });
     let resp;
     try {
-      resp = await taskApi.createSearchTask(payload);
+      resp = await createSearchTaskWithRetry(payload);
     } catch (e) {
-      console.error("[任务流程] [SearchTasks] createSearchTask HTTP failed:", e?.message || e);
+      console.error(
+        "[任务流程] [SearchTasks] createSearchTask HTTP failed:",
+        summarizeErrorForLog(e)
+      );
       return { ok: false, errorCode: "HTTP_ERROR", message: e?.message || String(e) };
     }
     const data = resp?.data || resp;
     console.log(
-      `[任务流程] [SearchTasks] create response: taskId=${data?.taskId} taskStatus=${
+      `[任务流程] [SearchTasks] create response: taskId=${maskLogIdentifier(data?.taskId)} taskStatus=${
         data?.taskStatus
       } 后端返回 channels=${data?.channels?.length || 0}`,
       "后端 channels=",
@@ -1744,6 +1917,30 @@ const actions = {
           channelSubType: matched.channelSubType,
           searchConditionId: matched.searchConditionId || reqCh.searchConditionId,
           searchTaskConfig: matched.searchTaskConfig || reqCh.searchTaskConfig,
+          externalJobId:
+            matched.externalJobId ||
+            matched.external_job_id ||
+            reqCh.externalJobId ||
+            reqCh.external_job_id ||
+            null,
+          channelJobSnapshotId:
+            matched.channelJobSnapshotId ||
+            matched.channel_job_snapshot_id ||
+            reqCh.channelJobSnapshotId ||
+            null,
+          executionSnapshotJson:
+            matched.executionSnapshotJson ||
+            matched.executionSnapshot ||
+            matched.execution_snapshot_json ||
+            reqCh.executionSnapshotJson ||
+            null,
+          scanCursorJson:
+            matched.scanCursorJson ||
+            matched.scan_cursor_json ||
+            reqCh.scanCursorJson ||
+            null,
+          prefilterTotalCount:
+            Number(matched.prefilterTotalCount ?? matched.prefilter_total_count) || 0,
           taskChannelStatus: matched.taskChannelStatus || TASK_STATUS.WAITING,
           finishedAt: null
         };
@@ -1758,6 +1955,12 @@ const actions = {
         channelSubType: reqCh.channelSubType,
         searchConditionId: reqCh.searchConditionId,
         searchTaskConfig: reqCh.searchTaskConfig,
+        externalJobId:
+          reqCh.externalJobId || reqCh.external_job_id || null,
+        channelJobSnapshotId: reqCh.channelJobSnapshotId || null,
+        executionSnapshotJson: reqCh.executionSnapshotJson || null,
+        scanCursorJson: reqCh.scanCursorJson || null,
+        prefilterTotalCount: Number(reqCh.prefilterTotalCount) || 0,
         taskChannelStatus: "SKIPPED",
         finishedAt: null
       };
@@ -1768,6 +1971,53 @@ const actions = {
       resultSetId: data.resultSetId,
       chatId,
       positionId: payload.positionId,
+      headcountId:
+        data.headcountId || data.headcount_id || payload.headcountId || payload.positionId,
+      aiRecruit:
+        data.aiRecruit === true ||
+        data.ai_recruit === true ||
+        payload.aiRecruit === true,
+      taskKind: normalizeAiRecruitTaskKind(data.taskKind || payload.taskKind),
+      triggerSource: normalizeAiRecruitTriggerSource(
+        data.triggerSource ||
+          data.trigger_source ||
+          payload.triggerSource
+      ),
+      dayPlanId: data.dayPlanId || data.day_plan_id || payload.dayPlanId || null,
+      businessDate:
+        data.businessDate || data.business_date || payload.businessDate || null,
+      channelAccountId:
+        data.channelAccountId ||
+        data.channel_account_id ||
+        payload.channelAccountId ||
+        null,
+      externalCompanyId:
+        data.externalCompanyId ||
+        data.external_company_id ||
+        payload.externalCompanyId ||
+        null,
+      configSnapshotJson:
+        data.configSnapshotJson ||
+        data.configSnapshot ||
+        data.config_snapshot_json ||
+        payload.configSnapshotJson ||
+        null,
+      configVersion: Number(data.configVersion || payload.configVersion) || 0,
+      bindingVersion: Number(data.bindingVersion || payload.bindingVersion) || 0,
+      clientSessionId:
+        data.clientSessionId || data.client_session_id || payload.clientSessionId || null,
+      sessionEpoch: Number(data.sessionEpoch || payload.sessionEpoch) || 0,
+      taskLeaseEpoch:
+        Number(
+          data.taskLeaseEpoch ||
+            data.task_lease_epoch ||
+            payload.taskLeaseEpoch
+        ) || 0,
+      executionAttemptId:
+        data.executionAttemptId ||
+        data.execution_attempt_id ||
+        payload.executionAttemptId ||
+        null,
       targetCount: Number(data?.targetCount ?? payload?.targetCount) || 0,
       taskType: data.taskType || payload.taskType,
       sourceTaskId:
@@ -1872,12 +2122,46 @@ const actions = {
       commit("dequeue", taskId);
       return;
     }
+    if (rootState?.AiRecruitClient?.recruitAuthFailure?.code) {
+      commit("markTaskUserStopped", { taskId });
+      commit("dequeue", taskId);
+      commit("setRunning", null);
+      commit("finishTask", {
+        taskId,
+        taskStatus: TASK_STATUS.STOPPED,
+        error: {
+          code: "RECRUIT_AUTH_EXPIRED",
+          message: "招聘授权已失效，当前任务已停止"
+        }
+      });
+      return;
+    }
     commit("dequeue", taskId);
+    const initialChatIdentity = enrichTaskChatIdentity(
+      rootGetters?.getChatList,
+      task
+    );
+    const uiChatId = textId(initialChatIdentity?.uiChatId);
+    const uiPositionId = textId(
+      initialChatIdentity?.positionId ?? task.positionId ?? task.headcountId
+    );
+    if (
+      uiChatId !== textId(task.uiChatId) ||
+      uiPositionId !== textId(task.positionId)
+    ) {
+      commit("patchTask", {
+        taskId,
+        patch: {
+          ...(uiChatId ? { uiChatId } : {}),
+          ...(uiPositionId ? { positionId: uiPositionId } : {})
+        }
+      });
+    }
 
-    console.log(`[任务流程] [启动检查] taskId=${taskId} chatId=${task.chatId}`, {
+    console.log(`[任务流程] [启动检查] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(task.chatId)}`, {
       targetCount: task.targetCount,
       channels: task.channels.map((channel) => ({
-        taskChannelId: channel.taskChannelId,
+        taskChannelId: maskLogIdentifier(channel.taskChannelId),
         businessChannel: channel.businessChannel,
         channelSubType: channel.channelSubType,
         status: channel.taskChannelStatus
@@ -1926,7 +2210,7 @@ const actions = {
           .map((c) => c.channelSubType)
           .join(
             ","
-          )}]，整任务不启动（不 execute/不跑搜索），等重新登录后 current 重新触发 taskId=${taskId}`
+          )}]，整任务不启动（不 execute/不跑搜索），等重新登录后 current 重新触发 taskId=${maskLogIdentifier(taskId)}`
       );
       // 清 running（确保"本地无活跃任务"）+ 刷队列（fetchTaskQueue 会重启 CurrentTaskPoller）
       commit("setRunning", null);
@@ -1943,19 +2227,31 @@ const actions = {
     //     - /results 会落到「当前查看会话」的 taskChannel（执行的是 1400，结果却 POST 给了 1401，数据串台）
     //     - 聊天记录里插不出状态卡片
     //   所以在 execute / 跑搜索之前先把 active chat 切到任务会话，让整条管线锚定正确会话。
-    if (task.chatId && String(rootGetters.getLatestChatId || "") !== String(task.chatId)) {
+    if (uiChatId && String(rootGetters.getLatestChatId || "") !== uiChatId) {
       console.log(
-        `[任务流程] [SearchTasks] runTask: 切换 active chat ${rootGetters.getLatestChatId} → ${task.chatId}（执行前锚定任务会话，避免结果串台 / 状态卡片插错会话）`
+        `[任务流程] [SearchTasks] runTask: 切换 active chat ${maskLogIdentifier(rootGetters.getLatestChatId)} → ${maskLogIdentifier(uiChatId)}（执行前锚定任务会话，避免结果串台 / 状态卡片插错会话）`
       );
-      commit("SET_LATEST_CHAT_ID", task.chatId, { root: true });
-      if (task.positionId != null && task.positionId !== "") {
-        commit("SET_LATEST_POSITION_ID", task.positionId, { root: true });
+      commit("SET_LATEST_CHAT_ID", uiChatId, { root: true });
+      if (uiPositionId) {
+        commit("SET_LATEST_POSITION_ID", uiPositionId, { root: true });
       }
     }
 
     commit("setRunning", taskId);
     commit("patchTask", { taskId, patch: { taskStatus: TASK_STATUS.RUNNING } });
-    console.log(`[任务流程] [任务启动] taskId=${taskId} chatId=${task.chatId} status=${TASK_STATUS.RUNNING}`);
+    if (Number(task.taskLeaseEpoch) > 0) {
+      commit(
+        "setAiRecruitTaskLease",
+        {
+          taskId,
+          taskLeaseEpoch: Number(task.taskLeaseEpoch),
+          taskLeaseState: "ACTIVE",
+          leaseExpiresAt: task.leaseExpiresAt || null
+        },
+        { root: true }
+      );
+    }
+    console.log(`[任务流程] [任务启动] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(task.chatId)} status=${TASK_STATUS.RUNNING}`);
     // 任务启动时拉一次队列（拿最新预计时间）—— fire and forget，不阻塞主流程
     void dispatch("fetchTaskQueue");
 
@@ -1983,8 +2279,11 @@ const actions = {
         }
       }
 
+      let runFailed = false;
+      let runError = null;
+
       // 显式触发 channel 的后端执行（POST /search/taskChannel/{tcId}/execute）。
-      //   - fire-and-forget：失败仅 console.warn，不阻塞后续聚合搜索
+      //   - execute 会签发 task lease；必须先等回包写回 task，后续 /results、/finish 才能通过租约校验
       //   - 已经终态的 channel 跳过（比如 SKIPPED）
       //
       // ⚠️ 串行策略（用户要求）：BOSS 的 SEARCH 和 RECOMMEND **不能同时 execute**。
@@ -2005,7 +2304,7 @@ const actions = {
         if (ch.businessChannel === "RECOMMEND") {
           console.log(
             "[任务流程]", `[SearchTasks] runTask: 跳过 RECOMMEND execute (推迟到 doFetchRecommend 启动时调)` +
-              ` channel=${ch.channelSubType}-${ch.businessChannel} taskChannelId=${ch.taskChannelId}`
+              ` channel=${ch.channelSubType}-${ch.businessChannel} taskChannelId=${maskLogIdentifier(ch.taskChannelId)}`
           );
           continue;
         }
@@ -2029,21 +2328,77 @@ const actions = {
           );
           continue;
         }
-        taskApi
-          .postExecuteChannel(ch.taskChannelId)
-          .then(() => {
-            console.log(
-              `[任务流程] [SearchTasks] runTask: postExecuteChannel ok channel=${ch.channelSubType}-${ch.businessChannel} taskChannelId=${ch.taskChannelId}`
-            );
-            // execute 后立刻刷新一次后端队列，让排队/等待信息及时更新
-            dispatch("fetchTaskQueue").catch(() => {});
-          })
-          .catch((e) =>
-            console.warn(
-              `[任务流程] [SearchTasks] runTask: postExecuteChannel failed channel=${ch.channelSubType}:`,
-              e?.message || e
-            )
+        try {
+          const currentTask = state.tasksById[taskId] || task;
+          const requestLeaseContext = buildAiRecruitTaskLeaseContext(
+            currentTask,
+            rootState?.AiRecruitClient || {}
           );
+          const response = await taskApi.postExecuteChannel(ch.taskChannelId, {
+            clientSessionId: requestLeaseContext.clientSessionId,
+            sessionEpoch: requestLeaseContext.sessionEpoch
+          });
+          const executionData = assertAiRecruitApiSuccess(response, {
+            fallbackCode: "SEARCH_TASK_EXECUTE_FAILED",
+            fallbackMessage: "搜索任务启动失败"
+          });
+          const mergedExecution = mergeAiRecruitExecutionResult(
+            currentTask,
+            ch,
+            executionData,
+            rootState?.AiRecruitClient || {}
+          );
+          const taskWithLease = mergedExecution.task;
+          commit("patchTask", {
+            taskId,
+            patch: {
+              aiRecruit: taskWithLease.aiRecruit,
+              configSnapshotJson: taskWithLease.configSnapshotJson,
+              clientSessionId: taskWithLease.clientSessionId,
+              sessionEpoch: taskWithLease.sessionEpoch,
+              taskLeaseEpoch: taskWithLease.taskLeaseEpoch,
+              leaseExpiresAt: taskWithLease.leaseExpiresAt
+            }
+          });
+          if (mergedExecution.channel.executionSnapshotJson) {
+            commit("patchChannel", {
+              taskId,
+              taskChannelId: ch.taskChannelId,
+              patch: {
+                executionSnapshotJson:
+                  mergedExecution.channel.executionSnapshotJson
+              }
+            });
+          }
+          if (taskWithLease.taskLeaseEpoch > 0) {
+            commit(
+              "setAiRecruitTaskLease",
+              {
+                taskId,
+                taskLeaseEpoch: taskWithLease.taskLeaseEpoch,
+                taskLeaseState: "ACTIVE",
+                leaseExpiresAt: taskWithLease.leaseExpiresAt || null
+              },
+              { root: true }
+            );
+          }
+          console.log(
+            `[任务流程] [SearchTasks] runTask: postExecuteChannel ok channel=${ch.channelSubType}-${ch.businessChannel} taskChannelId=${maskLogIdentifier(ch.taskChannelId)} leaseEpoch=${taskWithLease.taskLeaseEpoch}`
+          );
+          // execute 后立刻刷新一次后端队列，让排队/等待信息及时更新
+          dispatch("fetchTaskQueue").catch(() => {});
+        } catch (e) {
+          runFailed = true;
+          runError = {
+            code: e?.code || "SEARCH_TASK_EXECUTE_FAILED",
+            message: e?.message || "搜索任务启动失败"
+          };
+          console.warn(
+            `[任务流程] [SearchTasks] runTask: postExecuteChannel failed channel=${ch.channelSubType}，停止后续采集:`,
+            e?.message || e
+          );
+          break;
+        }
       }
 
       const firstChannel = task.channels[0];
@@ -2057,15 +2412,12 @@ const actions = {
         .connect({ taskChannelId: firstChannel.taskChannelId })
         .then(() =>
           console.log(
-            `[任务流程] [SearchTasks] taskSse 旁路连接成功 taskChannelId=${firstChannel.taskChannelId}`
+            `[任务流程] [SearchTasks] taskSse 旁路连接成功 taskChannelId=${maskLogIdentifier(firstChannel.taskChannelId)}`
           )
         )
         .catch((e) =>
           console.warn("[任务流程] [SearchTasks] taskSse 旁路连接失败（不影响主流程）:", e?.message || e)
         );
-
-      let runFailed = false;
-      let runError = null;
 
       // 提到 try 外面：catch 和 AI 等待块都要用 hasRecommend 来推 recommendClientPhase
       //
@@ -2084,14 +2436,15 @@ const actions = {
         (c) => c.businessChannel === "RECOMMEND" && !isChannelTerminal(c.taskChannelStatus)
       );
 
-      try {
-        // 2) 直接调 aggregateSearchExecutor 跑真聚合搜索
+      if (!runFailed) {
+        try {
+          // 2) 直接调 aggregateSearchExecutor 跑真聚合搜索
         const executor = rootGetters && rootGetters.getAggregateSearchExecutor;
         if (typeof executor !== "function") {
           throw new Error("aggregateSearchExecutor 未就绪（IndexPage 还没 mount？）");
         }
         console.log(
-          `[任务流程] [SearchTasks] runTask: 主动执行聚合搜索 taskId=${taskId} chatId=${task.chatId}`
+          `[任务流程] [SearchTasks] runTask: 主动执行聚合搜索 taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(task.chatId)}`
         );
 
         // ===== 解析 RECOMMEND BOSS channel 的 searchTaskConfig =====
@@ -2100,9 +2453,25 @@ const actions = {
         // 不会启动（runRealAggregateSearch 的 if (recommendChecked && jobId) 永远 false）。
         let matchedBossJobId = null;
         let recommendResumeCount = null;
-        const recBossCh = task.channels.find(
+        const currentTaskForExecution = state.tasksById[taskId] || task;
+        const recBossCh = currentTaskForExecution.channels.find(
           (c) => c.businessChannel === "RECOMMEND" && c.channelSubType === "BOSS"
         );
+        const bossContextChannel =
+          recBossCh ||
+          currentTaskForExecution.channels.find(
+            (c) => c.channelSubType === "BOSS" && c.businessChannel === "SEARCH"
+          ) ||
+          {};
+          const aiRecruitExecutionContext = buildAiRecruitSearchExecutionContext(
+            currentTaskForExecution,
+            bossContextChannel,
+            rootState?.AiRecruitClient || {}
+          );
+        matchedBossJobId = normalizeBossJobId(aiRecruitExecutionContext.externalJobId);
+        if (aiRecruitExecutionContext.expectedResumeCount > 0) {
+          recommendResumeCount = aiRecruitExecutionContext.expectedResumeCount;
+        }
         if (recBossCh?.searchTaskConfig) {
           try {
             const cfg =
@@ -2110,10 +2479,14 @@ const actions = {
                 ? JSON.parse(recBossCh.searchTaskConfig)
                 : recBossCh.searchTaskConfig;
             matchedBossJobId =
+              matchedBossJobId ||
               normalizeBossJobId(cfg?.relatedPositionValue) ||
               normalizeBossJobId(cfg?.matchedBossJobId) ||
               normalizeBossJobId(cfg?.matchedPosition);
-            if (Number.isFinite(Number(cfg?.maxResumeCount))) {
+            if (
+              !recommendResumeCount &&
+              Number.isFinite(Number(cfg?.maxResumeCount))
+            ) {
               recommendResumeCount = Number(cfg.maxResumeCount);
             }
           } catch (e) {
@@ -2223,8 +2596,10 @@ const actions = {
             ` hasSearchRequestData=${!!searchRequestDataForExec}`
         );
 
+        const executionChatId =
+          state.tasksById[taskId]?.uiChatId || uiChatId || task.chatId;
         const execRes = await executor({
-          chatId: task.chatId,
+          chatId: executionChatId,
           selectedModules: { search: hasSearch, recommend: hasRecommend },
           matchedBossJobId,
           // resumeCount 是 searchTaskConfig.maxResumeCount（渠道执行数量配置）。
@@ -2234,7 +2609,11 @@ const actions = {
           // 每批人数取用户目标与实际批次上限的较小值
           batchSize: resolveScoreBatchSize(task.targetCount),
           taskId,
-          bossFilters: task.bossFilters || null,
+          bossFilters:
+            aiRecruitExecutionContext.bossFilters || task.bossFilters || null,
+          triggerSource: aiRecruitExecutionContext.triggerSource,
+          taskKind: aiRecruitExecutionContext.taskKind,
+          executionContext: aiRecruitExecutionContext,
           // 透回 prepareConditionOnly / 缓存命中拿到的 data，让 executeSearch
           // 跳过重复 saveCondition（节省一个 API 调用 + 保证条件 id 跟 channel 绑定一致）
           searchRequestData: searchRequestDataForExec
@@ -2269,12 +2648,13 @@ const actions = {
             `[任务流程] [SearchTasks] runTask: inFlight 释放 / 超时，等待耗时 ${Date.now() - startWait}ms`
           );
         }
-      } catch (e) {
-        console.error("[任务流程] [SearchTasks] runTask 执行聚合搜索异常:", e?.message || e);
-        runFailed = true;
-        runError = { code: "RUN_ERROR", message: e?.message || String(e) };
-        if (hasRecommend) {
-          commit("setRecommendClientPhase", { taskId, phase: "FAILED" });
+        } catch (e) {
+          console.error("[任务流程] [SearchTasks] runTask 执行聚合搜索异常:", e?.message || e);
+          runFailed = true;
+          runError = { code: "RUN_ERROR", message: e?.message || String(e) };
+          if (hasRecommend) {
+            commit("setRecommendClientPhase", { taskId, phase: "FAILED" });
+          }
         }
       }
 
@@ -2399,6 +2779,7 @@ const actions = {
         ? [...channelConfMap["ALL"].data] // snapshot 浅拷贝 array，避免后续被 UI 清掉
         : [];
       let totalCollected = 0; // 累加各 channel 抓到的简历数，最后写入 task.totalResultsCount
+      let finishWriteFailed = false;
       for (const ch of task.channels) {
         if (!ch.taskChannelId) {
           console.warn(
@@ -2476,20 +2857,20 @@ const actions = {
           ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS"
             ? state.recommendClientOutcome?.[taskId]
             : null;
-        const entitlementFailure = recommendOutcome?.code === "BOSS_ENTITLEMENT_REQUIRED";
-        const finishPayload = entitlementFailure
-          ? {
-              status: "FAILED",
-              errorCode: recommendOutcome.code,
-              errorMessage: recommendOutcome.message || "BOSS直聘查看权益不足，推荐任务已停止"
-            }
-          : !runFailed
-            ? { status: "COMPLETED" }
-            : {
-                status: "FAILED",
-                errorCode: runError?.code || "UNKNOWN",
-                errorMessage: runError?.message || "聚合搜索失败"
-              };
+        const finishPayload =
+          ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS"
+            ? buildAiRecruitRecommendFinishPayload({
+                outcome: recommendOutcome,
+                runFailed,
+                runError
+              })
+            : !runFailed
+              ? { status: "COMPLETED" }
+              : {
+                  status: "FAILED",
+                  errorCode: runError?.code || "UNKNOWN",
+                  errorMessage: runError?.message || "聚合搜索失败"
+                };
 
         // ★ 该渠道当前未登录 → **不立即 finish**：登记「待 finish」，等用户重新登录 +
         //   AI 重新分析跑完后（reAnalyzeFailedResumes → finishPendingChannelsForChannel）再 finish。
@@ -2499,7 +2880,7 @@ const actions = {
           commit("addPendingFinishChannel", {
             taskChannelId: ch.taskChannelId,
             channelKey: ch.channelSubType,
-            chatId: task.chatId
+            chatId: executionChatId
           });
           console.log(
             `[任务流程] [SearchTasks] runTask: channel ${ch.channelSubType} 未登录 → 延迟 finish（登记 pending，等重新登录+AI跑完再 finish）`
@@ -2548,7 +2929,7 @@ const actions = {
               const phaseHistory = []; // 调试用，记 phase 变化轨迹
               let lastPhase = null;
               console.log(
-                `[任务流程] [SearchTasks] runTask: finish RECOMMEND/BOSS 前等推荐 phase 终态 (channelId=${ch.taskChannelId}, taskId=${taskId})`
+                `[任务流程] [SearchTasks] runTask: finish RECOMMEND/BOSS 前等推荐 phase 终态 (channelId=${maskLogIdentifier(ch.taskChannelId)}, taskId=${maskLogIdentifier(taskId)})`
               );
               while (Date.now() - recStart < REC_WAIT_MAX_MS) {
                 const timerOn = !!rsu.timer;
@@ -2604,34 +2985,36 @@ const actions = {
         }
 
         try {
-          await taskApi.postFinishChannel(ch.taskChannelId, finishPayload);
+          const leaseContext = buildAiRecruitTaskLeaseContext(
+            state.tasksById[taskId] || task,
+            rootState?.AiRecruitClient || {}
+          );
+          const response = await taskApi.postFinishChannel(ch.taskChannelId, {
+            ...finishPayload,
+            ...leaseContext
+          });
+          const finishData = assertAiRecruitApiSuccess(response, {
+            fallbackCode: "TASK_FINISH_FAILED",
+            fallbackMessage: "搜索渠道结束确认失败"
+          });
           console.log(
-            `[任务流程] [SearchTasks] runTask: postFinishChannel ${finishPayload.status} channel=${ch.channelSubType}`
+            `[任务流程] [SearchTasks] runTask: postFinishChannel ${finishPayload.status} channel=${ch.channelSubType} leaseEpoch=${leaseContext.taskLeaseEpoch}`
           );
           commit("patchChannel", {
             taskId,
             taskChannelId: ch.taskChannelId,
             patch: {
               taskChannelStatus:
-                !runFailed && !entitlementFailure ? TASK_STATUS.COMPLETED : TASK_STATUS.FAILED,
+                finishData?.taskChannelStatus || finishPayload.status,
               finishedAt: Date.now()
             }
           });
         } catch (err) {
+          finishWriteFailed = true;
           console.warn(
-            `[任务流程] [SearchTasks] runTask: postFinishChannel ${finishPayload.status} failed channel=${ch.channelSubType}:`,
+            `[任务流程] [SearchTasks] runTask: postFinishChannel ${finishPayload.status} failed channel=${ch.channelSubType}，保留非终态等待恢复:`,
             err?.message || err
           );
-          // 失败也 patch 本地状态，避免 UI 卡死
-          commit("patchChannel", {
-            taskId,
-            taskChannelId: ch.taskChannelId,
-            patch: {
-              taskChannelStatus:
-                !runFailed && !entitlementFailure ? TASK_STATUS.COMPLETED : TASK_STATUS.FAILED,
-              finishedAt: Date.now()
-            }
-          });
         }
       }
 
@@ -2642,40 +3025,74 @@ const actions = {
       });
       const finalTask = state.tasksById[taskId];
       const recommendOutcome = state.recommendClientOutcome?.[taskId];
-      const entitlementFailure = recommendOutcome?.code === "BOSS_ENTITLEMENT_REQUIRED";
-      commit("finishTask", {
-        taskId,
-        taskStatus:
-          finalTask?.taskStatus ||
-          (runFailed || entitlementFailure ? TASK_STATUS.FAILED : TASK_STATUS.COMPLETED),
-        error: runFailed
-          ? runError
-          : entitlementFailure
-            ? {
-                code: recommendOutcome.code,
-                message: recommendOutcome.message || "BOSS直聘查看权益不足，推荐任务已停止"
-              }
-            : null
+      const recommendFinishPayload = buildAiRecruitRecommendFinishPayload({
+        outcome: recommendOutcome,
+        runFailed,
+        runError
       });
+      const finalTaskStatus = resolveAiRecruitRecommendTaskStatus(
+        finalTask?.taskStatus
+          ? { status: finalTask.taskStatus }
+          : recommendFinishPayload
+      );
+      const finalTaskError =
+        finalTaskStatus === TASK_STATUS.COMPLETED
+          ? null
+          : {
+              code:
+                recommendFinishPayload.errorCode ||
+                runError?.code ||
+                finalTaskStatus,
+              message:
+                recommendFinishPayload.errorMessage ||
+                runError?.message ||
+                (finalTaskStatus === TASK_STATUS.STOPPED
+                  ? "AI 寻聘任务已停止"
+                  : "AI 寻聘任务执行失败")
+            };
+      if (!finishWriteFailed) {
+        commit("finishTask", {
+          taskId,
+          taskStatus: finalTaskStatus,
+          error: finalTaskError
+        });
+      } else {
+        commit("patchTask", {
+          taskId,
+          patch: {
+            error: {
+              code: "TASK_FINISH_WRITE_FAILED",
+              message: "搜索渠道结束确认失败，等待后端租约回收或重试"
+            }
+          }
+        });
+      }
       console.log(
-        `[任务流程] [SearchTasks] runTask: 任务收敛 taskId=${taskId} status=${state.tasksById[taskId]?.taskStatus} totalCollected=${totalCollected}`
+        `[任务流程] [SearchTasks] runTask: 任务收敛 taskId=${maskLogIdentifier(taskId)} status=${state.tasksById[taskId]?.taskStatus} totalCollected=${totalCollected} finishWriteFailed=${finishWriteFailed}`
       );
 
       // 6) 清理 SSE + 队列状态 + taskResumeIdMap
       taskSse.disconnect();
+      if (!finishWriteFailed) {
+        commit("clearAiRecruitTaskLease", taskId, { root: true });
+      }
       commit("setSseContext", null);
       commit("setRunning", null);
       // 任务终态后清理 taskResumeIdMap + pendingDetailPayloads（runtime only）
       commit("clearTaskResumeIds");
-      if (task?.chatId) {
-        commit("clearPendingDetailsForChat", task.chatId);
+      const completedUiChatId =
+        state.tasksById[taskId]?.uiChatId || uiChatId || task?.chatId;
+      if (completedUiChatId) {
+        commit("clearPendingDetailsForChat", completedUiChatId);
       }
       // ★ 任务终态后刷新后端 queue（这批 channel 都 finish 了 → queue 里应该不再有它）
       // 同时为 LeftMenu 等用 state.taskQueue.items 渲染的组件提供最新数据。
       // 失败容忍：异常不阻塞后面的 resumeFromCurrent
       try {
         await dispatch("fetchTaskQueue");
-        console.log(`[任务流程] [SearchTasks] runTask: finish 后 fetchTaskQueue ok（taskId=${taskId}）`);
+        console.log(
+          `[任务流程] [SearchTasks] runTask: finish 后 fetchTaskQueue ok（taskId=${maskLogIdentifier(taskId)}）`
+        );
       } catch (e) {
         console.warn(
           `[任务流程] [SearchTasks] runTask: finish 后 fetchTaskQueue 失败（忽略）:`,
@@ -2688,7 +3105,7 @@ const actions = {
     } catch (err) {
       // ===== finally 保护：无论怎么挂掉，都要清 runningTaskId =====
       console.error(
-        `[任务流程] [SearchTasks] runTask 未捕获异常 taskId=${taskId}：清理 runningTaskId 避免卡死`,
+        `[任务流程] [SearchTasks] runTask 未捕获异常 taskId=${maskLogIdentifier(taskId)}：清理 runningTaskId 避免卡死`,
         err?.message || err
       );
       // 把任务标 FAILED，避免持续显示进行中
@@ -2707,6 +3124,11 @@ const actions = {
         /* ignore */
       }
       try {
+        commit("clearAiRecruitTaskLease", taskId, { root: true });
+      } catch (_e) {
+        /* ignore */
+      }
+      try {
         commit("setSseContext", null);
       } catch (_e) {
         /* ignore */
@@ -2717,9 +3139,11 @@ const actions = {
       } catch (_e) {
         /* ignore */
       }
-      if (task?.chatId) {
+      const failedUiChatId =
+        state.tasksById[taskId]?.uiChatId || uiChatId || task?.chatId;
+      if (failedUiChatId) {
         try {
-          commit("clearPendingDetailsForChat", task.chatId);
+          commit("clearPendingDetailsForChat", failedUiChatId);
         } catch (_e) {
           /* ignore */
         }
@@ -2739,11 +3163,11 @@ const actions = {
    */
   async attachSseAndRun({ state, commit, rootState }, { taskId, taskChannelId }) {
     console.log(
-      `[任务流程] [SearchTasks] attachSseAndRun: taskId=${taskId} taskChannelId=${taskChannelId} → taskSse.connect`
+      `[任务流程] [SearchTasks] attachSseAndRun: taskId=${maskLogIdentifier(taskId)} taskChannelId=${maskLogIdentifier(taskChannelId)} → taskSse.connect`
     );
     await taskSse.connect({ taskChannelId });
     console.log(
-      `[任务流程] [SearchTasks] taskSse.connect resolved for taskChannelId=${taskChannelId}, registering listeners`
+      `[任务流程] [SearchTasks] taskSse.connect resolved for taskChannelId=${maskLogIdentifier(taskChannelId)}, registering listeners`
     );
 
     return new Promise((resolve, reject) => {
@@ -2810,6 +3234,11 @@ const actions = {
         // serializeChannel：旧 ihire 反序列化通道名（中文 desc），不是 channelSubType。
         // 后端 SYSTEM_005 "Invalid serializeChannel: BOSS" 就是这里之前误传 channelSubType 导致的。
         const channelDesc = channelConfMap[channelSubType]?.desc || channelSubType;
+        const leaseContext = buildAiRecruitTaskLeaseContext(
+          state.tasksById[ctxTaskId] || {},
+          rootState?.AiRecruitClient || {},
+          ctxTaskId
+        );
         const payload = {
           chatId: ctxChatId || state.tasksById[ctxTaskId]?.chatId || "",
           taskId: ctxTaskId,
@@ -2819,15 +3248,19 @@ const actions = {
           serializeChannel: channelDesc,
           filterByRead: false,
           finished: !!finished,
-          resultItems
+          resultItems,
+          ...leaseContext
         };
         try {
           const resp = await taskApi.postSearchResults(taskChannelId, payload);
-          const respData = resp?.data || resp;
+          const respData = assertAiRecruitApiSuccess(resp, {
+            fallbackCode: "SEARCH_RESULTS_WRITE_FAILED",
+            fallbackMessage: "搜索结果保存失败"
+          });
           console.log(
             `[任务流程] [SearchTasks] postSearchResults ok: channel=${channelSubType} finished=${!!finished} items=${
               resultItems.length
-            } taskChannelStatus=${respData?.taskChannelStatus || "-"}`
+            } taskChannelStatus=${respData?.taskChannelStatus || "-"} leaseEpoch=${leaseContext.taskLeaseEpoch}`
           );
         } catch (err) {
           console.warn(
@@ -3030,7 +3463,7 @@ const actions = {
         const context = data.context || {};
         const commandType = data.commandType;
         console.log(
-          `[任务流程] [SearchTasks] SSE ${commandType} taskChannelId=${context.taskChannelId} step=${
+          `[任务流程] [SearchTasks] SSE ${commandType} taskChannelId=${maskLogIdentifier(context.taskChannelId)} step=${
             data.step?.stepCode || "-"
           }`
         );
@@ -3093,8 +3526,13 @@ const actions = {
                   const ctxChannelDesc =
                     rootState?.ChannelConfig?.channelConf?.[context.channelSubType]?.desc ||
                     context.channelSubType;
-                  await taskApi
-                    .postSearchResults(context.taskChannelId, {
+                  const stepLeaseContext = buildAiRecruitTaskLeaseContext(
+                    state.tasksById[taskId] || {},
+                    rootState?.AiRecruitClient || {},
+                    context.taskId || taskId
+                  );
+                  try {
+                    const stepResultsResponse = await taskApi.postSearchResults(context.taskChannelId, {
                       chatId: state.tasksById[taskId]?.chatId,
                       taskId: context.taskId,
                       searchConditionId: context.searchConditionId,
@@ -3103,12 +3541,17 @@ const actions = {
                       serializeChannel: ctxChannelDesc,
                       filterByRead: false,
                       finished: false,
-                      resultItems: stepItems
-                    })
-                    .catch((e) =>
-                      console.warn("[任务流程] [SearchTasks] postSearchResults err:", e?.message || e)
-                    );
-                  commit("appendResults", { taskId, items: stepItems });
+                      resultItems: stepItems,
+                      ...stepLeaseContext
+                    });
+                    assertAiRecruitApiSuccess(stepResultsResponse, {
+                      fallbackCode: "SEARCH_RESULTS_WRITE_FAILED",
+                      fallbackMessage: "搜索结果保存失败"
+                    });
+                    commit("appendResults", { taskId, items: stepItems });
+                  } catch (e) {
+                    console.warn("[任务流程] [SearchTasks] postSearchResults err:", e?.message || e);
+                  }
                 } else {
                   // 兜底：用 ChannelConfig 里该渠道的简历数据落库（finished=true 收尾）
                   await postChannelResultsToServer(
@@ -3358,11 +3801,21 @@ const actions = {
    *   前端无法执行（用户没启用 BOSS）。光在前端"丢弃"治标不治本，后端那边的任务永远卡住。
    *   主动 CHANNEL_FAILED → 后端能正常收敛任务状态。
    */
-  async resumeFromCurrent({ state, commit, dispatch, rootGetters }) {
+  async resumeFromCurrent({ state, commit, dispatch, rootGetters, rootState }) {
     try {
+      if (rootState?.AiRecruitClient?.recruitAuthFailure?.code) {
+        console.log("[任务流程] [SearchTasks] 招聘授权已失效，跳过当前任务恢复");
+        return;
+      }
       const resp = await taskApi.getCurrentSearchTask();
       const data = resp?.data || resp;
       if (!data || !data.taskId) return;
+      if (String(data.taskKind || "").toUpperCase() === "REPLY") {
+        console.log(
+          `[任务流程] [SearchTasks] resumeFromCurrent: 跳过 REPLY 任务 taskId=${maskLogIdentifier(data.taskId)}，由 AI_TASK 回复执行器处理`
+        );
+        return;
+      }
 
       // 幂等保护：同一 taskId 上一次已经被标终态（FAILED / COMPLETED / STOPPED），不再重复处理
       // —— 否则后端没收敛 task 状态时，每次进页面都会重新发一遍 CHANNEL_FAILED，无意义浪费
@@ -3371,7 +3824,7 @@ const actions = {
         const terminalStatuses = [TASK_STATUS.FAILED, TASK_STATUS.COMPLETED, TASK_STATUS.STOPPED];
         if (terminalStatuses.includes(existing.taskStatus)) {
           console.log(
-            `[任务流程] [SearchTasks] resumeFromCurrent: taskId=${data.taskId} 本地已是终态 ${existing.taskStatus}，跳过`
+            `[任务流程] [SearchTasks] resumeFromCurrent: taskId=${maskLogIdentifier(data.taskId)} 本地已是终态 ${existing.taskStatus}，跳过`
           );
           return;
         }
@@ -3387,7 +3840,7 @@ const actions = {
 
       const respChannels = Array.isArray(data.channels) ? data.channels : [];
       console.log(
-        `[任务流程] [SearchTasks] resumeFromCurrent: 后端返回 taskId=${data.taskId} channels=${
+        `[任务流程] [SearchTasks] resumeFromCurrent: 后端返回 taskId=${maskLogIdentifier(data.taskId)} channels=${
           respChannels.map((c) => `${c.channelSubType}-${c.businessChannel}`).join(",") || "(空)"
         }, settings 启用=${enabledKeys.join(",") || "(未 hydrate)"}`
       );
@@ -3413,19 +3866,31 @@ const actions = {
       // ① 通知后端：被剔除的 channel → 调 /finish 传异常（commandResult 接口已废弃）
       //   渠道在客户端设置里被禁用 → finish(status=FAILED, errorCode=CHANNEL_DISABLED)，
       //   后端据此把该 channel 推进到 CHANNEL_FAILED。
+      let removedFinishFailed = false;
       for (const c of removedChannels) {
         if (!c.taskChannelId) continue;
         if (!isAlive(c.taskChannelStatus)) continue;
         try {
-          await taskApi.postFinishChannel(c.taskChannelId, {
+          const leaseContext = buildAiRecruitTaskLeaseContext(
+            data,
+            rootState?.AiRecruitClient || {},
+            data.taskId
+          );
+          const response = await taskApi.postFinishChannel(c.taskChannelId, {
             status: "FAILED",
             errorCode: "CHANNEL_DISABLED",
-            errorMessage: "该渠道已在客户端设置中禁用"
+            errorMessage: "该渠道已在客户端设置中禁用",
+            ...leaseContext
+          });
+          assertAiRecruitApiSuccess(response, {
+            fallbackCode: "CHANNEL_DISABLE_FINISH_FAILED",
+            fallbackMessage: "停止已禁用渠道失败"
           });
           console.log(
-            `[任务流程] [SearchTasks] resumeFromCurrent: 已剔除 ${c.channelSubType}-${c.businessChannel}（taskChannelId=${c.taskChannelId}），finish(FAILED/CHANNEL_DISABLED) 已通知后端`
+            `[任务流程] [SearchTasks] resumeFromCurrent: 已剔除 ${c.channelSubType}-${c.businessChannel}（taskChannelId=${maskLogIdentifier(c.taskChannelId)}），finish(FAILED/CHANNEL_DISABLED) 已通知后端`
           );
         } catch (e) {
+          removedFinishFailed = true;
           console.warn(
             `[任务流程] [SearchTasks] resumeFromCurrent: 通知 finish(CHANNEL_DISABLED) 失败 (${c.channelSubType}):`,
             e?.message || e
@@ -3440,8 +3905,14 @@ const actions = {
       //   - 前端同步入 store + 标 taskStatus=FAILED（让 UI 有失败记录可查）
       //   - 然后用当前 settings 启用的渠道 **重建一个新任务**，让用户的搜索流程不被卡断
       if (keptChannels.length === 0) {
+        if (removedFinishFailed) {
+          console.warn(
+            `[任务流程] [SearchTasks] resumeFromCurrent: 禁用渠道 finish 未全部成功，保留后端非终态 taskId=${maskLogIdentifier(data.taskId)}，等待租约回收后重试`
+          );
+          return;
+        }
         console.warn(
-          `[任务流程] [SearchTasks] resumeFromCurrent: 所有 channels 都被剔除 → 旧任务标 FAILED (taskId=${data.taskId})`
+          `[任务流程] [SearchTasks] resumeFromCurrent: 所有 channels 都被剔除 → 旧任务标 FAILED (taskId=${maskLogIdentifier(data.taskId)})`
         );
         const failedChannels = respChannels.map((c) => ({
           taskChannelId: c.taskChannelId,
@@ -3452,11 +3923,13 @@ const actions = {
           taskChannelStatus: TASK_STATUS.FAILED,
           finishedAt: Date.now()
         }));
-        const failedTask = {
+        const failedTask = enrichTaskChatIdentity(rootGetters?.getChatList, {
           taskId: data.taskId,
           resultSetId: data.resultSetId,
           chatId: data.chatId,
-          positionId: data.positionId,
+          positionId: data.positionId ?? data.headcountId ?? existing?.positionId,
+          headcountId:
+            data.headcountId ?? data.headcount_id ?? existing?.headcountId,
           taskType: data.taskType,
           taskStatus: TASK_STATUS.FAILED,
           createdAt: data.createdAt || Date.now(),
@@ -3468,7 +3941,7 @@ const actions = {
             code: "ALL_CHANNELS_DISABLED",
             message: "任务的所有渠道在客户端设置中已被禁用，任务已停止"
           }
-        };
+        });
         commit("setTask", failedTask);
 
         // ③ 用前端当前启用的渠道**自动重建一个新任务**（按用户期望"不用 current 的渠道"）
@@ -3480,7 +3953,7 @@ const actions = {
         if (data.chatId && newChannels.length > 0) {
           console.log(
             `[任务流程] [SearchTasks] resumeFromCurrent: 用前端启用渠道重建新任务 chatId=${
-              data.chatId
+              maskLogIdentifier(data.chatId)
             } channels=${enabledKeys.join(",")}`
           );
           // fire-and-forget：create 内部失败会 console.warn，不阻塞 resumeFromCurrent
@@ -3498,31 +3971,98 @@ const actions = {
       }
 
       // ③ 剩余启用渠道 → 入 store + 入队让 SSE 跑
-      const mappedChannels = keptChannels.map((c) => ({
-        taskChannelId: c.taskChannelId,
-        businessChannel: c.businessChannel,
-        channelSubType: c.channelSubType,
-        searchConditionId: c.searchConditionId,
-        searchTaskConfig: c.searchTaskConfig,
-        taskChannelStatus: c.taskChannelStatus || TASK_STATUS.WAITING,
-        finishedAt: null
-      }));
+      const mappedChannels = keptChannels.map((c) => {
+        const existingChannel = existing?.channels?.find(
+          (item) =>
+            String(item.taskChannelId || "") === String(c.taskChannelId || "") ||
+            (item.businessChannel === c.businessChannel &&
+              item.channelSubType === c.channelSubType)
+        );
+        return {
+          taskChannelId: c.taskChannelId,
+          businessChannel: c.businessChannel,
+          channelSubType: c.channelSubType,
+          searchConditionId: c.searchConditionId ?? existingChannel?.searchConditionId,
+          searchTaskConfig: c.searchTaskConfig || existingChannel?.searchTaskConfig,
+          externalJobId:
+            c.externalJobId ||
+            c.external_job_id ||
+            existingChannel?.externalJobId ||
+            null,
+          channelJobSnapshotId:
+            c.channelJobSnapshotId ||
+            c.channel_job_snapshot_id ||
+            existingChannel?.channelJobSnapshotId ||
+            null,
+          executionSnapshotJson:
+            c.executionSnapshotJson ||
+            c.executionSnapshot ||
+            c.execution_snapshot_json ||
+            existingChannel?.executionSnapshotJson ||
+            null,
+          scanCursorJson:
+            c.scanCursorJson ||
+            c.scan_cursor_json ||
+            existingChannel?.scanCursorJson ||
+            null,
+          prefilterTotalCount:
+            Number(
+              c.prefilterTotalCount ??
+                c.prefilter_total_count ??
+                existingChannel?.prefilterTotalCount
+            ) || 0,
+          taskChannelStatus: c.taskChannelStatus || TASK_STATUS.WAITING,
+          finishedAt: null
+        };
+      });
 
-      const task = {
+      const leaseContext = buildAiRecruitTaskLeaseContext(
+        data,
+        rootState?.AiRecruitClient || {},
+        data.taskId
+      );
+      const mergedAiRecruitMetadata = mergeAiRecruitTaskMetadata(existing, data);
+      const task = enrichTaskChatIdentity(rootGetters?.getChatList, {
         taskId: data.taskId,
         resultSetId: data.resultSetId,
         chatId: data.chatId,
-        positionId: data.positionId,
+        positionId: data.positionId ?? existing?.positionId,
+        ...mergedAiRecruitMetadata,
+        headcountId:
+          mergedAiRecruitMetadata.headcountId ||
+          data.headcountId ||
+          data.headcount_id ||
+          data.positionId ||
+          existing?.headcountId ||
+          null,
+        taskKind: normalizeAiRecruitTaskKind(data.taskKind),
+        configVersion:
+          Number(data.configVersion ?? data.config_version ?? existing?.configVersion) ||
+          0,
+        bindingVersion:
+          Number(
+            data.bindingVersion ?? data.binding_version ?? existing?.bindingVersion
+          ) || 0,
+        clientSessionId: leaseContext.clientSessionId || null,
+        sessionEpoch: leaseContext.sessionEpoch,
+        taskLeaseEpoch: leaseContext.taskLeaseEpoch,
+        leaseExpiresAt: leaseContext.leaseExpiresAt || null,
+        executionAttemptId:
+          data.executionAttemptId || data.execution_attempt_id || null,
         taskType: data.taskType,
         sourceTaskId:
-          data.sourceTaskId || data.source_task_id || existing?.sourceTaskId || null,
+          mergedAiRecruitMetadata.sourceTaskId || existing?.sourceTaskId || null,
         taskStatus: data.taskStatus,
-        createdAt: data.createdAt || Date.now(),
+        createdAt: mergedAiRecruitMetadata.createdAt || existing?.createdAt || Date.now(),
         finishedAt: null,
         isManualStopped: false,
         channels: mappedChannels,
         results: [],
         error: null,
+        targetCount:
+          Number(data.targetCount ?? data.target_count ?? existing?.targetCount) || 0,
+        searchRequestData: existing?.searchRequestData || null,
+        bossFilters: existing?.bossFilters || null,
         restartCleanup:
           existing?.restartCleanup ||
           ((data.taskType || existing?.taskType) === "RESTART" &&
@@ -3532,7 +4072,7 @@ const actions = {
           )
             ? createRestartCleanupState("PENDING")
             : null)
-      };
+      });
       commit("setTask", task);
 
       const hasAliveChannel = mappedChannels.some((c) => isAlive(c.taskChannelStatus));
@@ -3543,7 +4083,7 @@ const actions = {
           task.taskStatus === TASK_STATUS.RESTING)
       ) {
         console.log(
-          `[任务流程] [SearchTasks] resumeFromCurrent: 入队 taskId=${task.taskId}，等 SSE 推 STEP_COMMAND（兼容模式 3s 兜底自动触发聚合搜索）`
+          `[任务流程] [SearchTasks] resumeFromCurrent: 入队 taskId=${maskLogIdentifier(task.taskId)}，等 SSE 推 STEP_COMMAND（兼容模式 3s 兜底自动触发聚合搜索）`
         );
         commit("enqueue", task.taskId);
         void dispatch("processQueue");

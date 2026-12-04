@@ -2,6 +2,7 @@ import axios from "axios";
 import { Notify, Dialog } from 'quasar';
 import notify from "../util/notify";
 import Cookies from "js-cookie";
+import { summarizeErrorForLog } from "../util/logRedaction";
 
 // 直接使用硬编码的基础URL，因为环境变量可能不可用
 const baseURL = process.env.VUE_APP_API_BASE_URL;
@@ -71,11 +72,10 @@ const validateError=(responseData)=>{
         if(responseData.success==='success'){
             return responseData;
         }else{
-            // 业务侧失败：把后端真实响应打到 console，方便排查（拦截器之前只 log 通用文案，
-            // 业务方拿到的是 undefined，看不到 code/message/data 之类的具体错误原因）
+            // 业务侧失败只输出稳定错误字段，避免完整响应中的 token、PII 或业务正文进入日志。
             console.warn(
-              '[request.js] 后端业务失败 success!==success | 完整响应=',
-              responseData
+              '[request.js] 后端业务失败 success!==success',
+              summarizeErrorForLog(responseData)
             );
 
             // token 失效 → 弹 IhrAuthModal 让用户重新授权（客户端模式）

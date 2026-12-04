@@ -12,6 +12,9 @@
  */
 import sseClient from "src/api/sse";
 import { postSearchResults } from "src/api/searchTaskApi";
+import {
+  maskLogIdentifier
+} from "src/util/logRedaction";
 
 export const SCORE_BATCH_EVENT = "RESUME_SCORE_BATCH_COMPLETED";
 
@@ -24,7 +27,8 @@ export async function sealScoreBatch({
   businessChannel,
   channelSubType,
   serializeChannel,
-  scoreBatchNo
+  scoreBatchNo,
+  executionContext = null
 }) {
   if (!taskChannelId) throw new Error("sealScoreBatch: taskChannelId required");
   const payload = {
@@ -38,15 +42,31 @@ export async function sealScoreBatch({
     scoreBatchComplete: true,
     resultItems: []
   };
+  if (executionContext && typeof executionContext === "object") {
+    Object.assign(payload, {
+      channelCode: executionContext.channelCode || "BOSS",
+      channelAccountId: executionContext.channelAccountId || null,
+      externalCompanyId: executionContext.externalCompanyId || null,
+      externalJobId: executionContext.externalJobId || null,
+      channelJobSnapshotId: executionContext.channelJobSnapshotId || null,
+      executionAttemptId: executionContext.executionAttemptId || null,
+      taskLeaseEpoch: Number(executionContext.taskLeaseEpoch) || 0,
+      headcountId: executionContext.headcountId || null,
+      configVersion: Number(executionContext.configVersion) || 0,
+      bindingVersion: Number(executionContext.bindingVersion) || 0,
+      clientSessionId: executionContext.clientSessionId || null,
+      sessionEpoch: Number(executionContext.sessionEpoch) || 0
+    });
+  }
   console.log("[任务流程] [scoringBatch] 封批 >>> /results (scoreBatchComplete)", {
-    taskId,
-    taskChannelId,
+    taskId: maskLogIdentifier(taskId),
+    taskChannelId: maskLogIdentifier(taskChannelId),
     scoreBatchNo: payload.scoreBatchNo,
-    chatId,
-    searchConditionId,
+    chatId: maskLogIdentifier(chatId),
+    searchConditionId: maskLogIdentifier(searchConditionId),
+    hasSerializeChannel: !!serializeChannel,
     businessChannel,
     channelSubType,
-    serializeChannel,
     resultItems: payload.resultItems.length
   });
   const startedAt = Date.now();
@@ -55,15 +75,15 @@ export async function sealScoreBatch({
   if (resp == null || resp?.success !== "success") {
     const reason = resp?.errorMessage || resp?.message || "未返回 success";
     console.warn(
-      "[任务流程]", `[scoringBatch] 封批 !!! failed ${cost}ms taskId=${taskId} taskChannelId=${taskChannelId}` +
+      "[任务流程]", `[scoringBatch] 封批 !!! failed ${cost}ms taskId=${maskLogIdentifier(taskId)} taskChannelId=${maskLogIdentifier(taskChannelId)}` +
         ` scoreBatchNo=${payload.scoreBatchNo}（${reason}，见 [request.js] 完整响应日志）`
     );
     throw new Error(
-      `封批失败：${reason} taskChannelId=${taskChannelId} scoreBatchNo=${payload.scoreBatchNo}`
+      `封批失败：${reason} taskChannelId=${maskLogIdentifier(taskChannelId)} scoreBatchNo=${payload.scoreBatchNo}`
     );
   }
   console.log(
-    `[任务流程] [scoringBatch] 封批成功 ${cost}ms taskId=${taskId} taskChannelId=${taskChannelId} scoreBatchNo=${payload.scoreBatchNo}`,
+    `[任务流程] [scoringBatch] 封批成功 ${cost}ms taskId=${maskLogIdentifier(taskId)} taskChannelId=${maskLogIdentifier(taskChannelId)} scoreBatchNo=${payload.scoreBatchNo}`,
     {
       accepted: resp?.data?.accepted,
       taskResumes: resp?.data?.taskResumes?.length ?? 0
@@ -242,7 +262,7 @@ export function waitForScoreBatchCompleted({
 
     const onAbort = () => {
       console.warn(
-        `[任务流程] [scoringBatch] 取消等待评分批次 taskId=${taskId} scoreBatchNo=${scoreBatchNo}`
+        `[任务流程] [scoringBatch] 取消等待评分批次 taskId=${maskLogIdentifier(taskId)} scoreBatchNo=${scoreBatchNo}`
       );
       finish({
         received: false,
@@ -267,7 +287,7 @@ export function waitForScoreBatchCompleted({
       }
 
       console.log(
-        `[任务流程] [scoringBatch] <<< SSE ${SCORE_BATCH_EVENT} taskId=${msgTaskId ?? expectedTaskId} scoreBatchNo=${
+        `[任务流程] [scoringBatch] <<< SSE ${SCORE_BATCH_EVENT} taskId=${maskLogIdentifier(msgTaskId ?? expectedTaskId)} scoreBatchNo=${
           Number.isFinite(msgBatchNo) ? msgBatchNo : expectedBatchNo
         } status=${data.status ?? "-"} passedCount=${data.passedCount ?? "-"} shouldContinue=${data.shouldContinue ?? "-"}`,
         {
@@ -275,10 +295,7 @@ export function waitForScoreBatchCompleted({
           completedCount: data.completedCount,
           failedCount: data.failedCount,
           filteredCount: data.filteredCount,
-          hasMore: data.hasMore,
-          passedUniqSigns: Array.isArray(data.passedUniqSigns)
-            ? data.passedUniqSigns.slice(0, 20)
-            : data.passedUniqSigns
+          hasMore: data.hasMore
         }
       );
       const passedIds = parsePassedIds(data);
@@ -296,10 +313,9 @@ export function waitForScoreBatchCompleted({
           ? false
           : null;
       console.log(
-        `[任务流程] [scoringBatch] 收到批次完成事件 taskId=${msgTaskId ?? expectedTaskId} scoreBatchNo=${
+        `[任务流程] [scoringBatch] 收到批次完成事件 taskId=${maskLogIdentifier(msgTaskId ?? expectedTaskId)} scoreBatchNo=${
           Number.isFinite(msgBatchNo) ? msgBatchNo : expectedBatchNo
-        } passedCount=${passedCount} passedIds=${passedIds.length} shouldContinue=${shouldContinue}`,
-        passedIds
+        } passedCount=${passedCount} passedIds=${passedIds.length} shouldContinue=${shouldContinue}`
       );
       finish({
         received: true,
@@ -318,11 +334,11 @@ export function waitForScoreBatchCompleted({
     }
     sseClient.on("message", onMessage);
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    console.log(`[任务流程] [scoringBatch] 已监听，等待评分批次完成 taskId=${taskId} scoreBatchNo=${scoreBatchNo}`);
+    console.log(`[任务流程] [scoringBatch] 已监听，等待评分批次完成 taskId=${maskLogIdentifier(taskId)} scoreBatchNo=${scoreBatchNo}`);
 
     timer = setTimeout(() => {
       console.warn(
-        `[任务流程] [scoringBatch] 等评分批次完成事件超时 taskId=${taskId} scoreBatchNo=${scoreBatchNo}，按停止继续抓取处理`
+        `[任务流程] [scoringBatch] 等评分批次完成事件超时 taskId=${maskLogIdentifier(taskId)} scoreBatchNo=${scoreBatchNo}，按停止继续抓取处理`
       );
       finish({
         received: false,

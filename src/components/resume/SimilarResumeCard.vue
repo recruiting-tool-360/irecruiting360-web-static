@@ -106,6 +106,7 @@ import { useQuasar } from 'quasar';
 import {getChannelUrl} from "src/pluginSrc/util/ChannelUrlUtil";
 import { openExternalSiteUrl } from "src/util/openChannelLoginUrl";
 import { formatChannelDisplayName } from 'src/util/channelDisplayName';
+import { maskLogIdentifier } from 'src/util/logRedaction';
 const $q = useQuasar();
 
 const props = defineProps({
@@ -223,7 +224,10 @@ const bossScheduleInterview = async (resume) => {
 
 //boss 查看详情
 const bossHandleViewDetail = async (resume) => {
-  console.log('boss详情信息', resume)
+  console.log('boss相似简历详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const url = pluginAllUrls.BOSS.geekDetailUrl+`?isInnerAccount=0&isResume=1&isPreview=0&status=5&jobId=-1&securityId=${requestParams.request.securityId}`;
   let url = getChannelUrl(resume);
@@ -232,7 +236,10 @@ const bossHandleViewDetail = async (resume) => {
 
 //zhilian 查看详情
 const zhilianHandleViewDetail = async (resume) => {
-  console.log('zhilian详情信息', resume)
+  console.log('zhilian相似简历详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const requestData ={
   //   "t": requestParams.request.t,
@@ -347,7 +354,10 @@ const scheduleInterview = () => {
 
 //处理详情
 const handleViewDetail = (resume) => {
-  console.log('详情信息2',resume)
+  console.log('相似简历详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   const channelInfo = getChannelServiceConfig.value.find(item => item.channel === resume.channel);
   if(channelInfo){
     channelInfo.fn(resume);

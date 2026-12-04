@@ -16,13 +16,13 @@
  *   - 把它 addChildView 到 mainWindow.contentView，**在所有 tab view 之上**
  *   - setBounds 跟当前 active tab 完全对齐（标签栏下面整片）
  *   - HTML 用半透明白底 + backdrop-blur + 居中卡片，对齐 ihraisaas 的 PlatformSimulation 设计
- *   - 隐藏时仅 setBounds(0,0,0,0)；不 destroy，复用提速
+ *   - 非覆盖页签仅隐藏；任务结束时摘除，不 destroy，后续任务复用提速
  *
  * 安全：overlay view 完全空白，不挂任何 IPC bridge，sandbox=true，
  * 即便 BOSS 想通过 window.opener 之类找它也找不到。
  */
 
-import { BrowserWindow, WebContentsView } from 'electron'
+import { BrowserWindow, WebContentsView, type WebContents } from 'electron'
 
 /** 跟 TabManager.CHROME_HEIGHT 保持一致（壳层 = 标题栏 + 标签栏） */
 const CHROME_HEIGHT = 40
@@ -43,7 +43,24 @@ export interface OverlayPayload {
    * 主页 tab 是 i 快招自己的 SPA，用户在那里看搜索进度 / 操作 UI 不应被打扰。
    */
   coverChannels?: string[]
+  /** 任务级 owner；任务串行执行，只用于拒绝旧任务迟到的 hide。 */
+  ownerId?: string
 }
+
+export interface OverlayHidePayload {
+  ownerId?: string
+}
+
+export interface OverlayResult {
+  ok: boolean
+  ready: boolean
+  ownerId: string
+  state: OverlayState
+  error?: string
+  ignored?: boolean
+}
+
+type OverlayState = 'IDLE' | 'PREPARING' | 'VISIBLE' | 'CLOSING'
 
 function getChannelTheme(channelName?: string): { color: string; chip: string } {
   const c = (channelName || '').toLowerCase()
@@ -231,82 +248,103 @@ function escapeHtml(s: string): string {
 }
 
 let overlayView: WebContentsView | null = null
-/** "业务期望显示" —— showOverlay 被调过；hideOverlay / 流程结束才置 false */
-let overlayWanted = false
-/** "view 当前是否真的挂在 contentView 里" —— overlayWanted=true 但 active channel 不匹配时为 false */
-let overlayAttached = false
+let overlayState: OverlayState = 'IDLE'
+let overlayOwnerId = ''
+let overlayGeneration = 0
 let mainWinRef: BrowserWindow | null = null
 let coverChannels: string[] = []
 let currentActiveChannel: string | null = null
 const DEFAULT_COVER_CHANNELS = ['boss', 'zhilian', 'job51', 'liepin']
 
+/** WebContentsView 目标关闭后 webContents 可能直接变成 undefined，禁止继续解引用。 */
+function getOverlayWebContents(): WebContents | null {
+  if (!overlayView) return null
+  try {
+    const wc = (overlayView as unknown as { webContents?: WebContents }).webContents
+    return wc && !wc.isDestroyed() ? wc : null
+  } catch {
+    return null
+  }
+}
+
 /** 在主进程启动时调一次（TabManager.setMainWindow 之后） */
 export function setOverlayMainWindow(win: BrowserWindow): void {
   mainWinRef = win
-  win.on('resize', () => updateOverlayBounds())
-  win.on('enter-full-screen', () => updateOverlayBounds())
-  win.on('leave-full-screen', () => updateOverlayBounds())
+  win.on('resize', () => applyOverlayPresentation())
+  win.on('enter-full-screen', () => applyOverlayPresentation())
+  win.on('leave-full-screen', () => applyOverlayPresentation())
+  win.once('closed', () => {
+    if (mainWinRef !== win) return
+    // 窗口关闭后 Chromium 自行回收子视图；这里只清 JS 状态，避免再次操作失效原生对象。
+    mainWinRef = null
+    overlayView = null
+    overlayState = 'IDLE'
+    overlayOwnerId = ''
+    overlayGeneration += 1
+    currentActiveChannel = null
+    coverChannels = []
+  })
 }
 
 /**
- * TabManager 在 activate(id) 时调用，让蒙层重新评估"该不该显示"。
- *
- * 流程：
- *   1. 业务侧 showOverlay({ coverChannels:['boss'] }) → overlayWanted=true, coverChannels=['boss']
- *   2. 此时 currentActiveChannel='home' → overlay 隐藏（不挂 view）
- *   3. 用户切到 BOSS tab → TabManager.activate → setActiveChannel('boss')
- *      → overlay 真正 addChildView + setBounds 显示，盖住 BOSS view
- *   4. 用户切回 home → setActiveChannel('home') → overlay removeChildView
- *   5. 业务侧流程结束调 hideOverlay → overlayWanted=false，强制隐藏
+ * TabManager 在 activate(id) 时调用，只同步蒙层在当前页签的 bounds/visible。
+ * 蒙层是否挂载由任务开始/结束决定，页签切换不得调整原生子视图顺序。
  */
 export function setActiveChannel(channelKey: string | null): void {
   const prev = currentActiveChannel
   currentActiveChannel = channelKey ? channelKey.toLowerCase() : null
-  // 排查"切回 home 蒙层没消失"用：能在 stdout 直接看到每次 active 切换 + 计算结果
   console.log(
-    `[automationOverlay] setActiveChannel: ${prev || '-'} → ${currentActiveChannel || '-'} (wanted=${overlayWanted}, attached=${overlayAttached}, cover=[${coverChannels.join(',')}])`
+    `[automationOverlay] setActiveChannel: ${prev || '-'} → ${currentActiveChannel || '-'} ` +
+      `(state=${overlayState}, owner=${overlayOwnerId || '-'}, cover=[${coverChannels.join(',')}])`
   )
-  applyOverlayVisibility()
+  // 页签切换只允许调整 bounds/visible，禁止在这里增加、移除或重排 contentView 子视图。
+  applyOverlayPresentation()
+}
+
+/** 当前是否有任务持有蒙层生命周期；不代表蒙层一定在 active 页签可见。 */
+export function isOverlayTaskActive(): boolean {
+  return overlayState === 'PREPARING' || overlayState === 'VISIBLE'
 }
 
 /**
- * TabManager 调整子视图 z-order 后，把已显示的蒙层重新放回最上层。
- *
- * WebContentsView 的层级由 addChildView 顺序决定。后台渲染 BOSS 推荐页时，
- * TabManager 会重新挂载当前 active view；如果蒙层此前已经 attached，BOSS view
- * 会被放到蒙层上方，视觉上像“蒙层消失”。这里不改变业务显隐状态，只修复层级。
+ * 新页签首次 attach 会天然排到 contentView 末尾。只有这种拓扑变化才允许把已挂载的
+ * 蒙层重新提到最上层；页签切换和页面导航不得调用。
  */
-export function bringOverlayToFront(): void {
-  if (!mainWinRef) return
-  const shouldShow =
-    overlayWanted && !!currentActiveChannel && coverChannels.includes(currentActiveChannel)
-  if (!shouldShow) return
-
-  const view = ensureOverlayView()
-  // overlayAttached 是业务侧记录，导航期间 Chromium 的实际子视图状态可能已经与它不同。
-  // remove 失败时仍继续 add，让这个方法同时具备“重新置顶”和“重新挂载”能力。
-  if (overlayAttached) {
-    try {
-      mainWinRef.contentView.removeChildView(view)
-      overlayAttached = false
-    } catch (e) {
-      console.warn(`[automationOverlay] remove before bring to front err: ${(e as Error).message}`)
-    }
-  }
+export function reassertOverlayAfterTabAttach(): void {
+  if (overlayState !== 'VISIBLE' || !overlayView || !isOverlayViewAttached()) return
   try {
-    mainWinRef.contentView.addChildView(view)
-    overlayAttached = true
-    updateOverlayBounds()
+    const children = mainWinRef?.isDestroyed() ? [] : (mainWinRef?.contentView.children ?? [])
+    if (children[children.length - 1] === overlayView) {
+      applyOverlayPresentation()
+      return
+    }
+    mainWinRef?.contentView.addChildView(overlayView)
+    applyOverlayPresentation()
     console.log(
-      `[automationOverlay] brought to front (activeChannel=${currentActiveChannel}, cover=[${coverChannels.join(',')}])`
+      `[automationOverlay] action=reorder reason=tab-attached owner=${overlayOwnerId || '-'} ` +
+        `active=${currentActiveChannel || '-'} children=${children.length}`
     )
   } catch (e) {
-    console.warn(`[automationOverlay] bring to front err: ${(e as Error).message}`)
+    console.warn(`[automationOverlay] reorder after tab attach failed: ${(e as Error).message}`)
+  }
+}
+
+function isOverlayViewAttached(): boolean {
+  if (!overlayView || !mainWinRef || mainWinRef.isDestroyed()) return false
+  try {
+    return mainWinRef.contentView.children.includes(overlayView)
+  } catch {
+    return false
   }
 }
 
 function ensureOverlayView(): WebContentsView {
-  if (overlayView && !overlayView.webContents.isDestroyed()) return overlayView
+  if (overlayView && getOverlayWebContents()) return overlayView
+  if (overlayView && !getOverlayWebContents()) {
+    // 失效原生 view 不再调用 remove/setBounds，避免 Electron 宿主层断言。
+    overlayView = null
+    overlayState = 'IDLE'
+  }
   overlayView = new WebContentsView({
     webPreferences: {
       contextIsolation: true,
@@ -328,51 +366,87 @@ function ensureOverlayView(): WebContentsView {
   return overlayView
 }
 
-/** 把 overlay 摆到 active tab 内容区域同一位置（标签栏下面整片） */
-function updateOverlayBounds(): void {
-  if (!overlayView || !mainWinRef || !overlayAttached) return
-  const bounds = mainWinRef.getContentBounds()
-  overlayView.setBounds({
-    x: 0,
-    y: CHROME_HEIGHT,
-    width: bounds.width,
-    height: Math.max(0, bounds.height - CHROME_HEIGHT)
-  })
+/** 把 overlay 摆到 active tab 内容区域同一位置（标签栏下面整片）。 */
+function applyOverlayPresentation(): void {
+  if (!overlayView || !mainWinRef || mainWinRef.isDestroyed() || !isOverlayViewAttached()) return
+  if (!getOverlayWebContents()) {
+    overlayState = 'IDLE'
+    overlayView = null
+    return
+  }
+  const shouldShow =
+    overlayState === 'VISIBLE' &&
+    !!currentActiveChannel &&
+    coverChannels.includes(currentActiveChannel)
+  try {
+    if (shouldShow) {
+      const bounds = mainWinRef.getContentBounds()
+      overlayView.setBounds({
+        x: 0,
+        y: CHROME_HEIGHT,
+        width: bounds.width,
+        height: Math.max(0, bounds.height - CHROME_HEIGHT)
+      })
+      overlayView.setVisible(true)
+    } else {
+      overlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      overlayView.setVisible(false)
+    }
+  } catch (e) {
+    console.warn(`[automationOverlay] update presentation failed: ${(e as Error).message}`)
+  }
 }
 
-/**
- * 根据 overlayWanted + currentActiveChannel + coverChannels 重新评估蒙层显隐。
- * 任何一边变了（业务侧 show/hide、TabManager 切 active）都要调一次。
- */
-function applyOverlayVisibility(): void {
-  if (!mainWinRef) return
-  const shouldShow =
-    overlayWanted && !!currentActiveChannel && coverChannels.includes(currentActiveChannel)
-  if (shouldShow && !overlayAttached) {
-    const view = ensureOverlayView()
-    try {
-      mainWinRef.contentView.addChildView(view)
-      overlayAttached = true
-      updateOverlayBounds()
-      console.log(
-        `[automationOverlay] attached (activeChannel=${currentActiveChannel}, cover=[${coverChannels.join(',')}])`
-      )
-    } catch (e) {
-      console.warn(`[automationOverlay] addChildView err: ${(e as Error).message}`)
-    }
-  } else if (!shouldShow && overlayAttached) {
-    if (overlayView) {
-      overlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
-      try {
-        mainWinRef.contentView.removeChildView(overlayView)
-      } catch (e) {
-        console.warn(`[automationOverlay] removeChildView err: ${(e as Error).message}`)
-      }
-    }
-    overlayAttached = false
+function normalizeCoverChannels(channels?: string[]): string[] {
+  return (channels && channels.length > 0 ? channels : DEFAULT_COVER_CHANNELS).map((c) =>
+    c.toLowerCase()
+  )
+}
+
+function makeResult(
+  ok: boolean,
+  ready: boolean,
+  state: OverlayState,
+  extra: Pick<OverlayResult, 'error' | 'ignored'> = {}
+): OverlayResult {
+  return { ok, ready, ownerId: overlayOwnerId, state, ...extra }
+}
+
+function attachOverlayOnce(view: WebContentsView, generation: number): boolean {
+  if (!mainWinRef || mainWinRef.isDestroyed()) return false
+  if (isOverlayViewAttached()) return true
+  try {
+    mainWinRef.contentView.addChildView(view)
+    const childCount = mainWinRef.contentView.children.length
     console.log(
-      `[automationOverlay] detached (activeChannel=${currentActiveChannel}, wanted=${overlayWanted})`
+      `[automationOverlay] state=VISIBLE action=attach generation=${generation} ` +
+        `owner=${overlayOwnerId || '-'} active=${currentActiveChannel || '-'} children=${childCount}`
     )
+    return isOverlayViewAttached()
+  } catch (e) {
+    console.warn(
+      `[automationOverlay] addChildView failed generation=${generation}: ${(e as Error).message}`
+    )
+    return false
+  }
+}
+
+function detachOverlayOnce(reason: string): boolean {
+  const view = overlayView
+  if (!view || !mainWinRef || mainWinRef.isDestroyed() || !isOverlayViewAttached()) return true
+  try {
+    mainWinRef.contentView.removeChildView(view)
+    const childCount = mainWinRef.contentView.children.length
+    console.log(
+      `[automationOverlay] state=IDLE action=detach reason=${reason} owner=${overlayOwnerId || '-'} ` +
+        `active=${currentActiveChannel || '-'} children=${childCount}`
+    )
+    return true
+  } catch (e) {
+    console.warn(
+      `[automationOverlay] removeChildView failed reason=${reason}: ${(e as Error).message}`
+    )
+    return false
   }
 }
 
@@ -386,39 +460,86 @@ function applyOverlayVisibility(): void {
  * 这样的好处：用户在主页操作 i 快招 SPA 时不会被打扰，但只要他切到 BOSS tab
  * 想去手动操作就立刻看到 "Read-Only" 蒙层，被阻止。
  */
-export function showOverlay(payload: OverlayPayload = {}): void {
-  if (!mainWinRef) {
+export async function showOverlay(payload: OverlayPayload = {}): Promise<OverlayResult> {
+  if (!mainWinRef || mainWinRef.isDestroyed()) {
     console.warn('[automationOverlay] showOverlay called before setOverlayMainWindow')
-    return
+    return { ok: false, ready: false, ownerId: '', state: 'IDLE', error: 'MAIN_WINDOW_NOT_READY' }
   }
-  overlayWanted = true
-  coverChannels = (
-    payload.coverChannels && payload.coverChannels.length > 0
-      ? payload.coverChannels
-      : DEFAULT_COVER_CHANNELS
-  ).map((c) => c.toLowerCase())
+  const generation = ++overlayGeneration
+  overlayState = 'PREPARING'
+  overlayOwnerId = payload.ownerId?.trim() || `overlay-${generation}`
+  coverChannels = normalizeCoverChannels(payload.coverChannels)
 
-  // 先 reload data url（payload 可能变了）—— view 复用，content 变化
   const view = ensureOverlayView()
   const url = buildOverlayDataUrl(payload)
-  void view.webContents.loadURL(url)
-
-  applyOverlayVisibility()
+  const wc = getOverlayWebContents()
   console.log(
-    `[automationOverlay] wanted=true channelName=${payload.channelName || '-'} cover=[${coverChannels.join(',')}] activeChannel=${currentActiveChannel || '-'} attached=${overlayAttached}`
+    `[automationOverlay] state=PREPARING generation=${generation} owner=${overlayOwnerId} ` +
+      `channelName=${payload.channelName || '-'} cover=[${coverChannels.join(',')}] ` +
+      `active=${currentActiveChannel || '-'} attached=${isOverlayViewAttached()}`
   )
+  if (!wc) {
+    overlayState = 'IDLE'
+    return makeResult(false, false, overlayState, { error: 'OVERLAY_VIEW_NOT_READY' })
+  }
+
+  try {
+    // 本地 data URL 加载完成前不挂载，也不允许 RPA 继续。
+    await wc.loadURL(url)
+    if (generation !== overlayGeneration || overlayState !== 'PREPARING') {
+      return makeResult(false, false, overlayState, { ignored: true })
+    }
+    overlayState = 'VISIBLE'
+    if (!attachOverlayOnce(view, generation)) {
+      overlayState = 'CLOSING'
+      detachOverlayOnce('attach-failed')
+      overlayState = 'IDLE'
+      return makeResult(false, false, overlayState, { error: 'OVERLAY_ATTACH_FAILED' })
+    }
+    applyOverlayPresentation()
+    console.log(
+      `[automationOverlay] state=VISIBLE generation=${generation} owner=${overlayOwnerId} ` +
+        `active=${currentActiveChannel || '-'} children=${mainWinRef.contentView.children.length}`
+    )
+    return makeResult(true, true, overlayState)
+  } catch (e) {
+    if (generation !== overlayGeneration || overlayState !== 'PREPARING') {
+      return makeResult(false, false, overlayState, { ignored: true })
+    }
+    const error = (e as Error)?.message || String(e)
+    console.warn(`[automationOverlay] load failed generation=${generation}: ${error}`)
+    overlayState = 'CLOSING'
+    detachOverlayOnce('load-failed')
+    overlayState = 'IDLE'
+    return makeResult(false, false, overlayState, { error })
+  }
 }
 
 /**
  * 业务侧"流程结束/出错了，关蒙层"。view 不销毁，下次 showOverlay 复用。
  */
-export function hideOverlay(): void {
-  overlayWanted = false
-  applyOverlayVisibility()
-  console.log('[automationOverlay] wanted=false (hidden)')
+export function hideOverlay(payload: OverlayHidePayload = {}): OverlayResult {
+  const requestedOwner = payload.ownerId?.trim() || ''
+  if (requestedOwner && overlayOwnerId && requestedOwner !== overlayOwnerId) {
+    console.warn(
+      `[automationOverlay] ignored stale hide requestedOwner=${requestedOwner} currentOwner=${overlayOwnerId}`
+    )
+    return makeResult(true, overlayState === 'VISIBLE', overlayState, { ignored: true })
+  }
+  if (overlayState === 'IDLE' && !isOverlayViewAttached()) {
+    return makeResult(true, false, overlayState)
+  }
+
+  overlayGeneration += 1
+  overlayState = 'CLOSING'
+  const removed = detachOverlayOnce('task-ended')
+  overlayState = 'IDLE'
+  overlayOwnerId = ''
+  console.log(`[automationOverlay] state=IDLE action=hide success=${removed}`)
+  return makeResult(removed, false, overlayState, removed ? {} : { error: 'OVERLAY_DETACH_FAILED' })
 }
 
-/** 业务侧用：true 表示蒙层"想显示"（不代表当前一定 attach 在视图上） */
+/** 业务侧用：true 表示当前任务持有蒙层生命周期，但不代表当前页签可见。 */
 export function isOverlayVisible(): boolean {
-  return overlayWanted
+  return isOverlayTaskActive()
 }

@@ -223,7 +223,10 @@ import ChatCard from "src/components/common/ChatCard.vue";
 import { getCurrentConditionByChatId } from "src/api/chat/ChatApi";
 import { runBossRecommend, unlockRecommendTab } from "src/util/automation/bossRecommend";
 import { sealScoreBatch, waitForScoreBatchCompleted } from "src/util/scoringBatch";
-import { resolveScoreBatchSize } from "src/config/searchTaskConfig";
+import {
+  resolveAiRecruitScoreBatchSize,
+  resolveScoreBatchSize
+} from "src/config/searchTaskConfig";
 import {
   getRuntimeConfig,
   installRuntimeConfigConsole
@@ -232,6 +235,7 @@ import { buildSearchTaskChannels, pickBossFilters } from "src/util/searchTaskPay
 import {
   extractBossFilters,
   isBossJobOpen,
+  normalizeAiRecruitBossFilters,
   normalizeBossJobId
 } from "src/util/bossSearchFilters";
 import ClearChatConfirmModal from "src/components/clients/ClearChatConfirmModal.vue";
@@ -243,8 +247,46 @@ import {
   handleChannelLoginExpired
 } from "src/util/channelLoginGuard";
 import { ensureClientAuthority } from "src/util/checkClientAuthority";
+import { createAiRecruitManualSearchRequestId } from "src/util/aiRecruitManualSearch";
+import {
+  checkAiRecruitGreetingQuota,
+  prefilterAiRecruitCandidates,
+  precheckAiRecruitGreetingQuota,
+  reportAiRecruitCandidateAction
+} from "src/api/aiRecruit/SearchTaskApi";
+import { assertAiRecruitApiSuccess } from "src/util/aiRecruitApiError";
+import {
+  allocateAiRecruitPrefilterBatchNo,
+  isAiRecruitPrefilterBatchNoRetryableError,
+  readAiRecruitPrefilterBatchNo,
+  runAiRecruitPrefilterBatch,
+  writeAiRecruitPrefilterBatchNo
+} from "src/util/aiRecruitPrefilter";
+import {
+  AI_RECRUIT_SCORE_BATCH_ACTION,
+  decideAiRecruitScoreBatchAction
+} from "src/util/aiRecruitScoreBatchFlow";
+import {
+  buildAiRecruitSearchExecutionContext,
+  buildAiRecruitTaskLeaseContext,
+  mergeAiRecruitExecutionResult
+} from "src/util/aiRecruitTaskContext";
+import {
+  buildSearchGreetingActionPayload,
+  buildSearchGreetingQuotaPrecheckPayload,
+  shouldGreetSearchCandidate
+} from "src/util/aiRecruitCandidateAction";
+import { reportAiRecruitActionResultWithRetry } from "src/util/aiRecruitActionResultReport";
+import { runAiRecruitSearchGreetingLoop } from "src/util/aiRecruitSearchGreetingRunner";
+import { evaluateAiRecruitSearchExecution } from "src/util/aiRecruitTaskExecutionGuard";
 import RecommendList from "src/components/clients/RecommendList.vue";
 import { isHistoryTaskView } from "src/util/viewingTaskMeta";
+import {
+  maskLogIdentifier,
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
+import { isBossRecommendDetailOpenRetryableError } from "src/util/automation/bossRecommendDetailRecovery";
 const store = useStore();
 installRuntimeConfigConsole();
 
@@ -303,7 +345,7 @@ const currentViewingTaskId = computed(() => {
 // 历史任务结果是静态快照（无加载更多）→ 隐藏顶部搜索栏。
 // 注意：用 v-show 不用 v-if —— JobSearchFilter 必须保持挂载（jobSearchFilterRef 给任务创建链路用）。
 const showResultsSearchFilter = computed(
-  () => !isHistoryTaskView(store, currentViewingTaskId.value)
+  () => !embeddedMode.value && !isHistoryTaskView(store, currentViewingTaskId.value)
 );
 
 /**
@@ -603,7 +645,7 @@ watch(
     }
 
     console.log(
-      `[任务流程] [IndexPage] chatId 切到 ${newChatId}，结果页无隔离数据，自动重载 taskId=${savedTaskId}`
+      `[任务流程] [IndexPage] chatId 切到 ${maskLogIdentifier(newChatId)}，结果页无隔离数据，自动重载 taskId=${maskLogIdentifier(savedTaskId)}`
     );
     // 复用 handleViewResults 的加载逻辑：从 API 拉结果并写进按 taskId 隔离的 bucket，
     // 切职位互不影响。source=task_completion_card 让它走完整数据加载 + 记 viewingTaskId。
@@ -1080,10 +1122,10 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
   let phase = "open-detail";
   let detailTabId = tabId;
   console.info("[任务流程] [IndexPage] 候选人简历采集开始", {
-    localId,
-    geekId,
+    localId: maskLogIdentifier(localId),
+    geekId: maskLogIdentifier(geekId),
     tabId,
-    name: displayName
+    candidateName: maskLogIdentifier(displayName, 1, 1)
   });
   try {
     const {
@@ -1093,16 +1135,49 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
     let screenshot = null;
     let lastCaptureError = null;
 
-    // 详情滚动器条件等待或验证失败时，关闭当前详情并只重开一次。
+    // 详情打开、滚动器条件等待或截图验证出现可恢复失败时，只重开一次。
     for (let detailAttempt = 0; detailAttempt < 2; detailAttempt++) {
       checkStopped();
       phase = "open-detail";
       const openStartedAt = Date.now();
-      const opened = await collectMod.openBossRecommendDetail(tabId, geek);
+      let opened = null;
+      try {
+        opened = await collectMod.openBossRecommendDetail(tabId, geek);
+      } catch (error) {
+        const retryable = isBossRecommendDetailOpenRetryableError(error);
+        console.warn("[任务流程] [IndexPage] 推荐详情打开失败", {
+          localId: maskLogIdentifier(localId),
+          geekId: maskLogIdentifier(geekId),
+          detailTabId,
+          detailAttempt: detailAttempt + 1,
+          retryable,
+          code: error?.code,
+          error: summarizeErrorForLog(error),
+          openMs: Date.now() - openStartedAt
+        });
+        if (detailAttempt >= 1 || !retryable) throw error;
+
+        try {
+          await collectMod.closeBossRecommendDetail(detailTabId);
+        } catch (closeError) {
+          console.warn(
+            "[任务流程] [IndexPage] 详情打开重试前关闭失败，将由打开流程再次清理",
+            {
+              localId: maskLogIdentifier(localId),
+              geekId: maskLogIdentifier(geekId),
+              detailTabId,
+              error: summarizeErrorForLog(closeError)
+            }
+          );
+        }
+        detailTabId = tabId;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
       detailTabId = opened?.detailTabId || tabId;
       console.log("[任务流程] [IndexPage] 推荐详情已打开，准备截图", {
-        localId,
-        geekId,
+        localId: maskLogIdentifier(localId),
+        geekId: maskLogIdentifier(geekId),
         tabId,
         detailTabId,
         detailAttempt: detailAttempt + 1,
@@ -1117,8 +1192,8 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
         screenshot = await captureBossResumeLongScreenshot(detailTabId, { shouldAbort });
         const captureMs = Date.now() - captureStartedAt;
         console.log("[任务流程] [IndexPage] 详情长图完成", {
-          localId,
-          geekId,
+          localId: maskLogIdentifier(localId),
+          geekId: maskLogIdentifier(geekId),
           detailTabId,
           detailAttempt: detailAttempt + 1,
           width: screenshot.width,
@@ -1136,14 +1211,13 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
         lastCaptureError = error;
         const retryable = isBossResumeScrollerRetryableError(error);
         console.warn("[任务流程] [IndexPage] 详情截图失败", {
-          localId,
-          geekId,
+          localId: maskLogIdentifier(localId),
+          geekId: maskLogIdentifier(geekId),
           detailTabId,
           detailAttempt: detailAttempt + 1,
           retryable,
           code: error?.code,
-          message: error?.message || String(error),
-          details: error?.details
+          error: summarizeErrorForLog(error)
         });
         if (detailAttempt >= 1 || !retryable) throw error;
 
@@ -1151,19 +1225,19 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
         try {
           await collectMod.closeBossRecommendDetail(detailTabId);
           console.warn("[任务流程] [IndexPage] 详情不稳定或滚动器验证失败，已关闭详情准备重开", {
-            localId,
-            geekId,
+            localId: maskLogIdentifier(localId),
+            geekId: maskLogIdentifier(geekId),
             detailTabId,
             code: error?.code,
             closeMs: Date.now() - closeStartedAt
           });
         } catch (closeError) {
           console.warn("[任务流程] [IndexPage] 重试前关闭详情失败，将由打开流程再次清理", {
-            localId,
-            geekId,
+            localId: maskLogIdentifier(localId),
+            geekId: maskLogIdentifier(geekId),
             detailTabId,
             closeMs: Date.now() - closeStartedAt,
-            message: closeError?.message || String(closeError)
+            error: summarizeErrorForLog(closeError)
           });
         }
         detailTabId = tabId;
@@ -1180,8 +1254,8 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
     checkStopped();
     const uploadStartedAt = Date.now();
     console.log(
-      "[任务流程]", `[IndexPage] resume/upload >>> name=${fileName} bytes=${arrayBuffer.byteLength}` +
-        ` localId=${localId} mime=image/png`
+      "[任务流程]", `[IndexPage] resume/upload >>> bytes=${arrayBuffer.byteLength}` +
+        ` localId=${maskLogIdentifier(localId)} mime=image/png`
     );
     const uploadRes = await ihrBridge.uploadFile({
       arrayBuffer,
@@ -1191,7 +1265,7 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
     const uploadCost = Date.now() - uploadStartedAt;
     if (!uploadRes?.success) {
       console.warn(
-        "[任务流程]", `[IndexPage] resume/upload !!! failed ${uploadCost}ms localId=${localId} name=${fileName}` +
+        "[任务流程]", `[IndexPage] resume/upload !!! failed ${uploadCost}ms localId=${maskLogIdentifier(localId)}` +
           ` success=${uploadRes?.success} code=${uploadRes?.code} message=${
             uploadRes?.message ?? "-"
           }`
@@ -1204,19 +1278,18 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
         : uploadRes.data?.fileId || uploadRes.data?.id || "";
     if (!fileId) {
       console.warn(
-        `[任务流程] [IndexPage] resume/upload !!! 响应缺少 fileId ${uploadCost}ms localId=${localId} data=`,
-        uploadRes.data
+        `[任务流程] [IndexPage] resume/upload !!! 响应缺少 fileId ${uploadCost}ms localId=${maskLogIdentifier(localId)}`
       );
       throw new Error("截图上传后未返回 fileId");
     }
     console.log(
-      "[任务流程]", `[IndexPage] resume/upload <<< ok ${uploadCost}ms localId=${localId} fileId=${fileId}` +
+      "[任务流程]", `[IndexPage] resume/upload <<< ok ${uploadCost}ms localId=${maskLogIdentifier(localId)} fileId=${maskLogIdentifier(fileId)}` +
         ` screenshot=${screenshot.width}x${screenshot.height}`
     );
     console.info("[任务流程] [IndexPage] 候选人简历采集完成 ✓", {
-      localId,
-      geekId,
-      fileId,
+      localId: maskLogIdentifier(localId),
+      geekId: maskLogIdentifier(geekId),
+      fileId: maskLogIdentifier(fileId),
       totalMs: Date.now() - workflowStartedAt
     });
 
@@ -1236,13 +1309,12 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
     };
   } catch (error) {
     console.warn("[任务流程] [IndexPage] 候选人简历采集失败", {
-      localId,
-      geekId,
+      localId: maskLogIdentifier(localId),
+      geekId: maskLogIdentifier(geekId),
       tabId,
       phase,
       elapsedMs: Date.now() - workflowStartedAt,
-      code: error?.code,
-      message: error?.message || String(error)
+      error: summarizeErrorForLog(error)
     });
     throw error;
   } finally {
@@ -1250,25 +1322,114 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
     try {
       await collectMod.closeBossRecommendDetail(detailTabId);
       console.log("[任务流程] [IndexPage] 推荐详情已关闭", {
-        localId,
-        geekId,
+        localId: maskLogIdentifier(localId),
+        geekId: maskLogIdentifier(geekId),
         detailTabId,
         closeMs: Date.now() - closeStartedAt
       });
     } catch (e) {
       console.warn("[任务流程] [IndexPage] 关闭推荐详情失败（忽略）:", {
-        localId,
-        geekId,
+        localId: maskLogIdentifier(localId),
+        geekId: maskLogIdentifier(geekId),
         closeMs: Date.now() - closeStartedAt,
-        message: e?.message || String(e)
+        error: summarizeErrorForLog(e)
       });
     }
   }
 }
 
+async function reportGreetingActionResult({
+  task,
+  channel,
+  executionContext,
+  candidate,
+  status,
+  error = null
+}) {
+  const mergedTask = {
+    ...task,
+    clientSessionId:
+      executionContext?.clientSessionId ||
+      store.state.AiRecruitClient?.clientSessionId ||
+      null,
+    sessionEpoch:
+      executionContext?.sessionEpoch ||
+      Number(store.state.AiRecruitClient?.sessionEpoch) ||
+      0,
+    taskLeaseEpoch:
+      executionContext?.taskLeaseEpoch ||
+      Number(task?.taskLeaseEpoch) ||
+      0
+  };
+  const payload = buildSearchGreetingActionPayload({
+    task: mergedTask,
+    channel,
+    candidate,
+    status,
+    error,
+    occurredAt: new Date().toISOString()
+  });
+  return reportAiRecruitActionResultWithRetry({
+    payload,
+    submit: reportAiRecruitCandidateAction
+  });
+}
+
+async function checkGreetingQuotaForCandidate({
+  task,
+  channel,
+  executionContext,
+  candidate
+}) {
+  const mergedTask = {
+    ...task,
+    clientSessionId:
+      executionContext?.clientSessionId ||
+      store.state.AiRecruitClient?.clientSessionId ||
+      null,
+    sessionEpoch:
+      executionContext?.sessionEpoch ||
+      Number(store.state.AiRecruitClient?.sessionEpoch) ||
+      0,
+    taskLeaseEpoch:
+      executionContext?.taskLeaseEpoch ||
+      Number(task?.taskLeaseEpoch) ||
+      0
+  };
+  const payload = buildSearchGreetingActionPayload({
+    task: mergedTask,
+    channel,
+    candidate,
+    status: "SUCCESS",
+    occurredAt: new Date().toISOString()
+  });
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await checkAiRecruitGreetingQuota(payload);
+      return assertAiRecruitApiSuccess(response, {
+        fallbackCode: "GREETING_QUOTA_CHECK_FAILED",
+        fallbackMessage: "服务端额度校验失败"
+      });
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  }
+  throw lastError || new Error("服务端额度校验失败");
+}
+
 async function doFetchRecommend(args) {
   const jobId = normalizeBossJobId(args?.encryptJobId);
-  if (!jobId) return;
+  if (!jobId) {
+    return {
+      status: "FAILED",
+      code: "RECOMMEND_JOB_ID_MISSING",
+      message: "推荐任务缺少有效的 BOSS 职位 ID"
+    };
+  }
 
   // 拿当前 task 的 taskId，用于驱动 recommendClientPhase（让 TaskStatusCard 推荐卡的
   // 步骤推进跟前端实际进度对齐，不被后端 SSE 的 channel.taskChannelStatus 误推到 RUNNING）。
@@ -1279,6 +1440,9 @@ async function doFetchRecommend(args) {
   const _taskIdForPhase = _taskForPhase?.taskId || "";
   // 跨批次累计展示的候选人（推荐 tab 不会因为进入下一批而只剩当前批）
   const cumulativeGeeks = [];
+  const greetingQuotaPrecheckSnapshots = new Map();
+  let hardFailed = false;
+  let hardFailure = null;
 
   // ★ 若本任务的 RECOMMEND/BOSS 渠道已终态（COMPLETED/FAILED/SKIPPED），说明推荐这一路本轮
   //   不需要再跑：不 execute、不开 tab、不 finish，直接返回。
@@ -1297,7 +1461,7 @@ async function doFetchRecommend(args) {
       console.log(
         `[任务流程] [IndexPage] doFetchRecommend: RECOMMEND/BOSS 已终态 ${recChannel.taskChannelStatus}，跳过整个推荐流程（不 execute/不开 tab/不 finish）`
       );
-      return;
+      return { status: "SKIPPED", message: "推荐渠道已终态" };
     }
   }
 
@@ -1382,18 +1546,150 @@ async function doFetchRecommend(args) {
     if (recCh?.taskChannelId) {
       try {
         const { postExecuteChannel } = await import("src/api/searchTaskApi");
-        await postExecuteChannel(recCh.taskChannelId);
+        const currentTask =
+          store.state.SearchTasks?.tasksById?.[_taskForPhase.taskId] || _taskForPhase;
+        const requestLeaseContext = buildAiRecruitTaskLeaseContext(
+          currentTask,
+          store.state.AiRecruitClient || {}
+        );
+        const response = await postExecuteChannel(recCh.taskChannelId, {
+          clientSessionId: requestLeaseContext.clientSessionId,
+          sessionEpoch: requestLeaseContext.sessionEpoch
+        });
+        const executionData = assertAiRecruitApiSuccess(response, {
+          fallbackCode: "RECOMMEND_TASK_EXECUTE_FAILED",
+          fallbackMessage: "推荐任务启动失败"
+        });
+        const mergedExecution = mergeAiRecruitExecutionResult(
+          currentTask,
+          recCh,
+          executionData,
+          store.state.AiRecruitClient || {}
+        );
+        const taskWithLease = mergedExecution.task;
+        store.commit("SearchTasks/patchTask", {
+          taskId: _taskForPhase.taskId,
+          patch: {
+            aiRecruit: taskWithLease.aiRecruit,
+            configSnapshotJson: taskWithLease.configSnapshotJson,
+            clientSessionId: taskWithLease.clientSessionId,
+            sessionEpoch: taskWithLease.sessionEpoch,
+            taskLeaseEpoch: taskWithLease.taskLeaseEpoch,
+            leaseExpiresAt: taskWithLease.leaseExpiresAt
+          }
+        });
+        if (mergedExecution.channel.executionSnapshotJson) {
+          store.commit("SearchTasks/patchChannel", {
+            taskId: _taskForPhase.taskId,
+            taskChannelId: recCh.taskChannelId,
+            patch: {
+              executionSnapshotJson:
+                mergedExecution.channel.executionSnapshotJson
+            }
+          });
+        }
+        if (taskWithLease.taskLeaseEpoch > 0) {
+          store.commit("setAiRecruitTaskLease", {
+            taskId: _taskForPhase.taskId,
+            taskLeaseEpoch: taskWithLease.taskLeaseEpoch,
+            taskLeaseState: "ACTIVE",
+            leaseExpiresAt: taskWithLease.leaseExpiresAt || null
+          });
+        }
         console.log(
-          `[任务流程] [IndexPage] postExecuteChannel ok RECOMMEND/BOSS taskChannelId=${recCh.taskChannelId}`
+          `[任务流程] [IndexPage] postExecuteChannel ok RECOMMEND/BOSS taskChannelId=${maskLogIdentifier(recCh.taskChannelId)} leaseEpoch=${taskWithLease.taskLeaseEpoch}`
         );
         // execute 后刷新一次后端队列，让排队/等待信息及时更新
         store.dispatch("SearchTasks/fetchTaskQueue").catch(() => {});
+
+        const precheckExecutionContext = {
+          ...(args?.executionContext || {}),
+          ...buildAiRecruitSearchExecutionContext(
+            taskWithLease || {},
+            mergedExecution.channel || recCh || {},
+            store.state.AiRecruitClient || {}
+          )
+        };
+        if (
+          precheckExecutionContext.aiRecruit === true &&
+          precheckExecutionContext.filterMode !== "FILTER_ONLY"
+        ) {
+          let quota = null;
+          try {
+            const quotaResponse = await precheckAiRecruitGreetingQuota(
+              buildSearchGreetingQuotaPrecheckPayload({
+                task: taskWithLease,
+                channel: mergedExecution.channel || recCh
+              })
+            );
+            quota = assertAiRecruitApiSuccess(quotaResponse, {
+              fallbackCode: "GREETING_QUOTA_PRECHECK_FAILED",
+              fallbackMessage: "启动前沟通额度检查失败"
+            });
+          } catch (error) {
+            const outcome = {
+              code: error?.code || "GREETING_QUOTA_PRECHECK_FAILED",
+              message: error?.message || "启动前沟通额度检查失败，任务未启动"
+            };
+            store.commit("SearchTasks/setRecommendClientOutcome", {
+              taskId: _taskIdForPhase,
+              outcome
+            });
+            setPhase("FAILED");
+            notify.warning(outcome.message);
+            console.warn("[任务流程] [IndexPage] 启动前沟通额度检查失败，未打开 BOSS", {
+              taskId: maskLogIdentifier(_taskIdForPhase),
+              taskChannelId: maskLogIdentifier(recCh.taskChannelId),
+              error: summarizeErrorForLog(error)
+            });
+            return { status: "FAILED", ...outcome };
+          }
+
+          if (quota?.allowed !== true) {
+            const outcome = {
+              code: quota?.reasonCode || "AI_COMMUNICATION_LIMIT_REACHED",
+              message:
+                quota?.reasonMessage ||
+                "当前职位的沟通额度不可用，任务未启动"
+            };
+            store.commit("SearchTasks/setRecommendClientOutcome", {
+              taskId: _taskIdForPhase,
+              outcome
+            });
+            setPhase("FAILED");
+            notify.warning(outcome.message);
+            console.warn("[任务流程] [IndexPage] 启动前沟通额度不足，未打开 BOSS", {
+              taskId: maskLogIdentifier(_taskIdForPhase),
+              taskChannelId: maskLogIdentifier(recCh.taskChannelId),
+              reasonCode: outcome.code,
+              effectiveRemainingCount: quota?.effectiveRemainingCount
+            });
+            return { status: "FAILED", ...outcome };
+          }
+
+          greetingQuotaPrecheckSnapshots.set(String(recCh.taskChannelId), quota);
+          console.log("[任务流程] [IndexPage] 启动前沟通额度检查通过", {
+            taskChannelId: maskLogIdentifier(recCh.taskChannelId),
+            aiUsedCount: quota?.aiUsedCount,
+            effectiveRemainingCount: quota?.effectiveRemainingCount
+          });
+        }
       } catch (e) {
         console.warn(
-          `[任务流程] [IndexPage] postExecuteChannel RECOMMEND/BOSS failed taskChannelId=${recCh.taskChannelId}:`,
-          e?.message || e
+          `[任务流程] [IndexPage] postExecuteChannel RECOMMEND/BOSS failed taskChannelId=${maskLogIdentifier(recCh.taskChannelId)}:`,
+          summarizeErrorForLog(e)
         );
-        // execute 失败不阻塞推荐流程（业务侧 /results 仍然会落库，后端能补救）
+        hardFailed = true;
+        hardFailure = {
+          code: e?.code || "RECOMMEND_TASK_EXECUTE_FAILED",
+          message: e?.message || "推荐任务启动失败"
+        };
+        store.commit("SearchTasks/setRecommendClientOutcome", {
+          taskId: _taskIdForPhase,
+          outcome: hardFailure
+        });
+        setPhase("FAILED");
+        return { status: "FAILED", ...hardFailure };
       }
     }
   }
@@ -1404,7 +1700,12 @@ async function doFetchRecommend(args) {
   store.commit("SearchTasks/setBossRecommendRpaActive", true);
   store.commit("setCurrentRecommendJobId", jobId);
   store.commit("setBossRecommendFetching", { jobId, fetching: true });
-  console.log("[任务流程] [IndexPage] runBossRecommend", args);
+  console.log("[任务流程] [IndexPage] runBossRecommend", {
+    keys: Object.keys(args || {}),
+    jobId: maskLogIdentifier(args?.jobId || args?.encryptJobId),
+    hasProfile: !!args?.profile,
+    hasFilters: !!args?.bossFilters
+  });
 
   // 蒙层：BOSS 推荐任务期间**只锁 BOSS 站 tab**，提示"客户端执行中，请勿同步操作"。
   // 蒙层是主进程 WebContentsView，盖在 BOSS view 之上；用户切回主页 / 智联等其它 tab 不受影响。
@@ -1430,7 +1731,10 @@ async function doFetchRecommend(args) {
   //   SCORING / DONE = AI 评分 / 全部完成
   function onProgress(stage, payload) {
     if (stage === "opened") {
-      console.log("[任务流程] [IndexPage] BOSS 推荐 tab 已打开:", payload?.url);
+      console.log(
+        "[任务流程] [IndexPage] BOSS 推荐 tab 已打开:",
+        sanitizeLogUrl(payload?.url)
+      );
     } else if (stage === "dwell") {
       // 旧被动路径（autoSelectJob=false）：没有 select，直接被动等响应
       // 这里 emit FETCHING 是合理的（已经在等数据了）
@@ -1451,7 +1755,11 @@ async function doFetchRecommend(args) {
           `timeout=${payload?.timeoutMs}ms stable=${payload?.stableMs}ms`
       );
     } else if (stage === "select.selectingItem") {
-      console.log(`[任务流程] [IndexPage] CDP click 选中目标职位 ${payload?.selector}`);
+      console.log(
+        `[任务流程] [IndexPage] CDP click 选中目标职位 selector=${maskLogIdentifier(
+          payload?.selector
+        )}`
+      );
     } else if (stage === "select.done") {
       // select 完成（li 已 click 或 alreadySelected）但还没进 analyzing → 仍 SELECTING
       // 由 bossRecommend.js 下一行立刻 emit 'analyzing' 切到 SELECTED，避免闪烁
@@ -1466,7 +1774,9 @@ async function doFetchRecommend(args) {
       console.log("[任务流程] [IndexPage] 开始抓取 BOSS 推荐候选人列表（等响应）");
       setPhase("FETCHING");
     } else if (stage === "verified") {
-      console.log("[任务流程] [IndexPage] BOSS 推荐 verify 通过:", payload);
+      console.log("[任务流程] [IndexPage] BOSS 推荐 verify 通过", {
+        keys: Object.keys(payload || {})
+      });
     } else if (stage === "firstPage" && payload?.geekList?.length > 0) {
       setPhase("FETCHED");
       // 先把首屏数据落进 store，让推荐 tab 立刻显示
@@ -1497,11 +1807,15 @@ async function doFetchRecommend(args) {
       setPhase("FETCHING");
       console.log(
         "[任务流程]", `[IndexPage] 正在收藏候选人 ${Number(payload?.index) + 1}/${payload?.total} ` +
-          `geekId=${payload?.geekId || ""}`
+          `geekId=${maskLogIdentifier(payload?.geekId)}`
       );
     } else if (stage === "collected") {
       setPhase("FETCHED");
-      console.log("[任务流程] [IndexPage] BOSS 推荐候选人收藏完成:", payload);
+      console.log("[任务流程] [IndexPage] BOSS 推荐候选人收藏完成", {
+        index: payload?.index,
+        total: payload?.total,
+        geekId: maskLogIdentifier(payload?.geekId)
+      });
     }
   }
 
@@ -1540,7 +1854,6 @@ async function doFetchRecommend(args) {
   const cid = args?.chatId || store.getters.getLatestChatId;
   // 画像评分批次：每批人数取用户目标与实际批次上限的较小值。
   const targetCount = Math.max(0, Number(args?.targetCount) || 0);
-  const batchSize = resolveScoreBatchSize(targetCount);
   const MAX_SCORE_BATCHES = 50;
 
   const cumulativeBlindIds = new Set();
@@ -1557,11 +1870,124 @@ async function doFetchRecommend(args) {
   // 同一个 geek 可能对应多个 ID 口径，记录 geek → 其 uniqSign，收藏后一并标记。
   const uniqSignsByGeekKey = new Map();
   let scoreBatchNo = 1;
+  let pendingPrefilteredGeeks = [];
+  const prefilterBatchNoByChannel = new Map();
+  const prefilterBatchNoSyncedChannels = new Set();
+  const prefilterBatchNoStorage =
+    typeof window !== "undefined" ? window.localStorage : null;
+  const parseScanCursor = (value) => {
+    try {
+      return typeof value === "string"
+        ? JSON.parse(value)
+        : value && typeof value === "object" && !Array.isArray(value)
+        ? value
+        : {};
+    } catch (_error) {
+      return {};
+    }
+  };
+  const rememberPrefilterBatchNo = ({
+    taskId,
+    taskChannelId,
+    batchNo,
+    scanCursor = {}
+  }) => {
+    const channelKey = String(taskChannelId || "BOSS");
+    prefilterBatchNoByChannel.set(channelKey, batchNo);
+    writeAiRecruitPrefilterBatchNo(
+      prefilterBatchNoStorage,
+      taskChannelId,
+      batchNo
+    );
+    store.commit("SearchTasks/patchChannel", {
+      taskId,
+      taskChannelId,
+      patch: {
+        scanCursorJson: JSON.stringify({
+          ...scanCursor,
+          lastPrefilterBatchNo: batchNo
+        })
+      }
+    });
+  };
+  const syncPrefilterBatchNoFromServer = async ({
+    taskId,
+    taskChannelId,
+    force = false
+  }) => {
+    const channelKey = String(taskChannelId || "BOSS");
+    if (!taskId || !taskChannelId) return null;
+    if (!force && prefilterBatchNoSyncedChannels.has(channelKey)) return null;
+    try {
+      const { getCurrentSearchTask } = await import("src/api/searchTaskApi");
+      const response = await getCurrentSearchTask();
+      const currentTask = assertAiRecruitApiSuccess(response, {
+        fallbackCode: "PREFILTER_CURRENT_TASK_READ_FAILED",
+        fallbackMessage: "读取当前搜索任务失败"
+      });
+      if (String(currentTask?.taskId || "") !== String(taskId)) return null;
+      const currentChannel = (currentTask?.channels || []).find(
+        (channel) => String(channel?.taskChannelId || "") === String(taskChannelId)
+      );
+      if (!currentChannel) return null;
+      const currentCursor = parseScanCursor(currentChannel.scanCursorJson);
+      const serverBatchNo =
+        Number(currentChannel.lastPrefilterBatchNo) ||
+        Number(currentCursor.lastPrefilterBatchNo) ||
+        0;
+      if (serverBatchNo > 0) {
+        const runtimeBatchNo = Number(prefilterBatchNoByChannel.get(channelKey)) || 0;
+        const persistedBatchNo = readAiRecruitPrefilterBatchNo(
+          prefilterBatchNoStorage,
+          taskChannelId
+        );
+        const mergedBatchNo = Math.max(
+          runtimeBatchNo,
+          persistedBatchNo,
+          serverBatchNo
+        );
+        prefilterBatchNoByChannel.set(
+          channelKey,
+          mergedBatchNo
+        );
+        writeAiRecruitPrefilterBatchNo(
+          prefilterBatchNoStorage,
+          taskChannelId,
+          mergedBatchNo
+        );
+        store.commit("SearchTasks/patchChannel", {
+          taskId,
+          taskChannelId,
+          patch: { scanCursorJson: JSON.stringify(currentCursor) }
+        });
+      }
+      prefilterBatchNoSyncedChannels.add(channelKey);
+      console.log("[任务流程] [IndexPage] 预筛批次号已同步后端游标", {
+        taskId: maskLogIdentifier(taskId),
+        taskChannelId: maskLogIdentifier(taskChannelId),
+        serverBatchNo
+      });
+      return serverBatchNo > 0 ? { lastPrefilterBatchNo: serverBatchNo } : null;
+    } catch (error) {
+      console.warn("[任务流程] [IndexPage] 预筛批次号同步失败，使用本地持久化兜底", {
+        taskId: maskLogIdentifier(taskId),
+        taskChannelId: maskLogIdentifier(taskChannelId),
+        error: summarizeErrorForLog(error)
+      });
+      return null;
+    }
+  };
   let processedBatchCount = 0;
-  let hardFailed = false;
   let entitlementNotified = false;
   let recommendTabId = null;
   let pendingRecommendGeeks = [];
+  const aiUsedByTaskChannel = new Map();
+  const effectiveRemainingByTaskChannel = new Map();
+  const optionalNumber = (value) => {
+    if (value === "" || value === null || value === undefined) return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  };
 
   /** 本任务是否已被用户主动停止（停止后不再抓下一批 / 不再封批） */
   const isUserStopped = () =>
@@ -1570,8 +1996,181 @@ async function doFetchRecommend(args) {
         store.state?.SearchTasks?.userStoppedTaskIds?.[String(_taskIdForPhase)] === true
     );
 
+  const getGreetingUsage = (taskChannelId, context) => {
+    const key = String(taskChannelId || recommendTaskChannelId || "BOSS");
+    if (!aiUsedByTaskChannel.has(key)) {
+      aiUsedByTaskChannel.set(key, Number(context?.aiUsedCount) || 0);
+    }
+    if (!effectiveRemainingByTaskChannel.has(key)) {
+      const explicit = optionalNumber(context?.effectiveRemainingCount);
+      const allocated = optionalNumber(context?.allocatedLimit);
+      const used = Number(aiUsedByTaskChannel.get(key)) || 0;
+      const accountRemaining = optionalNumber(context?.accountRemainingCount);
+      const jobRemaining = allocated === null ? null : Math.max(allocated - used, 0);
+      const initial = explicit !== null
+        ? explicit
+        : jobRemaining === null
+        ? accountRemaining
+        : accountRemaining !== null
+        ? Math.min(jobRemaining, accountRemaining)
+        : jobRemaining;
+      effectiveRemainingByTaskChannel.set(key, initial);
+    }
+    return {
+      key,
+      used: Number(aiUsedByTaskChannel.get(key)) || 0,
+      remaining: effectiveRemainingByTaskChannel.get(key)
+    };
+  };
+
+  const applyGreetingUsageSuccess = (taskChannelId, context) => {
+    const usage = getGreetingUsage(taskChannelId, context);
+    const nextUsed = usage.used + 1;
+    aiUsedByTaskChannel.set(usage.key, nextUsed);
+    const allocated = optionalNumber(context?.allocatedLimit);
+    const accountRemaining = optionalNumber(context?.accountRemainingCount);
+    const jobRemaining =
+      allocated === null ? null : Math.max(allocated - nextUsed, 0);
+    const previousRemaining = optionalNumber(usage.remaining);
+    const nextRemaining =
+      previousRemaining !== null
+        ? Math.max(previousRemaining - 1, 0)
+        : jobRemaining === null
+        ? null
+        : accountRemaining !== null
+        ? Math.min(jobRemaining, Math.max(accountRemaining - 1, 0))
+        : jobRemaining;
+    effectiveRemainingByTaskChannel.set(usage.key, nextRemaining);
+    return { used: nextUsed, remaining: nextRemaining };
+  };
+
+  const applyGreetingQuotaSnapshot = (taskChannelId, context, quota) => {
+    const usage = getGreetingUsage(taskChannelId, context);
+    const used = optionalNumber(quota?.aiUsedCount);
+    const remaining = optionalNumber(quota?.effectiveRemainingCount);
+    if (used !== null) {
+      aiUsedByTaskChannel.set(usage.key, used);
+    }
+    if (remaining !== null) {
+      effectiveRemainingByTaskChannel.set(usage.key, remaining);
+    }
+    return {
+      used: used === null ? usage.used : used,
+      remaining: remaining === null ? usage.remaining : remaining
+    };
+  };
+
+  for (const [taskChannelId, quota] of greetingQuotaPrecheckSnapshots) {
+    applyGreetingQuotaSnapshot(taskChannelId, null, quota);
+  }
+
+  const evaluateExecutionGuard = ({
+    task = _taskForPhase,
+    channel = recommendTaskChannel,
+    context = null,
+    enforceExecutionWindow = true
+  } = {}) => {
+    const executionContext =
+      context ||
+      buildAiRecruitSearchExecutionContext(
+        task || {},
+        channel || {},
+        store.state.AiRecruitClient || {}
+      );
+    const usage = executionContext
+      ? getGreetingUsage(channel?.taskChannelId, executionContext)
+      : { remaining: null };
+    return evaluateAiRecruitSearchExecution({
+      task,
+      client: store.state.AiRecruitClient,
+      channelLoginState:
+        store.state.AiRecruitClient?.channelLoginState ||
+        (store.getters.getChannelConf?.BOSS?.login === false
+          ? "NOT_LOGGED_IN"
+          : "UNKNOWN"),
+      effectiveRemainingCount: usage.remaining,
+      filterMode: executionContext.filterMode,
+      enforceExecutionWindow
+    });
+  };
+
+  const recordRecommendStop = (guard, stage) => {
+    if (!guard || guard.canContinue) return false;
+    hardFailed = true;
+    store.commit("SearchTasks/setRecommendClientOutcome", {
+      taskId: _taskIdForPhase,
+      outcome: {
+        code: guard.code,
+        message: guard.message
+      }
+    });
+    console.warn("[任务流程] [IndexPage] 推荐任务停止", {
+      stage,
+      code: guard.code,
+      message: guard.message
+    });
+    if (guard.code === "BOSS_CHANNEL_LOGGED_OUT") {
+      notify.warning("BOSS 账号已退出，相关任务已停止。请重新登录后恢复。");
+    } else if (guard.code === "AI_COMMUNICATION_LIMIT_REACHED") {
+      notify.warning("当前职位的 AI 沟通上限已用尽，任务已停止并继续下一职位。");
+    } else if (guard.code === "OUTSIDE_EXECUTION_WINDOW") {
+      notify.warning("当前已不在 08:00-24:00 执行时段，任务已停止。");
+    } else {
+      notify.warning(guard.message);
+    }
+    return true;
+  };
+
   try {
     while (scoreBatchNo <= MAX_SCORE_BATCHES) {
+      const latestTaskForBatch = cid
+        ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
+        : null;
+      const batchTask = latestTaskForBatch || _taskForPhase;
+      const batchChannel =
+        batchTask?.channels?.find(
+          (channel) =>
+            channel.businessChannel === "RECOMMEND" &&
+            channel.channelSubType === "BOSS"
+        ) || recommendTaskChannel;
+      const batchExecutionContext = {
+        ...(args?.executionContext || {}),
+        ...buildAiRecruitSearchExecutionContext(
+          batchTask || {},
+          batchChannel || {},
+          store.state.AiRecruitClient || {}
+        )
+      };
+      const batchUsage = batchExecutionContext.aiRecruit
+        ? getGreetingUsage(batchChannel?.taskChannelId, batchExecutionContext)
+        : { remaining: null };
+      const batchSize = batchExecutionContext.aiRecruit
+        ? resolveAiRecruitScoreBatchSize({
+            filterMode: batchExecutionContext.filterMode,
+            expectedResumeCount: batchExecutionContext.expectedResumeCount,
+            effectiveRemainingCount: batchUsage.remaining
+          })
+        : resolveScoreBatchSize(targetCount);
+      const batchGuard = evaluateExecutionGuard({
+        task: batchTask,
+        channel: batchChannel,
+        context: batchExecutionContext,
+        enforceExecutionWindow: true
+      });
+      if (recordRecommendStop(batchGuard, `batch-${scoreBatchNo}-start`)) {
+        break;
+      }
+      if (batchExecutionContext.aiRecruit && batchSize <= 0) {
+        recordRecommendStop(
+          {
+            canContinue: false,
+            code: "GREETING_QUOTA_UNAVAILABLE",
+            message: "无法确认当前职位的剩余沟通额度，下一批任务未启动"
+          },
+          `batch-${scoreBatchNo}-quota`
+        );
+        break;
+      }
       if (isUserStopped()) {
         console.log(
           `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 任务已被用户停止，结束抓取（不封批/不等待评分）`
@@ -1589,7 +2188,10 @@ async function doFetchRecommend(args) {
         `[任务流程] [IndexPage] 运行时配置 includeViewedCandidates=${includeViewedCandidates} ` +
           `(${includeViewedCandidates ? "包含已读候选人" : "跳过已读候选人"})`
       );
-      console.log("[任务流程] [IndexPage] 推荐任务 BOSS 筛选条件:", args?.bossFilters || null);
+      console.log("[任务流程] [IndexPage] 推荐任务 BOSS 筛选条件:", {
+        enabled: !!args?.bossFilters,
+        keys: Object.keys(args?.bossFilters || {})
+      });
       store.commit("setCurrentRecommendJobId", jobId);
       store.commit("setBossRecommendFetching", { jobId, fetching: true });
       setPhase("FETCHING");
@@ -1604,6 +2206,7 @@ async function doFetchRecommend(args) {
           // 运行时配置控制是否跳过 BOSS“已查看”候选人；已入库去重始终保留。
           includeViewedCandidates,
           bossFilters: args?.bossFilters || null,
+          aiRecruit: args?.aiRecruit === true,
           humanizeOpts: args?.humanizeOpts || {},
           onProgress,
           recommendTaskChannelId: recommendTaskChannelId || null,
@@ -1648,17 +2251,29 @@ async function doFetchRecommend(args) {
           const taskForStop = cidForStop
             ? store.getters["SearchTasks/getLatestTaskByChat"](cidForStop)
             : null;
-          const recommendChannel = taskForStop?.channels?.find(
-            (c) => c.businessChannel === "RECOMMEND"
-          );
-          handleChannelLoginExpired(store, {
-            channelKey: "BOSS",
-            chatId: cidForStop,
-            taskChannelId: recommendChannel?.taskChannelId,
-            errorMessage: res?.message || "BOSS 推荐接口返回登录失效"
-          }).catch((e) =>
-            console.warn("[任务流程] [IndexPage] handleChannelLoginExpired error:", e?.message || e)
-          );
+          const aiRecruitTask =
+            taskForStop?.taskKind === "SEARCH" && !!taskForStop?.dayPlanId;
+          if (aiRecruitTask) {
+            store.commit("SearchTasks/setRecommendClientOutcome", {
+              taskId: _taskIdForPhase,
+              outcome: {
+                code: "BOSS_CHANNEL_LOGGED_OUT",
+                message: res?.message || "BOSS 推荐接口返回登录失效"
+              }
+            });
+          } else {
+            const recommendChannel = taskForStop?.channels?.find(
+              (c) => c.businessChannel === "RECOMMEND"
+            );
+            handleChannelLoginExpired(store, {
+              channelKey: "BOSS",
+              chatId: cidForStop,
+              taskChannelId: recommendChannel?.taskChannelId,
+              errorMessage: res?.message || "BOSS 推荐接口返回登录失效"
+            }).catch((e) =>
+              console.warn("[任务流程] [IndexPage] handleChannelLoginExpired error:", e?.message || e)
+            );
+          }
           notify.warning(
             `检测到「${CHANNEL_DISPLAY_NAME.BOSS}」账号异常/已下线，相关任务已自动停止。请重新登录后恢复。`
           );
@@ -1720,10 +2335,257 @@ async function doFetchRecommend(args) {
         break;
       }
 
-      const geekList = Array.isArray(res.geekList) ? res.geekList : [];
-      if (geekList.length === 0) {
+      const scannedGeekList = Array.isArray(res.geekList) ? res.geekList : [];
+      if (scannedGeekList.length === 0 && pendingPrefilteredGeeks.length === 0) {
         console.log(`[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 本批无新增候选人，结束`);
         break;
+      }
+
+      const latestTaskForPrefilter = cid
+        ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
+        : null;
+      const prefilterTask = latestTaskForPrefilter || _taskForPhase;
+      const prefilterChannel =
+        prefilterTask?.channels?.find(
+          (channel) =>
+            channel.businessChannel === "RECOMMEND" && channel.channelSubType === "BOSS"
+        ) || recommendTaskChannel;
+      const executionContext = {
+        ...(args?.executionContext || {}),
+        ...buildAiRecruitSearchExecutionContext(
+          prefilterTask || {},
+          prefilterChannel || {},
+          store.state.AiRecruitClient || {}
+        )
+      };
+      const contextGuard = evaluateExecutionGuard({
+        task: prefilterTask || _taskForPhase,
+        channel: prefilterChannel || recommendTaskChannel,
+        context: executionContext,
+        enforceExecutionWindow: true
+      });
+      if (recordRecommendStop(contextGuard, `batch-${scoreBatchNo}-context`)) {
+        break;
+      }
+      let scanCursor = parseScanCursor(prefilterChannel?.scanCursorJson);
+
+      if (scannedGeekList.length > 0) {
+        const prefilterChannelKey = String(
+          prefilterChannel?.taskChannelId || recommendTaskChannelId || "BOSS"
+        );
+        const prefilterTaskChannelId =
+          prefilterChannel?.taskChannelId || recommendTaskChannelId;
+        const prefilterTaskId = prefilterTask?.taskId || _taskIdForPhase;
+        const serverScanCursor = await syncPrefilterBatchNoFromServer({
+          taskId: prefilterTaskId,
+          taskChannelId: prefilterTaskChannelId
+        });
+        if (serverScanCursor) {
+          scanCursor = { ...scanCursor, ...serverScanCursor };
+        }
+        const persistedPrefilterBatchNo = Math.max(
+          Number(scanCursor?.lastPrefilterBatchNo) || 0,
+          readAiRecruitPrefilterBatchNo(
+            prefilterBatchNoStorage,
+            prefilterTaskChannelId
+          )
+        );
+        let prefilterBatchNo = allocateAiRecruitPrefilterBatchNo({
+          storage: prefilterBatchNoStorage,
+          taskChannelId: prefilterTaskChannelId,
+          persistedBatchNo: persistedPrefilterBatchNo,
+          runtimeBatchNo: prefilterBatchNoByChannel.get(prefilterChannelKey) || 0
+        });
+        scanCursor = { ...scanCursor, lastPrefilterBatchNo: prefilterBatchNo };
+        rememberPrefilterBatchNo({
+          taskId: prefilterTaskId,
+          taskChannelId: prefilterTaskChannelId,
+          batchNo: prefilterBatchNo,
+          scanCursor
+        });
+        const prefilterCandidates = scannedGeekList.map((candidate, index) => {
+          const card = candidate?.geekCard || {};
+          const geekId = card?.geekId || candidate?.geekId || null;
+          const encryptGeekId =
+            candidate?.encryptGeekId || card?.encryptGeekId || null;
+          const uniqSign =
+            candidate?.uniqSign ||
+            (geekId
+              ? `rec_${geekId}`
+              : encryptGeekId
+              ? `rec_${encryptGeekId}`
+              : `rec_batch_${prefilterBatchNo}_${index + 1}`);
+          return {
+            uniqSign: String(uniqSign),
+            localCandidate: candidate,
+            candidate: {
+              source: "BOSS_RECOMMEND_LIST",
+              encryptGeekId,
+              geekId,
+              geekCard: card,
+              listFields: candidate
+            }
+          };
+        });
+        let prefilterOutcome = null;
+        const MAX_BATCH_NO_RETRIES = 1;
+        for (let attempt = 0; attempt <= MAX_BATCH_NO_RETRIES; attempt++) {
+          if (attempt > 0) {
+            const retryScanCursor = await syncPrefilterBatchNoFromServer({
+              taskId: prefilterTaskId,
+              taskChannelId: prefilterTaskChannelId,
+              force: true
+            });
+            if (retryScanCursor) {
+              scanCursor = { ...scanCursor, ...retryScanCursor };
+            }
+            prefilterBatchNo = allocateAiRecruitPrefilterBatchNo({
+              storage: prefilterBatchNoStorage,
+              taskChannelId: prefilterTaskChannelId,
+              persistedBatchNo: Math.max(
+                Number(scanCursor?.lastPrefilterBatchNo) || 0,
+                readAiRecruitPrefilterBatchNo(
+                  prefilterBatchNoStorage,
+                  prefilterTaskChannelId
+                )
+              ),
+              runtimeBatchNo: prefilterBatchNoByChannel.get(prefilterChannelKey) || 0
+            });
+            scanCursor = { ...scanCursor, lastPrefilterBatchNo: prefilterBatchNo };
+            rememberPrefilterBatchNo({
+              taskId: prefilterTaskId,
+              taskChannelId: prefilterTaskChannelId,
+              batchNo: prefilterBatchNo,
+              scanCursor
+            });
+            console.warn(
+              "[任务流程] [IndexPage] 预筛批次号冲突，已切换到新批次号重试",
+              {
+                taskChannelId: maskLogIdentifier(prefilterTaskChannelId),
+                prefilterBatchNo
+              }
+            );
+          }
+
+          prefilterOutcome = await runAiRecruitPrefilterBatch({
+            taskId: prefilterTaskId,
+            taskChannelId: prefilterTaskChannelId,
+            prefilterBatchNo,
+            candidates: prefilterCandidates,
+            request: {
+              taskChannelId:
+                prefilterChannel?.taskChannelId || recommendTaskChannelId,
+              channelCode: "BOSS",
+              channelAccountId: executionContext.channelAccountId,
+              externalCompanyId: executionContext.externalCompanyId,
+              externalJobId: prefilterChannel?.externalJobId || jobId,
+              clientSessionId: store.state.AiRecruitClient?.clientSessionId,
+              sessionEpoch: store.state.AiRecruitClient?.sessionEpoch,
+              taskLeaseEpoch: executionContext.taskLeaseEpoch,
+              executionAttemptId: executionContext.executionAttemptId
+            },
+            submit: async (payload) => {
+              const response = await prefilterAiRecruitCandidates(
+                prefilterTaskId,
+                payload
+              );
+              const data = assertAiRecruitApiSuccess(response, {
+                fallbackCode: "PREFILTER_BATCH_SUBMIT_FAILED",
+                fallbackMessage: "列表预筛批次提交失败"
+              });
+              if (data?.duplicate === true && data?.status === "COMPLETED") {
+                const error = new Error(
+                  "PREFILTER_BATCH_DUPLICATE_COMPLETED: 已完成批次不能重复等待 SSE"
+                );
+                error.code = "PREFILTER_BATCH_DUPLICATE_COMPLETED";
+                throw error;
+              }
+              return data;
+            },
+            shouldWaitAfterSubmitFailure: (error) =>
+              !isAiRecruitPrefilterBatchNoRetryableError(error) &&
+              error?.code !== "PREFILTER_BATCH_DUPLICATE_COMPLETED"
+          });
+          if (
+            prefilterOutcome.received ||
+            !isAiRecruitPrefilterBatchNoRetryableError(prefilterOutcome.error)
+          ) {
+            break;
+          }
+        }
+
+        if (!prefilterOutcome.received) {
+          hardFailed = true;
+          const code = prefilterOutcome.timedOut
+            ? "PREFILTER_BATCH_TIMEOUT"
+            : prefilterOutcome.error?.code || "PREFILTER_BATCH_FAILED";
+          const message = prefilterOutcome.timedOut
+            ? "等待列表预筛结果超时，任务已停止"
+            : prefilterOutcome.error?.message || "列表预筛批次提交失败，任务已停止";
+          console.warn(
+            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: ${message}`,
+            {
+              prefilterBatchNo,
+              taskChannelId: prefilterTaskChannelId,
+              error: summarizeErrorForLog(prefilterOutcome.error)
+            }
+          );
+          store.commit("SearchTasks/setRecommendClientOutcome", {
+            taskId: _taskIdForPhase,
+            outcome: { code, message }
+          });
+          notify.warning(message);
+          break;
+        }
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 列表预筛完成 prefilterBatchNo=${prefilterBatchNo} scanned=${scannedGeekList.length} passOrUnknown=${prefilterOutcome.accepted.length} rejected=${prefilterOutcome.rejected.length} unknown=${prefilterOutcome.unknown.length}`
+        );
+
+        pendingPrefilteredGeeks.push(
+          ...prefilterOutcome.accepted.map((item) => item.localCandidate)
+        );
+      } else {
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 本轮扫描为空，使用已累计的 ${pendingPrefilteredGeeks.length} 名候选人处理尾批`
+        );
+      }
+
+      const canFetchMoreCandidates =
+        scannedGeekList.length > 0 &&
+        (res.hasMore === true ||
+          (Array.isArray(pendingRecommendGeeks) && pendingRecommendGeeks.length > 0));
+      const batchAction = decideAiRecruitScoreBatchAction({
+        pendingCandidateCount: pendingPrefilteredGeeks.length,
+        batchSize,
+        scannedCandidateCount: scannedGeekList.length,
+        canFetchMoreCandidates,
+        mustStopAfterBatch
+      });
+      if (batchAction === AI_RECRUIT_SCORE_BATCH_ACTION.CONTINUE_SCAN) {
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 预筛后仅 ${pendingPrefilteredGeeks.length}/${batchSize}，继续扫描候选人`
+        );
+        continue;
+      }
+      if (batchAction === AI_RECRUIT_SCORE_BATCH_ACTION.STOP) {
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 没有可开批的候选人，结束`
+        );
+        break;
+      }
+
+      const geekList = pendingPrefilteredGeeks.slice(0, batchSize);
+      pendingPrefilteredGeeks = pendingPrefilteredGeeks.slice(batchSize);
+      if (geekList.length === 0) {
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 没有可开批的候选人，结束`
+        );
+        break;
+      }
+      if (geekList.length < batchSize) {
+        console.log(
+          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 列表已无更多候选人，使用 ${geekList.length} 名剩余通过候选人开尾批`
+        );
       }
 
       const cumulativeKeys = new Set(
@@ -1773,6 +2635,14 @@ async function doFetchRecommend(args) {
           e?.message || e
         );
         hardFailed = true;
+        hardFailure = {
+          code: e?.code || "TASK_RESULTS_WRITE_FAILED",
+          message: e?.message || "搜索结果保存失败"
+        };
+        store.commit("SearchTasks/setRecommendClientOutcome", {
+          taskId: _taskIdForPhase,
+          outcome: hardFailure
+        });
         break;
       }
 
@@ -1880,9 +2750,9 @@ async function doFetchRecommend(args) {
         console.log(
           "[任务流程]",
           `[IndexPage] 推荐批次 ${scoreBatchNo} taskResume 配对 ` +
-            `rowIndex=${rowIndex} geekIndex=${geekIndex} taskResumeId=${
-              taskResumeId || "(empty)"
-            } blindId=${resumeBlindId || "(empty)"}`
+            `rowIndex=${rowIndex} geekIndex=${geekIndex} taskResumeId=${maskLogIdentifier(
+              taskResumeId
+            ) || "(empty)"} blindId=${maskLogIdentifier(resumeBlindId) || "(empty)"}`
         );
       }
       console.log(
@@ -2079,12 +2949,37 @@ async function doFetchRecommend(args) {
           resume: {
             id: String(resumeBlindId),
             outId
-          }
+          },
+          channelCode: executionContext.channelCode || "BOSS",
+          channelAccountId: executionContext.channelAccountId || null,
+          externalCompanyId: executionContext.externalCompanyId || null,
+          externalJobId:
+            executionContext.externalJobId ||
+            prefilterChannel?.externalJobId ||
+            jobId ||
+            null,
+          channelJobSnapshotId: executionContext.channelJobSnapshotId || null,
+          executionAttemptId: executionContext.executionAttemptId || null,
+          taskLeaseEpoch:
+            executionContext.taskLeaseEpoch ||
+            Number(store.state.AiRecruitClient?.currentTaskLeaseEpoch) ||
+            0,
+          headcountId: executionContext.headcountId || null,
+          configVersion: executionContext.configVersion,
+          bindingVersion: executionContext.bindingVersion,
+          clientSessionId:
+            executionContext.clientSessionId ||
+            store.state.AiRecruitClient?.clientSessionId ||
+            null,
+          sessionEpoch:
+            executionContext.sessionEpoch ||
+            Number(store.state.AiRecruitClient?.sessionEpoch) ||
+            0
         };
         const detailStartedAt = Date.now();
         console.log(
-          "[任务流程]", `[IndexPage] /detail >>> taskResumeId=${taskResumeId} resumeBlindId=${resumeBlindId}` +
-            ` outId=${outId || "(empty)"} fileId=${uploaded.fileId}` +
+          "[任务流程]", `[IndexPage] /detail >>> taskResumeId=${maskLogIdentifier(taskResumeId)} resumeBlindId=${maskLogIdentifier(resumeBlindId)}` +
+            ` outId=${maskLogIdentifier(outId) || "(empty)"} fileId=${maskLogIdentifier(uploaded.fileId)}` +
             ` contentLen=${payload.content?.length || 0} ` +
             `(batch=${scoreBatchNo} ${i + 1}/${batchTaskResumePairs.length})`
         );
@@ -2098,15 +2993,15 @@ async function doFetchRecommend(args) {
           detailOk++;
           detailSucceededTaskResumeIds.add(normalizeCandidateId(taskResumeId));
           console.log(
-            "[任务流程]", `[IndexPage] /detail <<< ok ${Date.now() - detailStartedAt}ms taskResumeId=${taskResumeId}` +
+            "[任务流程]", `[IndexPage] /detail <<< ok ${Date.now() - detailStartedAt}ms taskResumeId=${maskLogIdentifier(taskResumeId)}` +
               ` success=${detailResp?.success ?? "-"} code=${detailResp?.code ?? "-"}`
           );
         } catch (e) {
           detailFail++;
           console.warn(
-            "[任务流程]", `[IndexPage] /detail !!! failed ${Date.now() - detailStartedAt}ms taskResumeId=${taskResumeId}` +
-              ` blindId=${resumeBlindId} fileId=${uploaded.fileId}:`,
-            e?.message || e
+            "[任务流程]", `[IndexPage] /detail !!! failed ${Date.now() - detailStartedAt}ms taskResumeId=${maskLogIdentifier(taskResumeId)}` +
+              ` blindId=${maskLogIdentifier(resumeBlindId)} fileId=${maskLogIdentifier(uploaded.fileId)}:`,
+            summarizeErrorForLog(e)
           );
         }
       }
@@ -2118,7 +3013,7 @@ async function doFetchRecommend(args) {
           ` detailOk=${detailOk} detailFail=${detailFail} jobList=${jobList.length}` +
           ` expectedDetail=${expectedDetailTaskResumeIds.size}` +
           ` uniqueDetailOk=${detailSucceededTaskResumeIds.size}` +
-          ` missingDetailIds=[${missingDetailTaskResumeIds.join(", ")}]`
+          ` missingDetailCount=${missingDetailTaskResumeIds.length}`
       );
 
       if (isUserStopped()) {
@@ -2185,7 +3080,8 @@ async function doFetchRecommend(args) {
           businessChannel: "RECOMMEND",
           channelSubType: "BOSS",
           serializeChannel: "boss直聘",
-          scoreBatchNo
+          scoreBatchNo,
+          executionContext
         });
       } catch (e) {
         batchCompletionAbortController.abort();
@@ -2216,6 +3112,7 @@ async function doFetchRecommend(args) {
         console.warn(
           `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 未收到 RESUME_SCORE_BATCH_COMPLETED，停止继续抓取`
         );
+        hardFailed = true;
         break;
       }
 
@@ -2407,6 +3304,178 @@ async function doFetchRecommend(args) {
             collectRes?.message
           );
         }
+
+        if (
+          shouldGreetSearchCandidate({
+            filterMode: executionContext.filterMode,
+            collected: true,
+            status: "SUCCESS"
+          })
+        ) {
+          let greetBossRecommendGeek = null;
+          try {
+            const greetModule = await import(
+              "src/util/automation/bossRecommendGreet"
+            );
+            greetBossRecommendGeek =
+              greetModule.greetBossRecommendGeek || greetModule.default;
+          } catch (e) {
+            hardFailed = true;
+            store.commit("SearchTasks/setRecommendClientOutcome", {
+              taskId: _taskIdForPhase,
+              outcome: {
+                code: "GREETING_MODULE_UNAVAILABLE",
+                message: "加载 BOSS 打招呼能力失败，任务已停止"
+              }
+            });
+            notify.warning("加载 BOSS 打招呼能力失败，任务已停止");
+            console.warn("[任务流程] [IndexPage] 加载 BOSS 打招呼模块失败:", {
+              error: summarizeErrorForLog(e)
+            });
+            break;
+          }
+
+          const taskForGreeting =
+            (cid ? store.getters["SearchTasks/getLatestTaskByChat"](cid) : null) ||
+            prefilterTask ||
+            _taskForPhase;
+          const channelForGreeting =
+            taskForGreeting?.channels?.find(
+              (channel) =>
+                channel.businessChannel === "RECOMMEND" &&
+                channel.channelSubType === "BOSS"
+            ) ||
+            prefilterChannel ||
+            recommendTaskChannel;
+          const greetingCandidates = geeksToCollect.map((geek) => {
+            const geekKey = geekIdentityKey(geek);
+            const candidateRef =
+              [...(uniqSignsByGeekKey.get(geekKey) || [])].find(Boolean) ||
+              normalizeCandidateId(geek?.uniqSign) ||
+              normalizeCandidateId(geek?.encryptGeekId) ||
+              normalizeCandidateId(geek?.geekId) ||
+              normalizeCandidateId(geek?.geekCard?.geekId);
+            return { ...geek, candidateRef };
+          });
+          const greetingResult = await runAiRecruitSearchGreetingLoop({
+            candidates: greetingCandidates,
+            collectResult: collectRes,
+            executionContext,
+            isUserStopped,
+            checkGreetingQuota: (candidate) =>
+              checkGreetingQuotaForCandidate({
+                task: taskForGreeting,
+                channel: channelForGreeting,
+                executionContext,
+                candidate
+              }),
+            greetCandidate: (candidate) => greetBossRecommendGeek(candidate),
+            evaluateGuard: () =>
+              evaluateExecutionGuard({
+                task: taskForGreeting,
+                channel: channelForGreeting,
+                context: executionContext,
+                enforceExecutionWindow: true
+              }),
+            reportResult: ({ candidate, status, error }) =>
+              reportGreetingActionResult({
+                task: taskForGreeting,
+                channel: channelForGreeting,
+                executionContext,
+                candidate,
+                status,
+                error
+              }),
+            onGreetingQuotaAllowed: ({ candidate, quota }) => {
+              const usage = applyGreetingQuotaSnapshot(
+                channelForGreeting?.taskChannelId,
+                executionContext,
+                quota
+              );
+              console.log("[任务流程] [IndexPage] 服务端额度校验通过", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                aiUsedCount: usage.used,
+                remaining: usage.remaining
+              });
+            },
+            onGreetingQuotaSkipped: ({ candidate, reason }) => {
+              console.log("[任务流程] [IndexPage] 候选人已沟通，跳过重复打招呼", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                reasonCode: reason?.code
+              });
+            },
+            onGreetingQuotaBlocked: ({ candidate, reason }) => {
+              console.warn("[任务流程] [IndexPage] 服务端额度校验拒绝打招呼", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                reasonCode: reason?.code,
+                reasonMessage: reason?.message
+              });
+            },
+            onGreetingQuotaCheckFailure: ({ candidate, error }) => {
+              console.warn("[任务流程] [IndexPage] 服务端额度校验失败", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                error: summarizeErrorForLog(error)
+              });
+            },
+            onGreetingSuccess: ({ candidate }) => {
+              const usage = applyGreetingUsageSuccess(
+                channelForGreeting?.taskChannelId,
+                executionContext
+              );
+              console.log("[任务流程] [IndexPage] BOSS 自动打招呼成功", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                aiUsedCount: usage.used,
+                remaining: usage.remaining
+              });
+              return usage;
+            },
+            onGreetingFailure: ({ candidate, error }) => {
+              console.warn("[任务流程] [IndexPage] 自动打招呼失败", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                errorCode: error?.code
+              });
+            },
+            onReportFailure: ({ candidate, status, report }) => {
+              console.warn("[任务流程] [IndexPage] 打招呼结果回传失败", {
+                scoreBatchNo,
+                candidateRef: maskLogIdentifier(candidate?.candidateRef),
+                status,
+                attempts: report?.attempts,
+                error: summarizeErrorForLog(report?.error)
+              });
+            }
+          });
+          console.log("[任务流程] [IndexPage] 自动打招呼批次完成", {
+            scoreBatchNo,
+            ...greetingResult
+          });
+          if (greetingResult.stopReason) {
+            hardFailed = true;
+            if (greetingResult.stopReason.code === "GREETING_RESULT_REPORT_FAILED") {
+              store.commit("SearchTasks/setRecommendClientOutcome", {
+                taskId: _taskIdForPhase,
+                outcome: greetingResult.stopReason
+              });
+              notify.warning(
+                "BOSS 已执行打招呼，但结果回传失败，当前职位任务已停止。"
+              );
+            } else {
+              recordRecommendStop(
+                greetingResult.stopReason,
+                `batch-${scoreBatchNo}-greeting`
+              );
+            }
+            break;
+          }
+        }
+
+        if (hardFailed) break;
       } else {
         console.log(
           `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 本批无待收藏的通过候选人，不打开详情`
@@ -2428,6 +3497,10 @@ async function doFetchRecommend(args) {
   } catch (e) {
     console.warn("[任务流程] [IndexPage] 推荐批次流程异常:", e?.message || e);
     hardFailed = true;
+    hardFailure = {
+      code: e?.code || "RECOMMEND_FLOW_FAILED",
+      message: e?.message || "推荐流程执行失败"
+    };
   } finally {
     store.commit("SearchTasks/setBossRecommendRpaActive", false);
     // 流程结束 / 失败都要关蒙层；放 finally 防止 throw 时蒙层卡住
@@ -2445,6 +3518,18 @@ async function doFetchRecommend(args) {
   }
 
   setPhase(hardFailed ? "FAILED" : "DONE");
+  if (!hardFailed) {
+    return { status: "SUCCESS" };
+  }
+  const outcome = _taskIdForPhase
+    ? store.state.SearchTasks?.recommendClientOutcome?.[_taskIdForPhase]
+    : null;
+  return {
+    status: "FAILED",
+    code: hardFailure?.code || outcome?.code || "RECOMMEND_FLOW_FAILED",
+    message:
+      hardFailure?.message || outcome?.message || "推荐流程执行失败"
+  };
 }
 
 /** 同步已就绪 badge（绿色），跟 ihraisaas selectedJob.isAutoSearchCompleted 一致；先 mock false */
@@ -2697,7 +3782,10 @@ async function runRealAggregateSearch(opts) {
         // 保存条件是本轮实际提交给后端的权威筛选值；本地 task.bossFilters 只作为兜底。
         bossFilters: opts?.searchRequestData
           ? extractBossFilters(opts.searchRequestData)
+          : opts?.executionContext?.aiRecruit === true
+          ? normalizeAiRecruitBossFilters(opts?.bossFilters)
           : pickBossFilters(opts?.bossFilters || {}),
+        aiRecruit: opts?.executionContext?.aiRecruit === true,
         humanizeOpts: {},
         awaitBeforeStart: searchPromise
       };
@@ -2705,11 +3793,26 @@ async function runRealAggregateSearch(opts) {
       recommendPromise = doFetchRecommend(args);
     }
     if (searchPromise) await searchPromise;
-    if (recommendPromise) await recommendPromise;
-    console.log("[任务流程] [IndexPage] runRealAggregateSearch 完成 chatId=", effectiveChatId);
+    if (recommendPromise) {
+      const recommendResult = await recommendPromise;
+      if (recommendResult?.status === "FAILED") {
+        return {
+          status: "FAILED",
+          code: recommendResult.code || "RECOMMEND_FLOW_FAILED",
+          message: recommendResult.message || "推荐流程执行失败"
+        };
+      }
+    }
+    console.log(
+      "[任务流程] [IndexPage] runRealAggregateSearch 完成 chatId=",
+      maskLogIdentifier(effectiveChatId)
+    );
     return { status: "SUCCESS" };
   } catch (e) {
-    console.error("[任务流程] [IndexPage] runRealAggregateSearch 异常:", e?.message || e);
+    console.error(
+      "[任务流程] [IndexPage] runRealAggregateSearch 异常:",
+      summarizeErrorForLog(e)
+    );
     return { status: "FAILED", message: e?.message || String(e) };
   } finally {
     store.commit("setAggregateSearchInFlight", false);
@@ -2746,21 +3849,15 @@ function waitForSearchConditionId(timeoutMs = 30000) {
 
 /**
  * BOSS「我的职位」是否存在开放职位（兼容 jobStatus 0 / 2）。
- *   - 优先读 store 缓存（bossJobListAutoFetch 维护）；空则现拉一次 fetchBossJobList。
- *   - 拿不到列表（未登录 / 接口异常）→ 返回 true（不拦截，放行交运行时兜底），避免误杀。
+ *   - 只读 BOSS 本地快照；采集由 BOSS 登录态驱动的渠道同步流程自动触发。
+ *   - 没有快照时不主动打开 BOSS 页签、不触发采集，返回 true 避免误杀。
  */
 async function hasPublishedBossJob() {
   const isPublished = isBossJobOpen;
   try {
     const cached = store.getters.getBossJobList;
-    if (Array.isArray(cached) && cached.length > 0) {
-      return cached.some(isPublished);
-    }
-    const { fetchBossJobList } = await import("src/util/automation/bossJobList");
-    const res = await fetchBossJobList();
-    const list = res?.zpData?.data;
-    if (Array.isArray(list)) return list.some(isPublished);
-    return true; // 拿不到 → 放行
+    if (Array.isArray(cached) && cached.length > 0) return cached.some(isPublished);
+    return true;
   } catch (e) {
     console.warn("[任务流程] [IndexPage] hasPublishedBossJob 检查失败，放行:", e?.message || e);
     return true;
@@ -2878,7 +3975,9 @@ async function dispatchTaskStore({
       // 结果卡片重搜使用原任务职位；普通首次搜索再使用当前选中职位。
       positionId: positionId || store.getters.getLatestPositionId,
       taskType,
-      triggerSource: "USER_CLICK",
+      triggerSource: payload?.triggerSource || "USER_CLICK",
+      taskKind: payload?.taskKind || "SEARCH",
+      aiRecruit: true,
       channels,
       // searchRequestData：handleAggregateSearch 已 prepareConditionOnly 拿到本轮 saveCondition data，
       // 透传到 task 上，runTask 调 executor 时再透回 runRealAggregateSearch，
@@ -2890,14 +3989,20 @@ async function dispatchTaskStore({
       // action panel 初始的 {0,0,0} 覆盖用户刚选择的筛选值。
       bossFilters: searchRequestData
         ? extractBossFilters(searchRequestData)
-        : pickBossFilters(payload?.bossFilters || {})
+        : pickBossFilters(payload?.bossFilters || {}),
+      requestId:
+        payload?.requestId || createAiRecruitManualSearchRequestId(),
+      headcountId:
+        payload?.headcountId || positionId || store.getters.getLatestPositionId,
+      channelCode: payload?.channelCode || "BOSS",
+      externalJobId: normalizeBossJobId(jobId)
     };
     console.log("[任务流程] [IndexPage] 创建搜索任务使用职位", {
       taskType,
-      chatId: chatIdToSearch,
-      positionId: createPayload.positionId,
-      matchedBossJobId: jobId || null,
-      matchedBossJobName: jobName || null
+      chatId: maskLogIdentifier(chatIdToSearch),
+      positionId: maskLogIdentifier(createPayload.positionId),
+      matchedBossJobId: maskLogIdentifier(jobId),
+      matchedBossJobName: maskLogIdentifier(jobName, 1, 1)
     });
     // 期望合格简历总数：后端用它 + 累计合格人数计算 shouldContinue
     const targetCount = Number(payload?.targetCount);
@@ -2909,13 +4014,18 @@ async function dispatchTaskStore({
     }
     const res = await store.dispatch("SearchTasks/create", createPayload);
     if (res?.ok) {
-      console.log(`[任务流程] [IndexPage] SearchTasks/create ok, taskId=${res.taskId}`);
+      console.log(
+        `[任务流程] [IndexPage] SearchTasks/create ok, taskId=${maskLogIdentifier(res.taskId)}`
+      );
     } else {
       console.warn("[任务流程] [IndexPage] SearchTasks/create 失败:", res?.errorCode, res?.message);
     }
     return res || { ok: false, errorCode: "UNKNOWN", message: "create 无返回值" };
   } catch (e) {
-    console.warn("[任务流程] [IndexPage] SearchTasks/create 异常:", e?.message || e);
+    console.warn(
+      "[任务流程] [IndexPage] SearchTasks/create 异常:",
+      summarizeErrorForLog(e)
+    );
     return { ok: false, errorCode: "EXCEPTION", message: e?.message || String(e) };
   } finally {
     // 无论成功/失败/异常，都清掉 pendingCreate 标记，避免桥接工具继续无意义等待
@@ -2995,7 +4105,10 @@ async function refreshSearchConditionBeforeSearch(chatIdForSearch) {
 
   const cur = searchState.value || {};
   searchState.value = { ...cur, criteria: { ...(cur.criteria || {}), ...patch } };
-  console.log(`[任务流程] [IndexPage] 用户改动覆盖接口最新 criteria chatId=${chatIdForSearch}`, patch);
+  console.log(
+    `[任务流程] [IndexPage] 用户改动覆盖接口最新 criteria chatId=${maskLogIdentifier(chatIdForSearch)}`,
+    { fields: Object.keys(patch) }
+  );
 }
 
 async function handleAggregateSearch(payload) {
@@ -3351,7 +4464,12 @@ async function handleViewResults(payload) {
     // 切到 results 视图，但不动 viewing 状态（继续显示当前 chat 已有数据，无论 runtime / 上次 viewing）
     return;
   }
-  console.log("[任务流程] [handleViewResults] ▶ 开始，payload=", payload);
+  console.log("[任务流程] [handleViewResults] ▶ 开始", {
+    taskId: maskLogIdentifier(payload.taskId),
+    chatId: maskLogIdentifier(payload.chatId),
+    taskChannelId: maskLogIdentifier(payload.taskChannelId),
+    source: payload.source
+  });
 
   // ⚠️ 注意：之前的 runningTaskId 拦截已删除。
   // 现在通过 ViewingResults store（按 taskId 隔离）实现：handleViewResults 把数据写到
@@ -3397,7 +4515,7 @@ async function handleViewResults(payload) {
     "[任务流程]", `[handleViewResults] ViewingResults bucket 条数=${
       existingBucket?.byChannel?.ALL?.length ?? "null"
     }` +
-      ` lastViewedTaskId=${lastViewedTaskIdForCache.value} curTaskId=${taskId}` +
+      ` lastViewedTaskId=${maskLogIdentifier(lastViewedTaskIdForCache.value)} curTaskId=${maskLogIdentifier(taskId)}` +
       ` sameTask=${sameTaskAsLastView}`
   );
   if (
@@ -3442,7 +4560,10 @@ async function handleViewResults(payload) {
       rawList = pageData.list;
       totalCount = Number(pageData.total) || Number(pageData.totalCount) || rawList.length;
     } else {
-      console.warn("[任务流程] [IndexPage] /search/task/results/query 响应结构未识别，pageData=", pageData);
+      console.warn(
+        "[任务流程] [IndexPage] /search/task/results/query 响应结构未识别",
+        { responseFields: pageData && typeof pageData === "object" ? Object.keys(pageData) : [] }
+      );
     }
 
     // ===== 关键：normalize 成跟老 AISearch 路径完全一致的 resume 形态 =====
@@ -3614,7 +4735,7 @@ async function handleViewResults(payload) {
       grouped[k].push(item);
     }
     console.log(
-      `[任务流程] [IndexPage] /search/task/results/query ok | taskId=${taskId} totalCount=${totalCount} 搜索分组=`,
+      `[任务流程] [IndexPage] /search/task/results/query ok | taskId=${maskLogIdentifier(taskId)} totalCount=${totalCount} 搜索分组=`,
       Object.fromEntries(Object.entries(grouped).map(([k, v]) => [k, v.length]))
     );
 
@@ -3670,7 +4791,7 @@ async function handleViewResults(payload) {
       { nullCount: 0, failedCount: 0, scoredCount: 0, otherCount: 0 }
     );
     console.log(
-      "[任务流程]", `[handleViewResults] viewing 模式 commit ok taskId=${taskId} chatId=${cid} 总条数=${list.length}` +
+      "[任务流程]", `[handleViewResults] viewing 模式 commit ok taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(cid)} 总条数=${list.length}` +
         ` 分组=${JSON.stringify(
           Object.fromEntries(
             ["BOSS", "ZHILIAN", "JOB51", "LIEPIN"].map((k) => [k, (grouped[k] || []).length])
@@ -3879,7 +5000,11 @@ const showRightNav = ref(false);
 
 // 处理聊天消息
 const handleChatMessage = (message) => {
-  console.log("收到聊天消息:", message);
+  console.log("收到聊天消息", {
+    messageId: maskLogIdentifier(message?.id),
+    chatId: maskLogIdentifier(message?.chatId),
+    contentLength: String(message?.content || "").length
+  });
   // 在这里可以处理聊天消息，例如发送到后端或显示在界面上
 };
 

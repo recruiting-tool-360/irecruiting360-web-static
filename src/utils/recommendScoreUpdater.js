@@ -26,6 +26,11 @@
  *   });
  */
 
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction'
+
 /**
  * 调 /resume/queryTaskScoreList 拿任务级评分。
  *
@@ -46,7 +51,10 @@ async function fetchTaskScores(blindIds) {
     store = storeMod.default || storeMod
     taskApi = apiMod.default || apiMod
   } catch (e) {
-    console.warn('[任务流程] [recommendScoreUpdater] lazy import 失败:', e?.message || e)
+    console.warn(
+      '[任务流程] [recommendScoreUpdater] lazy import 失败:',
+      summarizeErrorForLog(e)
+    )
     return null
   }
 
@@ -74,8 +82,7 @@ async function fetchTaskScores(blindIds) {
 
   try {
     console.log(
-      `[任务流程] [recommendScoreUpdater] queryTaskScoreList >>> taskResumeIds=${taskResumeIds.length}/${blindIds.length}`,
-      { taskResumeIds: taskResumeIds.slice(0, 10), blindIds: blindIds.slice(0, 10) }
+      `[任务流程] [recommendScoreUpdater] queryTaskScoreList >>> taskResumeIds=${taskResumeIds.length}/${blindIds.length}`
     )
     const startedAt = Date.now()
     const resp = await taskApi.postTaskScoreList(taskResumeIds)
@@ -93,12 +100,14 @@ async function fetchTaskScores(blindIds) {
       return data
     }
     console.warn(
-      `[任务流程] [recommendScoreUpdater] queryTaskScoreList <<< 响应 data 不是数组，按无结果处理 | data=`,
-      resp?.data
+      '[任务流程] [recommendScoreUpdater] queryTaskScoreList <<< 响应 data 不是数组，按无结果处理'
     )
     return null
   } catch (e) {
-    console.warn('[任务流程] [recommendScoreUpdater] postTaskScoreList 异常:', e?.message || e)
+    console.warn(
+      '[任务流程] [recommendScoreUpdater] postTaskScoreList 异常:',
+      summarizeErrorForLog(e)
+    )
     return null
   }
 }
@@ -140,7 +149,11 @@ class RecommendScoreUpdater {
    */
   start(opts) {
     if (!opts || !Array.isArray(opts.resumeBlindIds) || typeof opts.onUpdate !== 'function') {
-      console.error('[任务流程] [recommendScoreUpdater] start 缺少必要参数', opts)
+      console.error('[任务流程] [recommendScoreUpdater] start 缺少必要参数', {
+        hasResumeBlindIds: Array.isArray(opts?.resumeBlindIds),
+        hasOnUpdate: typeof opts?.onUpdate === 'function',
+        tag: opts?.tag ? maskLogIdentifier(opts.tag) : ''
+      })
       return false
     }
     // 启动新一轮前先清掉上一轮（推荐场景一般每次任务结束都已经清，但兜底）
@@ -157,7 +170,7 @@ class RecommendScoreUpdater {
     this.onAllDone = typeof opts.onAllDone === 'function' ? opts.onAllDone : null
     this.intervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : 8000
     this.maxRetries = Number(opts.maxRetries) > 0 ? Number(opts.maxRetries) : 50
-    this.tag = opts.tag || ''
+    this.tag = opts.tag ? maskLogIdentifier(opts.tag) : ''
 
     if (this.pendingBlindIds.size === 0) {
       console.log(`[任务流程] [recommendScoreUpdater] start: pending=0, skip (${this.tag})`)
@@ -258,7 +271,10 @@ class RecommendScoreUpdater {
     try {
       this.onUpdate(data, { pendingLeft: this.pendingBlindIds.size })
     } catch (e) {
-      console.warn('[任务流程] [recommendScoreUpdater] onUpdate 回调异常（忽略）:', e?.message || e)
+      console.warn(
+        '[任务流程] [recommendScoreUpdater] onUpdate 回调异常（忽略）:',
+        summarizeErrorForLog(e)
+      )
     }
 
     if (this.pendingBlindIds.size === 0) {
@@ -294,7 +310,10 @@ class RecommendScoreUpdater {
     try {
       this.onUpdate(synthetic, { pendingLeft: 0 })
     } catch (e) {
-      console.warn('[任务流程] [recommendScoreUpdater] markPendingAsIgnored onUpdate 异常:', e?.message || e)
+      console.warn(
+        '[任务流程] [recommendScoreUpdater] markPendingAsIgnored onUpdate 异常:',
+        summarizeErrorForLog(e)
+      )
     }
   }
 
@@ -303,7 +322,10 @@ class RecommendScoreUpdater {
       try {
         this.onAllDone()
       } catch (e) {
-        console.warn('[任务流程] [recommendScoreUpdater] onAllDone 异常:', e?.message || e)
+        console.warn(
+          '[任务流程] [recommendScoreUpdater] onAllDone 异常:',
+          summarizeErrorForLog(e)
+        )
       }
     }
   }

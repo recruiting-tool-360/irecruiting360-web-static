@@ -3,7 +3,8 @@
  *
  * 设计（见 docs/boss标签管理.md）：
  *   - BOSS webContents 全局唯一（TabManager 单例 tab）。登录 / 推荐牛人 / 登录监视复用同一个。
- *   - BOSS 渠道启用时：TabManager 建隐藏单例 tab 加载「职位管理」页（/web/chat/job/list），
+ *   - BOSS 渠道启用时：TabManager 建可见 background 单例 tab 加载「职位管理」页（/web/chat/job/list），
+ *     active 仍停留在 i快招；
  *     监听它的 URL 变化判登录态：
  *       · URL 含 /web/chat → 登录有效
  *       · 不含（被站点跳到登录页 /web/user 等）→ 登录失效
@@ -13,13 +14,14 @@
  *   - BOSS 渠道被禁用 → destroyBossTab() 销毁；重新启用 → 再走本启动流程。
  *
  * ⚠️ 反爬：不在页面里 fetch 接口探测登录态，只读 webContents 当前 URL（被动观察）。
- *   职位列表数据由站点页面自身请求 + siteNetworkCapture 被动抓取（已实现），不在这里主动抓。
+ *   登录监视不解析或写入职位、账号和权益快照；快照由 SPA 渠道同步流程在登录态有效后自动触发。
  */
 
 import { tabManager } from './TabManager'
 import type { WebContents } from 'electron'
+import { sanitizeLogUrl, summarizeErrorForLog } from './util/logRedaction'
 
-/** 监视用：隐藏单例 tab 隔多久 reload 一次职位管理页（让站点重新鉴权）。3 分钟，等同用户偶尔刷新。 */
+/** 监视用：空闲 BOSS 单例 tab 隔多久 reload 一次职位管理页（让站点重新鉴权）。3 分钟，等同用户偶尔刷新。 */
 const RELOAD_MS = 3 * 60 * 1000
 
 /** 轮询读 URL 间隔（30s）：兜底捕捉站点自身跳转（不发任何请求）。 */
@@ -79,14 +81,14 @@ function setLoginState(next: boolean, reason: string): void {
 function onBossUrl(url: string): void {
   if (!url || url === 'about:blank') return
   const loggedIn = isLoggedInUrl(url)
-  console.log(`[bossLoginWatcher] onBossUrl url=${url} loggedIn=${loggedIn}`)
+  console.log(`[bossLoginWatcher] onBossUrl url=${sanitizeLogUrl(url)} loggedIn=${loggedIn}`)
   setLoginState(loggedIn, 'url')
 }
 
 /** 兜底轮询：读单例当前 URL（不发请求） */
 function poll(): void {
   // ★ 整个轮询体包 try/catch：定时器回调里任何异常都会变成「主进程未捕获异常」崩溃弹框
-  //   （曾出现退出/关窗后 ensureBossMonitorTab → spawnSiteTab 访问已销毁 mainWindow 抛
+  //   （曾出现退出/关窗后 ensureBossSingletonTab → spawnSiteTab 访问已销毁 mainWindow 抛
   //   "Object has been destroyed"）。这里兜底吞掉，绝不让定时器拖垮主进程。
   try {
     // 主窗口不在了（退出 / 关窗）→ 不再做任何 tab 操作
@@ -94,12 +96,12 @@ function poll(): void {
     const url = tabManager.getBossTabUrl()
     if (!url) {
       // 单例不在了（被销毁 / 还没建）→ 确保监视 tab 存在
-      tabManager.ensureBossMonitorTab()
+      tabManager.ensureBossSingletonTab()
       return
     }
     onBossUrl(url)
   } catch (e) {
-    console.warn('[bossLoginWatcher] poll error (ignored):', (e as Error)?.message || e)
+    console.warn('[bossLoginWatcher] poll error (ignored):', summarizeErrorForLog(e))
   }
 }
 
@@ -111,12 +113,21 @@ export function startBossLoginWatcher(): void {
   const wasStarted = started
   started = true
   if (!wasStarted) loginState = null // 重新启动一轮 → 允许重新推送当前登录态
+  const loginStateBeforePoll = loginState
   // 始终重新挂监听 + 确保 tab 存在（幂等）
   tabManager.setBossUrlListener(onBossUrl)
-  tabManager.ensureBossMonitorTab()
+  tabManager.ensureBossSingletonTab()
   // 开启时立刻先按当前 URL 判一次（监视 tab 已加载过则马上出结果；刚新建则 URL 还空，
   // 等 did-stop-loading 回调里再判）
   poll()
+  // SPA 刷新会重新调用 start，但 main 进程内 loginState 通常没有变化。
+  // 当前状态未在 poll 中变化时，主动补发给新 renderer，避免运行面板一直未知。
+  if (loginState !== null && loginState === loginStateBeforePoll) {
+    sendToHome('boss:loginStatusChanged', {
+      login: loginState,
+      reason: 'watcher_resync'
+    })
+  }
   // 定时器没在跑才起（避免重复）
   if (!pollTimer) pollTimer = setInterval(poll, POLL_MS)
   if (!reloadTimer) reloadTimer = setInterval(() => tabManager.reloadBossMonitor(), RELOAD_MS)

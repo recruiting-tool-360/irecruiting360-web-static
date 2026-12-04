@@ -16,6 +16,14 @@ import {
   BOSS_ENTITLEMENT_REQUIRED,
   detectBossEntitlementDialog,
 } from "src/util/automation/bossEntitlementDialog";
+import {
+  BOSS_RECOMMEND_DETAIL_CANVAS_READY_TIMEOUT_MS,
+  BOSS_RECOMMEND_DETAIL_OPEN_TIMEOUT_MS,
+  getBossRecommendDetailFailureCode,
+  isBossRecommendDetailLoadingOcclusion,
+  isBossRecommendDetailLoadingState,
+  resolveBossRecommendDetailPhase,
+} from "src/util/automation/bossRecommendDetailRecovery";
 
 const CARD_SELECTOR_PREFIX = ".candidate-recommend .card-inner.common-wrap";
 const LIST_SCROLLER_SELECTORS = [
@@ -32,7 +40,6 @@ const COLLECT_SELECTOR = ".resume-right-side .like-icon-and-text";
 const CLOSE_SELECTOR = ".close-btn";
 
 const CARD_READY_TIMEOUT_MS = 12_000;
-const DETAIL_OPEN_TIMEOUT_MS = 12_000;
 const DETAIL_FIRST_CLICK_WAIT_MS = 4_000;
 const COLLECT_STATE_TIMEOUT_MS = 6_000;
 const DETAIL_CLOSE_TIMEOUT_MS = 4_000;
@@ -138,11 +145,16 @@ async function clickOnTab(tabId, selector, pressHoldMs = 70, options = {}) {
     ...options,
   });
   if (!res?.ok) {
-    throw new Error(
+    const error = new Error(
       `clickOnTab failed (${res?.error?.code || "UNKNOWN"}): ${
         res?.error?.message || ""
       }`
     );
+    error.code = res?.error?.code || "UNKNOWN";
+    for (const key of ["hitTag", "hitClass", "hitText", "retryable", "details"]) {
+      if (res?.error?.[key] != null) error[key] = res.error[key];
+    }
+    throw error;
   }
   return res.data;
 }
@@ -506,6 +518,70 @@ function buildReadDetailStateScript({
       rect.left < win.innerWidth;
   }
 
+  function isOnScreen(el) {
+    if (!isVisible(el)) return false;
+    var doc = el.ownerDocument;
+    var rect = el.getBoundingClientRect();
+    var node = el.parentElement;
+    while (node) {
+      if (!isVisible(node)) return false;
+      var style = node.ownerDocument.defaultView.getComputedStyle(node);
+      var nodeRect = node.getBoundingClientRect();
+      if (/auto|scroll|hidden|clip|overlay/.test(style.overflowX)) {
+        rect = {
+          left: Math.max(rect.left, nodeRect.left + node.clientLeft),
+          right: Math.min(
+            rect.right,
+            nodeRect.left + node.clientLeft + node.clientWidth
+          ),
+          top: rect.top,
+          bottom: rect.bottom
+        };
+      }
+      if (/auto|scroll|hidden|clip|overlay/.test(style.overflowY)) {
+        rect = {
+          left: rect.left,
+          right: rect.right,
+          top: Math.max(rect.top, nodeRect.top + node.clientTop),
+          bottom: Math.min(
+            rect.bottom,
+            nodeRect.top + node.clientTop + node.clientHeight
+          )
+        };
+      }
+      node = node.parentElement;
+    }
+    while (doc && doc !== document) {
+      var win = doc.defaultView || window;
+      if (
+        rect.bottom <= 0 ||
+        rect.right <= 0 ||
+        rect.top >= win.innerHeight ||
+        rect.left >= win.innerWidth
+      ) {
+        return false;
+      }
+      var frame = win.frameElement;
+      if (!frame || !isVisible(frame)) return false;
+      var frameRect = frame.getBoundingClientRect();
+      rect = {
+        left: frameRect.left + frame.clientLeft + rect.left,
+        right: frameRect.left + frame.clientLeft + rect.right,
+        top: frameRect.top + frame.clientTop + rect.top,
+        bottom: frameRect.top + frame.clientTop + rect.bottom
+      };
+      doc = frame.ownerDocument;
+    }
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.bottom > 0 &&
+      rect.right > 0 &&
+      rect.top < window.innerHeight &&
+      rect.left < window.innerWidth
+    );
+  }
+
   function makeUniqueSelector(el, doc) {
     if (el.id) return '#' + CSS.escape(el.id);
     var parts = [];
@@ -592,6 +668,14 @@ function buildReadDetailStateScript({
           readyCanvases: Array.prototype.filter.call(
             doc.querySelectorAll(${JSON.stringify(RESUME_CANVAS_SELECTOR)}),
             function(canvas) { return Number(canvas.width) >= 200 && Number(canvas.height) >= 100; }
+          ).length,
+          screenReadyCanvases: Array.prototype.filter.call(
+            doc.querySelectorAll(${JSON.stringify(RESUME_CANVAS_SELECTOR)}),
+            function(canvas) {
+              return Number(canvas.width) >= 200 &&
+                Number(canvas.height) >= 100 &&
+                isOnScreen(canvas);
+            }
           ).length,
           closeButtons: doc.querySelectorAll(${JSON.stringify(CLOSE_SELECTOR)}).length
         });
@@ -794,23 +878,35 @@ function isBossDetailTab(tab) {
  * BOSS 可能把详情开在当前 iframe，也可能通过 window.open 新建 boss-detail tab。
  * 两条路径同时轮询，返回实际承载简历的 tabId，截图必须使用该 tab。
  */
-async function waitForOpenedDetailState(tabId, knownTabIds, timeoutMs) {
+async function waitForOpenedDetailState(
+  tabId,
+  knownTabIds,
+  timeoutMs,
+  { requireResumeCanvas = true } = {}
+) {
   const startedAt = Date.now();
   const known = knownTabIds instanceof Set ? knownTabIds : new Set();
   let lastOrigin = null;
   let lastDetailTab = null;
+  let lastReadError = null;
   const seenDetailTabIds = [];
 
   do {
-    const entitlement = await detectBossEntitlementDialog(tabId);
-    if (entitlement?.found) throw createEntitlementRequiredError();
+    try {
+      const entitlement = await detectBossEntitlementDialog(tabId);
+      if (entitlement?.found) throw createEntitlementRequiredError();
 
-    lastOrigin = await readDetailState(tabId, {
-      timeoutMs: 0,
-      requireResumeCanvas: true,
-    });
+      lastOrigin = await readDetailState(tabId, {
+        timeoutMs: 0,
+        requireResumeCanvas,
+      });
+      lastReadError = null;
+    } catch (error) {
+      if (error?.code === BOSS_ENTITLEMENT_REQUIRED) throw error;
+      lastReadError = error;
+    }
     if (lastOrigin?.detailOpen) {
-      if (lastOrigin.resumeReady) {
+      if (!requireResumeCanvas || lastOrigin.resumeReady) {
         return {
           ...lastOrigin,
           detailTabId: tabId,
@@ -841,9 +937,12 @@ async function waitForOpenedDetailState(tabId, knownTabIds, timeoutMs) {
         if (detailEntitlement?.found) throw createEntitlementRequiredError();
         lastDetailTab = await readDetailState(tab.id, {
           timeoutMs: 0,
-          requireResumeCanvas: true,
+          requireResumeCanvas,
         });
-        if (lastDetailTab?.detailOpen) {
+        if (
+          lastDetailTab?.detailOpen &&
+          (!requireResumeCanvas || lastDetailTab.resumeReady)
+        ) {
           return {
             ...lastDetailTab,
             detailTabId: tab.id,
@@ -854,6 +953,7 @@ async function waitForOpenedDetailState(tabId, knownTabIds, timeoutMs) {
         }
       } catch (error) {
         if (error?.code === BOSS_ENTITLEMENT_REQUIRED) throw error;
+        lastReadError = error;
       }
     }
 
@@ -867,6 +967,7 @@ async function waitForOpenedDetailState(tabId, knownTabIds, timeoutMs) {
       seenDetailTabIds.length > 0 ? seenDetailTabIds[seenDetailTabIds.length - 1] : tabId,
     openedIn: seenDetailTabIds.length > 0 ? "new-tab" : "same-tab",
     detailTabIds: seenDetailTabIds,
+    lastReadError: lastReadError?.message || null,
     timedOut: true,
     elapsedMs: Date.now() - startedAt,
   };
@@ -885,14 +986,21 @@ async function waitForDetailState(
 ) {
   const startedAt = Date.now();
   let last = null;
+  let lastReadError = null;
   do {
-    const entitlement = await detectBossEntitlementDialog(tabId);
-    if (entitlement?.found) throw createEntitlementRequiredError();
+    try {
+      const entitlement = await detectBossEntitlementDialog(tabId);
+      if (entitlement?.found) throw createEntitlementRequiredError();
 
-    last = await readDetailState(tabId, { timeoutMs: 0, expectCollected });
+      last = await readDetailState(tabId, { timeoutMs: 0, expectCollected });
+      lastReadError = null;
+    } catch (error) {
+      if (error?.code === BOSS_ENTITLEMENT_REQUIRED) throw error;
+      lastReadError = error;
+    }
     const stateMatched =
       (requireCollectButton ? last?.ready : last?.detailOpen) &&
-      (expectCollected === null || last.collected === expectCollected);
+      (expectCollected === null || last?.collected === expectCollected);
     if (stateMatched) return { ...last, timedOut: false };
     if (Date.now() - startedAt >= timeoutMs) break;
     await sleep(180);
@@ -900,14 +1008,145 @@ async function waitForDetailState(
 
   return {
     ...(last || {}),
+    lastReadError: lastReadError?.message || null,
     timedOut: true,
     elapsedMs: Date.now() - startedAt,
   };
 }
 
+function buildReadDetailLoadingStateScript() {
+  return `
+(function readBossRecommendDetailLoadingState() {
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    var rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    var win = el.ownerDocument.defaultView || window;
+    var style = win.getComputedStyle(el);
+    return style.display !== 'none' &&
+      style.visibility !== 'hidden' &&
+      style.visibility !== 'collapse' &&
+      parseFloat(style.opacity || '1') > 0;
+  }
+
+  function documents() {
+    var result = [];
+    var seen = [];
+    function visit(doc, label, depth) {
+      if (!doc || depth > 8 || seen.indexOf(doc) >= 0) return;
+      seen.push(doc);
+      result.push({ doc: doc, label: label });
+      var frames = doc.querySelectorAll('iframe');
+      for (var i = 0; i < frames.length; i++) {
+        try {
+          if (frames[i].contentDocument) {
+            visit(frames[i].contentDocument, frames[i].src || ('iframe[' + i + ']'), depth + 1);
+          }
+        } catch (error) {}
+      }
+    }
+    visit(document, 'mainFrame', 0);
+    return result;
+  }
+
+  var docs = documents();
+  for (var di = 0; di < docs.length; di++) {
+    var dialogs = docs[di].doc.querySelectorAll('.dialog-wrap, .loading-mask, .dialog-loading');
+    for (var i = 0; i < dialogs.length; i++) {
+      var dialog = dialogs[i];
+      if (!isVisible(dialog)) continue;
+      var text = String(dialog.textContent || '').replace(/\\s+/g, ' ').trim();
+      var className = String(dialog.className || '');
+      var dedicatedLoading = dialog.matches('.loading-mask, .dialog-loading');
+      if (dedicatedLoading || /正在加载中/i.test(text) || /(^|\\s)loading(\\s|$)/i.test(className)) {
+        return {
+          found: true,
+          visible: true,
+          text: text.slice(0, 160),
+          className: className,
+          foundIn: docs[di].label
+        };
+      }
+    }
+  }
+  return { found: false, visible: false };
+})();
+`;
+}
+
+async function readDetailLoadingState(tabId) {
+  try {
+    return await evalOnTab(tabId, buildReadDetailLoadingStateScript());
+  } catch (error) {
+    return {
+      found: false,
+      visible: false,
+      probeError: error?.message || String(error)
+    };
+  }
+}
+
+async function waitForTransientDetailToSettle(tabId, timeoutMs) {
+  const startedAt = Date.now();
+  let loadingState = await readDetailLoadingState(tabId);
+  if (!isBossRecommendDetailLoadingState(loadingState)) return null;
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const entitlement = await detectBossEntitlementDialog(tabId);
+    if (entitlement?.found) throw createEntitlementRequiredError();
+
+    const detailState = await readDetailState(tabId, {
+      timeoutMs: 0,
+      requireResumeCanvas: false
+    });
+    if (detailState?.detailOpen) {
+      return { detailState, loadingState, waitedMs: Date.now() - startedAt };
+    }
+
+    loadingState = await readDetailLoadingState(tabId);
+    if (!isBossRecommendDetailLoadingState(loadingState)) {
+      return {
+        detailState: null,
+        loadingState,
+        waitedMs: Date.now() - startedAt
+      };
+    }
+    await sleep(180);
+  }
+
+  const error = new Error(
+    `DETAIL_LOADING_TIMEOUT: BOSS detail loading overlay did not settle within ${timeoutMs}ms`
+  );
+  error.code = "DETAIL_LOADING_TIMEOUT";
+  error.details = { loadingState };
+  throw error;
+}
+
 async function closeDetailIfOpen(tabId) {
   let state = await readDetailState(tabId, { timeoutMs: 0 });
-  if (!state?.detailOpen) return { closed: true, wasOpen: false };
+  if (!state?.detailOpen) {
+    const settled = await waitForTransientDetailToSettle(
+      tabId,
+      BOSS_RECOMMEND_DETAIL_OPEN_TIMEOUT_MS
+    );
+    if (!settled?.detailState?.detailOpen) {
+      return {
+        closed: true,
+        wasOpen: false,
+        loadingWaitedMs: settled?.waitedMs || 0
+      };
+    }
+    state = settled.detailState;
+    console.warn(
+      "[任务流程] [bossRecommendCollect] 残留详情加载完成，关闭旧详情后继续下一位候选人",
+      {
+        tabId,
+        waitedMs: settled.waitedMs,
+        loadingText: settled.loadingState?.text || "",
+        foundIn: state.foundIn
+      }
+    );
+  }
 
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -981,57 +1220,149 @@ export async function openBossRecommendDetail(tabId, geek) {
     scrollResult.domGeekAttr || "data-geekid"
   );
   const clickOptions = { hoverSelector: cardSelector, hoverWaitMs: 180 };
-  const clickResult = await clickOnTab(tabId, cardSelector, randomBetween(55, 100), clickOptions);
-  console.log("[任务流程] [bossRecommendCollect] 候选人卡片已点击", {
-    geekId,
-    matchedId: scrollResult?.domGeekId,
-    x: clickResult?.x,
-    y: clickResult?.y,
-    width: clickResult?.width,
-    height: clickResult?.height,
-    foundIn: clickResult?.foundIn,
-    elapsedMs: Date.now() - clickStartedAt
-  });
-
-  const detailWaitStartedAt = Date.now();
-  let state = await waitForOpenedDetailState(
-    tabId,
-    knownTabIds,
-    DETAIL_FIRST_CLICK_WAIT_MS
-  );
-  if (!state?.detailOpen && !(state?.detailTabIds?.length > 0)) {
-    console.warn(
-      "[任务流程] [bossRecommendCollect] 首次点击未出现详情，重试同一候选人卡片",
-      { geekId, waitMs: Date.now() - detailWaitStartedAt }
-    );
-    const retryClickResult = await clickOnTab(
+  let clickResult = null;
+  try {
+    clickResult = await clickOnTab(
       tabId,
       cardSelector,
       randomBetween(55, 100),
       clickOptions
     );
-    console.log("[任务流程] [bossRecommendCollect] 候选人卡片重试点击完成", {
+  } catch (error) {
+    if (!isBossRecommendDetailLoadingOcclusion(error)) throw error;
+    console.warn(
+      "[任务流程] [bossRecommendCollect] 卡片首次点击遇到 BOSS 详情加载层，继续等待详情而不是重复点击",
+      {
+        geekId,
+        error: error.message
+      }
+    );
+  }
+  if (clickResult) {
+    console.log("[任务流程] [bossRecommendCollect] 候选人卡片已点击", {
       geekId,
-      x: retryClickResult?.x,
-      y: retryClickResult?.y,
-      width: retryClickResult?.width,
-      height: retryClickResult?.height,
-      foundIn: retryClickResult?.foundIn,
+      matchedId: scrollResult?.domGeekId,
+      x: clickResult?.x,
+      y: clickResult?.y,
+      width: clickResult?.width,
+      height: clickResult?.height,
+      foundIn: clickResult?.foundIn,
+      elapsedMs: Date.now() - clickStartedAt
     });
   }
-  if (!state?.detailOpen || !state?.resumeReady) {
+
+  const detailWaitStartedAt = Date.now();
+  let state = await waitForOpenedDetailState(
+    tabId,
+    knownTabIds,
+    DETAIL_FIRST_CLICK_WAIT_MS,
+    { requireResumeCanvas: false }
+  );
+  if (!state?.detailOpen && !(state?.detailTabIds?.length > 0)) {
+    const loadingState = await readDetailLoadingState(tabId);
+    if (isBossRecommendDetailLoadingState(loadingState)) {
+      console.warn(
+        "[任务流程] [bossRecommendCollect] 首次点击后详情仍在加载，跳过重复点击并继续等待",
+        {
+          geekId,
+          waitMs: Date.now() - detailWaitStartedAt,
+          loadingText: loadingState.text,
+          foundIn: loadingState.foundIn
+        }
+      );
+    } else {
+      console.warn(
+        "[任务流程] [bossRecommendCollect] 首次点击未出现详情，重试同一候选人卡片",
+        { geekId, waitMs: Date.now() - detailWaitStartedAt }
+      );
+      try {
+        const retryClickResult = await clickOnTab(
+          tabId,
+          cardSelector,
+          randomBetween(55, 100),
+          clickOptions
+        );
+        console.log("[任务流程] [bossRecommendCollect] 候选人卡片重试点击完成", {
+          geekId,
+          x: retryClickResult?.x,
+          y: retryClickResult?.y,
+          width: retryClickResult?.width,
+          height: retryClickResult?.height,
+          foundIn: retryClickResult?.foundIn,
+        });
+      } catch (error) {
+        if (!isBossRecommendDetailLoadingOcclusion(error)) throw error;
+        console.warn(
+          "[任务流程] [bossRecommendCollect] 重试点击被 BOSS 详情加载层拦截，继续等待当前详情",
+          {
+            geekId,
+            waitMs: Date.now() - detailWaitStartedAt,
+            error: error.message
+          }
+        );
+      }
+    }
+  }
+  if (!state?.detailOpen) {
     const remainingMs = Math.max(
       3_000,
-      DETAIL_OPEN_TIMEOUT_MS - (Date.now() - detailWaitStartedAt)
+      BOSS_RECOMMEND_DETAIL_OPEN_TIMEOUT_MS -
+        (Date.now() - detailWaitStartedAt)
     );
-    state = await waitForOpenedDetailState(tabId, knownTabIds, remainingMs);
+    state = await waitForOpenedDetailState(tabId, knownTabIds, remainingMs, {
+      requireResumeCanvas: false,
+    });
   }
+  const detailOpenWaitMs = Date.now() - detailWaitStartedAt;
+  let phase = resolveBossRecommendDetailPhase(state);
+  if (phase === "READY") {
+    console.log("[BOSS推荐] [detail.open.detected]", {
+      geekId,
+      tabId,
+      detailTabId: state.detailTabId || tabId,
+      openedIn: state.openedIn || "same-tab",
+      resumeReady: true,
+      detailOpenWaitMs,
+    });
+  } else if (phase === "CANVAS_WAITING") {
+    console.log("[BOSS推荐] [detail.open.detected]", {
+      geekId,
+      tabId,
+      detailTabId: state.detailTabId || tabId,
+      openedIn: state.openedIn || "same-tab",
+      resumeReady: false,
+      detailOpenWaitMs,
+    });
+    console.log("[BOSS推荐] [detail.canvas.waiting]", {
+      geekId,
+      detailTabId: state.detailTabId || tabId,
+      timeoutMs: BOSS_RECOMMEND_DETAIL_CANVAS_READY_TIMEOUT_MS,
+      diagnostics: state.diagnostics,
+    });
+    state = await waitForOpenedDetailState(
+      tabId,
+      knownTabIds,
+      BOSS_RECOMMEND_DETAIL_CANVAS_READY_TIMEOUT_MS,
+      { requireResumeCanvas: true }
+    );
+    phase = resolveBossRecommendDetailPhase(state);
+    if (phase === "READY") {
+      console.log("[BOSS推荐] [detail.canvas.ready]", {
+        geekId,
+        detailTabId: state.detailTabId || tabId,
+        detailOpenWaitMs,
+        canvasWaitMs: Date.now() - detailWaitStartedAt - detailOpenWaitMs,
+      });
+    }
+  }
+
   const detailWaitMs = Date.now() - detailWaitStartedAt;
-  if (state?.timedOut || !state?.detailOpen) {
+  if (phase !== "READY") {
     console.warn("[任务流程] [bossRecommendCollect] 候选人详情打开失败", {
       geekId,
       tabId,
       waitMs: detailWaitMs,
+      phase,
       state
     });
     if (state?.detailTabId && state.detailTabId !== tabId) {
@@ -1044,8 +1375,21 @@ export async function openBossRecommendDetail(tabId, geek) {
         );
       }
     }
-    const errorCode =
-      state?.detailOpen && !state?.resumeReady ? "DETAIL_CANVAS_TIMEOUT" : "DETAIL_OPEN_TIMEOUT";
+    const errorCode = getBossRecommendDetailFailureCode(state);
+    console.warn(
+      `[BOSS推荐] [${
+        errorCode === "DETAIL_CANVAS_TIMEOUT"
+          ? "detail.canvas.timeout"
+          : "detail.open.timeout"
+      }]`,
+      {
+        geekId,
+        tabId,
+        detailTabId: state?.detailTabId || tabId,
+        waitMs: detailWaitMs,
+        diagnostics: state?.diagnostics,
+      }
+    );
     const error = new Error(
       `${errorCode} geekId=${geekId} resumeReady=${!!state?.resumeReady}`
     );
@@ -1310,7 +1654,7 @@ async function collectOneGeek(tabId, geek) {
   try {
     const detailWaitStartedAt = Date.now();
     let state = await waitForDetailState(tabId, {
-      timeoutMs: DETAIL_OPEN_TIMEOUT_MS,
+      timeoutMs: BOSS_RECOMMEND_DETAIL_OPEN_TIMEOUT_MS,
     });
     if (!state?.ready) throw new Error(`DETAIL_OPEN_TIMEOUT geekId=${geekId}`);
     console.log("[任务流程] [bossRecommendCollect] 收藏候选人详情已打开", {

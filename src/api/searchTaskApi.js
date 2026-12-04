@@ -162,13 +162,17 @@ export function getTaskQueue() {
  * @returns {Promise<{ data: { accepted?: boolean, taskChannelStatus?: string } }>}
  *   实际响应字段以后端定义为准
  */
-export function postExecuteChannel(taskChannelId) {
-  const path = `/search/taskChannel/${encodeURIComponent(taskChannelId)}/execute`;
+export function postExecuteChannel(taskChannelId, context = {}) {
+  const params = new URLSearchParams();
+  if (context?.clientSessionId) params.append("clientSessionId", context.clientSessionId);
+  if (context?.sessionEpoch) params.append("sessionEpoch", String(context.sessionEpoch));
+  const query = params.toString() ? `?${params.toString()}` : "";
+  const path = `/search/taskChannel/${encodeURIComponent(taskChannelId)}/execute${query}`;
   return traceApiCall({
     tag: "task-api",
     method: "POST",
     path,
-    payload: { taskChannelId },
+    payload: { taskChannelId, ...context },
     run: () => service.post(path)
   });
 }

@@ -308,6 +308,10 @@ import { bossDomGenerator } from 'src/hooks/bossDomGenerator';
 import { usePlanVisibility } from 'src/hooks/usePlanVisibility';
 import { greetBossInteractionGeek } from 'src/util/automation/bossInteractionGreet';
 import { formatChannelDisplayName } from 'src/util/channelDisplayName';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
 
 const store = useStore();
 const $q = useQuasar();
@@ -575,7 +579,10 @@ const openDetailInNewWindow2 = (url) => {
 
 //boss 查看详情
 const bossHandleViewDetail = async (resume) => {
-  console.log('boss详情信息', resume)
+  console.log('boss详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const url = pluginAllUrls.BOSS.geekDetailUrl+`?isInnerAccount=0&isResume=1&isPreview=0&status=5&jobId=-1&securityId=${requestParams.request.securityId}`;
   let url = getChannelUrl(resume);
@@ -584,7 +591,10 @@ const bossHandleViewDetail = async (resume) => {
 
 //zhilian 查看详情
 const zhilianHandleViewDetail = async (resume) => {
-  console.log('zhilian详情信息', resume)
+  console.log('zhilian详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const requestData ={
   //   "t": requestParams.request.t,
@@ -1096,7 +1106,10 @@ const handleIsReadData = async (resume) => {
 
 //处理详情
 const handleViewDetail = (resume) => {
-  console.log('详情信息2',resume)
+  console.log('简历详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   const channelInfo = getChannelServiceConfig.value.find(item => item.channel === resume.channel);
   if(channelInfo){
     channelInfo.fn(resume);
@@ -1139,7 +1152,10 @@ const sendResumeByFileId = async (resume, action) => {
         if (fileId) break;
       }
     } catch (error) {
-      console.warn("读取候选人 fileId 映射失败（忽略）:", error?.message || error);
+      console.warn(
+        "读取候选人 fileId 映射失败（忽略）:",
+        summarizeErrorForLog(error)
+      );
       logIhrAction(action, "prepare:file-id-map-error", {
         message: error?.message || String(error)
       });

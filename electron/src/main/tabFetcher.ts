@@ -17,6 +17,7 @@
 
 import { ipcMain } from 'electron'
 import { tabManager } from './TabManager'
+import { sanitizeLogText, sanitizeLogUrl } from './util/logRedaction'
 
 export interface TabFetchRequest {
   /** 招聘站渠道，如 'boss' / 'zhilian' / 'job51'。决定 partition 和 SITE_TITLE */
@@ -90,7 +91,9 @@ export async function captureViaNewTab(req: TabFetchRequest): Promise<TabFetchRe
   const isHidden = !req.visible
   const startedAt = Date.now()
 
-  log(`start pageUrl=${req.pageUrl} apiUrl=${req.apiUrl} hidden=${isHidden}`)
+  log(
+    `start pageUrl=${sanitizeLogUrl(req.pageUrl)} apiUrl=${sanitizeLogUrl(req.apiUrl)} hidden=${isHidden}`
+  )
 
   let tabId: string
   try {
@@ -98,7 +101,10 @@ export async function captureViaNewTab(req: TabFetchRequest): Promise<TabFetchRe
   } catch (e) {
     return {
       ok: false,
-      error: { code: 'UNEXPECTED', message: `openOrActivateSiteTab failed: ${(e as Error).message}` },
+      error: {
+        code: 'UNEXPECTED',
+        message: `openOrActivateSiteTab failed: ${sanitizeLogText((e as Error).message)}`
+      },
       logs
     }
   }
@@ -116,9 +122,9 @@ export async function captureViaNewTab(req: TabFetchRequest): Promise<TabFetchRe
   // 1) 等 did-finish-load
   try {
     await waitForLoad(wc, navTimeoutMs)
-    log(`did-finish-load url=${wc.getURL()}`)
+    log(`did-finish-load url=${sanitizeLogUrl(wc.getURL())}`)
   } catch (e) {
-    const msg = (e as Error).message
+    const msg = sanitizeLogText((e as Error).message)
     log(`nav fail: ${msg}`)
     if (!req.keepTab) tabManager.close(tabId)
     return {
@@ -134,7 +140,7 @@ export async function captureViaNewTab(req: TabFetchRequest): Promise<TabFetchRe
   try {
     raw = (await wc.executeJavaScript(fetchScript, true)) as typeof raw
   } catch (e) {
-    const msg = (e as Error).message
+    const msg = sanitizeLogText((e as Error).message)
     log(`executeJavaScript fail: ${msg}`)
     if (!req.keepTab) tabManager.close(tabId)
     return {
@@ -166,7 +172,10 @@ export async function captureViaNewTab(req: TabFetchRequest): Promise<TabFetchRe
     if (!req.keepTab) tabManager.close(tabId)
     return {
       ok: false,
-      error: { code: r.errorCode, message: r.errorMessage || r.errorCode },
+      error: {
+        code: r.errorCode,
+        message: sanitizeLogText(r.errorMessage || r.errorCode)
+      },
       logs
     }
   }

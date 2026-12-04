@@ -348,7 +348,11 @@
       统一改 SCSS 控制（class 见下面 .iHR-settings-btn）
     -->
     <div v-if="visibleThirdSwitchPlus" class="iHR-bottom-actions">
-      <button type="button" class="iHR-settings-btn" @click="handleOpenSettings">
+      <button
+        type="button"
+        class="iHR-settings-btn"
+        @click="handleOpenSettings"
+      >
         <svg
           class="iHR-settings-icon"
           viewBox="0 0 24 24"
@@ -391,7 +395,7 @@
       </div>
     </div>
 
-    <!-- 设置功能弹框（渠道启停 + 运行策略配置） -->
+    <!-- 设置功能弹框（渠道启停、权益采集和回复任务） -->
     <SettingsModal v-model="settingsVisible" />
 
     <!--
@@ -442,9 +446,17 @@ import {
   POSITION_PROFILE_AVAILABILITY,
   resolvePositionProfileAvailability
 } from "src/util/jobProfileAvailability";
-import { filterNonDeletedApplicationPositions } from "src/util/applicationPositions";
+import {
+  filterNonDeletedApplicationPositions,
+  isVisibleApplicationChat
+} from "src/util/applicationPositions";
+import { resolvePreferredChatItem } from "src/util/chatSelection";
 import SettingsModal from "src/components/clients/SettingsModal.vue";
 import UpdateModal from "src/components/clients/UpdateModal.vue";
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 const $q = useQuasar();
 const store = useStore();
@@ -602,10 +614,6 @@ function parseJobName(name) {
   return { title: raw, code: "" };
 }
 
-/** 职位画像是否开启：契约类型仅允许 boolean | null，只有 true 代表开启。 */
-function isJobProfileEnabled(item) {
-  return item?.jobProfileEnabled === true;
-}
 const currentChatId = computed(() => store.getters.getLatestChatId || "");
 const renameDialogVisible = ref(false);
 const newName = ref("");
@@ -673,15 +681,17 @@ async function getActiveApplicationPositions() {
 }
 
 /** 职位画像字段快照签名：用于 diff，避免每次刷新都调 createChatPlus 写库。 */
-function buildProfileSyncKey(item) {
+function buildProfileSyncKey(item, profileMeta = item) {
   return JSON.stringify([
     item?.positionId ?? "",
     item?.name ?? "",
     item?.positionName ?? "",
     item?.jd ?? "",
     item?.jobProfileEnabled ?? null,
-    item?.positionHarnessProfileStatus ?? null,
-    item?.positionHarnessProfileId ?? null
+    profileMeta?.positionHarnessProfileStatus ?? null,
+    profileMeta?.positionHarnessProfileId ?? null,
+    profileMeta?.positionHarnessProfileVersionId ?? null,
+    profileMeta?.positionHarnessProfileVersionCode ?? profileMeta?.harnessProfileVersion ?? null
   ]);
 }
 
@@ -742,6 +752,7 @@ async function fetchPositionDetailMap(positionIds) {
       map[String(pid)] = {
         jd,
         jobProfileEnabled: sw.jobProfileEnabled,
+        aiRecruitEnabled: sw.aiRecruitEnabled ?? item?.aiRecruitEnabled,
         aiEvaluationEnabled: sw.aiEvaluationEnabled,
         // 真实返回可能嵌在 positionHarnessSwitch，也可能平铺在详情根上，两种都兼容
         positionHarnessProfileStatus:
@@ -762,8 +773,9 @@ async function fetchPositionDetailMap(positionIds) {
  * 把职位级画像字段合并到 chat items。
  *
  * 优先级（前面覆盖后面）：
- *   - jobProfileEnabled / positionHarnessProfileStatus：详情接口 > application/position > chatList
+ *   - jobProfileEnabled / aiRecruitEnabled / positionHarnessProfileStatus：详情接口 > application/position > chatList
  *   - positionHarnessProfileId：application/position > chatList（详情接口不返）
+ *   - positionHarnessProfileVersionId / positionHarnessProfileVersionCode：application/position > chatList
  *   - aiEvaluationEnabled：详情接口 > chatList（chatList 不返）
  *
  * 匹配键：chatList.positionId === application.headcountId（客户端约定），
@@ -776,8 +788,12 @@ function mergePositionProfileFields(chatList, positions, detailMap) {
     if (!p) continue;
     const info = {
       jobProfileEnabled: p.jobProfileEnabled,
+      aiRecruitEnabled: p.aiRecruitEnabled,
       positionHarnessProfileStatus: p.positionHarnessProfileStatus,
-      positionHarnessProfileId: p.positionHarnessProfileId
+      positionHarnessProfileId: p.positionHarnessProfileId,
+      positionHarnessProfileVersionId: p.positionHarnessProfileVersionId,
+      positionHarnessProfileVersionCode:
+        p.positionHarnessProfileVersionCode ?? p.harnessProfileVersion
     };
     if (p.headcountId != null && p.headcountId !== "") positionMap.set(String(p.headcountId), info);
     if (p.positionId != null && p.positionId !== "" && !positionMap.has(String(p.positionId))) {
@@ -791,11 +807,23 @@ function mergePositionProfileFields(chatList, positions, detailMap) {
     return {
       ...c,
       jobProfileEnabled: detail?.jobProfileEnabled ?? pos?.jobProfileEnabled ?? c.jobProfileEnabled,
+      aiRecruitEnabled:
+        detail?.aiRecruitEnabled ?? pos?.aiRecruitEnabled ?? c.aiRecruitEnabled,
       positionHarnessProfileStatus:
         detail?.positionHarnessProfileStatus ??
         pos?.positionHarnessProfileStatus ??
         c.positionHarnessProfileStatus,
       positionHarnessProfileId: pos?.positionHarnessProfileId ?? c.positionHarnessProfileId,
+      positionHarnessProfileVersionId:
+        pos?.positionHarnessProfileVersionId ?? c.positionHarnessProfileVersionId,
+      positionHarnessProfileVersionCode:
+        pos?.positionHarnessProfileVersionCode ??
+        c.positionHarnessProfileVersionCode ??
+        c.harnessProfileVersion,
+      harnessProfileVersion:
+        pos?.positionHarnessProfileVersionCode ??
+        pos?.harnessProfileVersion ??
+        c.harnessProfileVersion,
       aiEvaluationEnabled: detail?.aiEvaluationEnabled ?? c.aiEvaluationEnabled,
       jd: c.jd || detail?.jd || ""
     };
@@ -820,7 +848,7 @@ function buildActivePositionIdSet(positions) {
  *
  * 本次约定：每次刷新都要把 i 人事最新的画像配置带到 chat 上，因此不再只在「缺 chat」时调用：
  *   - payload 覆盖全部职位（老 chat + 新增），且必须带 jobProfileEnabled /
- *     positionHarnessProfileStatus / positionHarnessProfileId
+ *     positionHarnessProfileStatus / positionHarnessProfileId / harnessProfileVersion
  *   - 只有字段真的变化（或新增职位）才发请求，避免窗口聚焦刷新频繁写库
  *   - 详情接口失败时整轮跳过（避免把已有画像字段写成 null）
  *
@@ -845,11 +873,13 @@ async function syncChatPositions(applicationPositions, chatListItems, detailMap)
     const pid = p?.headcountId ?? p?.positionId;
     const detail = pid == null ? null : detailMap[String(pid)];
     const jobProfileEnabled = detail?.jobProfileEnabled ?? p.jobProfileEnabled;
+    const aiRecruitEnabled = detail?.aiRecruitEnabled ?? p.aiRecruitEnabled;
     return (
       pid != null &&
       pid !== "" &&
       !existingIds.has(String(pid)) &&
-      jobProfileEnabled === true
+      jobProfileEnabled === true &&
+      aiRecruitEnabled === true
     );
   });
 
@@ -877,10 +907,12 @@ async function syncChatPositions(applicationPositions, chatListItems, detailMap)
     jd: c.jd || "",
     jobProfileEnabled: c.jobProfileEnabled,
     positionHarnessProfileStatus: c.positionHarnessProfileStatus,
-    positionHarnessProfileId: c.positionHarnessProfileId
+    positionHarnessProfileId: c.positionHarnessProfileId,
+    harnessProfileVersion:
+      c.positionHarnessProfileVersionCode ?? c.harnessProfileVersion ?? null
   }));
 
-  // 新增职位：只为招聘侧已开启画像的职位创建；从详情接口 + application/position 补齐
+  // 新增职位：只为招聘侧已开启职位画像和 AI 寻聘的职位创建；从详情接口 + application/position 补齐
   const newPayload = missing.map((item) => {
     const pid = item.headcountId ?? item.positionId;
     const detail = detailMap[String(pid)] || {};
@@ -892,7 +924,9 @@ async function syncChatPositions(applicationPositions, chatListItems, detailMap)
       jobProfileEnabled: detail.jobProfileEnabled ?? item.jobProfileEnabled ?? null,
       positionHarnessProfileStatus:
         detail.positionHarnessProfileStatus ?? item.positionHarnessProfileStatus ?? null,
-      positionHarnessProfileId: item.positionHarnessProfileId ?? null
+      positionHarnessProfileId: item.positionHarnessProfileId ?? null,
+      harnessProfileVersion:
+        item.positionHarnessProfileVersionCode ?? item.harnessProfileVersion ?? null
     };
   });
 
@@ -900,9 +934,17 @@ async function syncChatPositions(applicationPositions, chatListItems, detailMap)
   if (chatData.length === 0) return { created: false };
 
   // diff：字段没变就不发请求（窗口聚焦刷新很频繁）
+  const profileMetaById = new Map();
+  for (const item of chatListItems || []) {
+    if (item?.positionId == null || item.positionId === "") continue;
+    profileMetaById.set(String(item.positionId), item);
+  }
   const nextSnapshot = new Map();
   for (const item of chatData) {
-    nextSnapshot.set(String(item.positionId), buildProfileSyncKey(item));
+    nextSnapshot.set(
+      String(item.positionId),
+      buildProfileSyncKey(item, profileMetaById.get(String(item.positionId)) || item)
+    );
   }
   const changed =
     missing.length > 0 ||
@@ -940,10 +982,18 @@ const loadChatList = async (opts = {}) => {
 
   try {
     const response = await getChatList();
-    console.log("获取聊天列表响应:", response);
+    console.log("获取聊天列表响应", {
+      success: response?.success,
+      code: response?.code,
+      count: Array.isArray(response?.data) ? response.data.length : 0
+    });
 
     if (response.success === "success" && response.data && Array.isArray(response.data)) {
-      console.log("原始聊天数据:", response.data);
+      console.log("原始聊天数据摘要", {
+        count: response.data.length,
+        chatIds: response.data.slice(0, 10).map((item) => maskLogIdentifier(item?.id || item?.chatId)),
+        positionIds: response.data.slice(0, 10).map((item) => maskLogIdentifier(item?.positionId))
+      });
 
       // 转换数据格式。
       // 注意 jd 字段后端不返，按 positionId 在 store.positionJdCache 里查（来源：
@@ -969,6 +1019,7 @@ const loadChatList = async (opts = {}) => {
             jd: cachedJd || item.jd || "",
             // 画像字段：后端直连下发时优先，后续会被 application/position + 详情接口覆盖
             jobProfileEnabled: item.jobProfileEnabled,
+            aiRecruitEnabled: item.aiRecruitEnabled,
             positionHarnessProfileStatus: item.positionHarnessProfileStatus,
             positionHarnessProfileId: item.positionHarnessProfileId,
             harnessProfileVersion: item.harnessProfileVersion,
@@ -1017,15 +1068,13 @@ const loadChatList = async (opts = {}) => {
 
       // ★ 用 noauth/application/position 做白名单和职位画像开关过滤：
       //   - positionId 不在在招职位列表（职位已关闭/移除）→ 隐藏
-      //   - jobProfileEnabled 不是 true（招聘侧未开启职位画像）→ 隐藏
+      //   - jobProfileEnabled 或 aiRecruitEnabled 不是 true → 隐藏
       //   - 接口不可用/失败 → activePositionIdSet 为 null → 不过滤，避免误隐藏全部
       //   - chat 没 positionId（理论上少见）→ 无从判定 → 保留
       const activePositionIdSet = buildActivePositionIdSet(applicationPositions);
       const visibleChatList = activePositionIdSet
-        ? chatListWithProfileFlags.filter(
-            (item) =>
-              !item.positionId ||
-              (activePositionIdSet.has(String(item.positionId)) && isJobProfileEnabled(item))
+        ? chatListWithProfileFlags.filter((item) =>
+            isVisibleApplicationChat(item, activePositionIdSet)
           )
         : chatListWithProfileFlags;
       const positionProfileAvailability = activePositionIdSet
@@ -1033,7 +1082,10 @@ const loadChatList = async (opts = {}) => {
         : POSITION_PROFILE_AVAILABILITY.UNKNOWN;
       store.commit("SET_POSITION_PROFILE_AVAILABILITY", positionProfileAvailability);
 
-      if (positionProfileAvailability === POSITION_PROFILE_AVAILABILITY.NONE_ENABLED) {
+      if (
+        positionProfileAvailability === POSITION_PROFILE_AVAILABILITY.NONE_ENABLED ||
+        visibleChatList.length === 0
+      ) {
         store.commit("SET_LATEST_CHAT_ID", "");
         store.commit("SET_LATEST_POSITION_ID", "");
         store.commit("SET_CHOSEN_JOB_ID", "");
@@ -1041,7 +1093,7 @@ const loadChatList = async (opts = {}) => {
       if (activePositionIdSet) {
         console.log(
           `[LeftMenu] 职位列表过滤：${formattedChatList.length} → ${visibleChatList.length}` +
-            `（按在招职位 + 职位画像开启状态，availability=${positionProfileAvailability}）`
+            `（按在招职位 + 职位画像开启 + AI 寻聘开启）`
         );
       }
 
@@ -1069,21 +1121,31 @@ const loadChatList = async (opts = {}) => {
         visibleThirdSwitchPlus.value &&
         isFromCandidateList.value
       ) {
-        const filteredList = [
-          visibleChatList.find((item) => item.positionId === headcountId.value)
-        ].filter(Boolean);
-        if (Array.isArray(filteredList) && filteredList.length === 1) {
-          // 仅定位到候选详情所属职位；切换职位时不自动填充 JD。
-          handleRecruitAction(filteredList[0], false);
+        const selection = resolvePreferredChatItem({
+          chatList: visibleChatList,
+          currentChatId: currentChatId.value,
+          chosenJobId: store.getters.getChosenJobId,
+          fallbackJobId: headcountId.value
+        });
+        if (selection.item && selection.source !== "current") {
+          // 用户已有有效选择时不覆盖；仅在无选择时定位候选人详情所属职位。
+          handleRecruitAction(selection.item, false);
         }
-        console.log(headcountId.value, "三方企业，候选人列表跳转定位职位:", filteredList[0]);
+        console.log(headcountId.value, "三方企业，候选人列表跳转定位职位:", {
+          source: selection.source,
+          job: selection.item
+        });
       }
     } else {
-      console.error("加载聊天列表失败, 响应不符合预期:", response);
+      console.error("加载聊天列表失败, 响应不符合预期", {
+        success: response?.success,
+        code: response?.code,
+        dataType: Array.isArray(response?.data) ? "array" : typeof response?.data
+      });
       notify.error("加载聊天列表失败");
     }
   } catch (e) {
-    console.error("加载聊天列表失败:", e);
+    console.error("加载聊天列表失败:", summarizeErrorForLog(e));
     notify.error("加载聊天列表失败，请稍后重试");
   } finally {
     loading.value = false;
@@ -1094,10 +1156,9 @@ const loadChatList = async (opts = {}) => {
 /**
  * 设置功能按钮点击（iHR / 客户端模式底部固定）。
  *
- * 打开 SettingsModal（渠道启停 + 运行策略设置）：
- *   - 当前仅 workPeriods 可编辑（GET/PUT /ai/runtimePolicy/config）
- *   - 其它策略字段（allowWeekend / strategy.* / stopConditions）由后端硬编码，只读展示
- *   - 接口契约：docs/05-api-contract.md §「查询/保存运行策略配置」(line 334-410)
+ * 打开 SettingsModal（渠道启停、权益采集和回复任务）：
+ *   - AI 寻聘执行窗口由任务筛选模式固定，不再提供旧运行时段配置
+ *   - 旧 /ai/runtimePolicy/config 接口仅为历史非 AI 任务保留
  */
 const settingsVisible = ref(false);
 const handleOpenSettings = () => {
@@ -1487,8 +1548,8 @@ const handleDelete = async (item) => {
 onMounted(() => {
   loadChatList();
 
-  // 不再无脑选第一个 —— 用户上次选中的职位由 vuex-persistedstate 自动从 localStorage
-  // 恢复（chatList.latestChatId 已在 store/index.js paths 持久化）。
+  // 不再无脑选第一个 —— 用户上次选中的职位由 vuex-persistedstate 从 localStorage
+  // 恢复（chatList.chosenJobId 在 store/index.js paths 中持久化）。
   // 如果 localStorage 没记录，currentChatId 保持空，右侧显示 ChatEmptyState 引导用户手动选。
 
   // Electron 自动更新接入（仅 client 模式有效）
@@ -1603,10 +1664,14 @@ watch(
     const chosenId = store.getters.getChosenJobId;
     if (!chosenId) return; // 没记录 → 让 currentChatId 保持空，触发 ChatEmptyState
 
-    const found = newChatList.find((c) => c && (c.positionId === chosenId || c.id === chosenId));
-    if (found) {
-      console.log("[LeftMenu] 按 chosenJobId 自动恢复上次选中职位:", found);
-      selectChat(found);
+    const selection = resolvePreferredChatItem({
+      chatList: newChatList,
+      currentChatId: currentChatId.value,
+      chosenJobId: chosenId
+    });
+    if (selection.item) {
+      console.log("[LeftMenu] 按 chosenJobId 自动恢复上次选中职位:", selection.item);
+      selectChat(selection.item);
     } else {
       console.log("[LeftMenu] chosenJobId 对应职位已不存在，清空 → 显示空状态");
       store.commit("SET_CHOSEN_JOB_ID", "");

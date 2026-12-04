@@ -4,6 +4,10 @@ import { job51FindJobDetailFN } from "src/pluginSrc/channels/Job51InfoManager";
 import { performanceMonitor } from 'src/utils/performanceMonitor';
 import { getResumeFileConfig } from 'src/config/resumeFileConfig.js';
 import { minifyHtml, lightMinify, deepMinify } from 'src/utils/htmlMinifier.js';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
 
 export function job51DomGenerator() {
   const { proxy } = getCurrentInstance();
@@ -51,7 +55,9 @@ export function job51DomGenerator() {
     
     try {
       const data = JSON.parse(resumeJsonStr);
-      console.log(data, 'generateJob51Resume');
+      console.log('generateJob51Resume', {
+        fieldCount: data && typeof data === 'object' ? Object.keys(data).length : 0
+      });
       
       const genderSvgUrl = await svgToBase64?.getSvgBase64(data?.sex_status !== "1" ? '/index/header/icons/geekMan.svg' : '/index/header/icons/geekWoman.svg');
 
@@ -259,7 +265,9 @@ export function job51DomGenerator() {
 
       // 组合所有HTML
       let htmlContent = headerHtml + intentionHtml + skillsHtml + workHtml + projectHtml + educationHtml + schoolSituationHtml + itSkillHtml + certificationHtml;
-        console.log(htmlContent, 'htmlContent');
+        console.log('job51 resume html generated', {
+          htmlLength: htmlContent.length
+        });
                   
       // 根据配置应用压缩
       if (config.html.minify) {
@@ -299,7 +307,7 @@ export function job51DomGenerator() {
 
       return htmlContent;
     } catch (error) {
-      console.error('解析前程无忧简历数据失败:', error);
+      console.error('解析前程无忧简历数据失败:', summarizeErrorForLog(error));
       throw new Error('前程无忧简历数据解析失败，请稍后重试');
     }
   }
@@ -307,7 +315,7 @@ export function job51DomGenerator() {
   // 前程无忧简历信息直接生成HTML文件
   const resumeGenerateHtmlFiles = async(resumes, isSingle) => {
     performanceMonitor.start('job51ResumeGenerateHtmlFiles');
-    console.log('开始生成前程无忧HTML文件...', resumes);
+    console.log('开始生成前程无忧HTML文件...', { resumeCount: resumes.length });
     
     if(resumes.length <= 0) return {}
 
@@ -323,18 +331,24 @@ export function job51DomGenerator() {
 
     performanceMonitor.start('job51DataFetching');
     if(isSingle) {
-      console.log('前程无忧单个相似简历模式开始获取数据...', resumes);
+      console.log('前程无忧单个相似简历模式开始获取数据...', {
+        resumeCount: resumes.length
+      });
       result.data = await Promise.all(resumes.map(async (item) => {
         return {
           resumeBlindId: item.id,
           content: JSON.stringify(await job51FindJobDetailFN(item)),
         }
       }))
-      console.log('前程无忧单个相似简历模式获取到简历数据:', result);
+      console.log('前程无忧单个相似简历模式获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     } else {
       console.log('前程无忧批量简历开始获取简历数据...');
       result = await getResumeBlindList(Object.keys(maps))
-      console.log('前程无忧批量简历获取到简历数据:', result);
+      console.log('前程无忧批量简历获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }
     performanceMonitor.end('job51DataFetching', { resumeCount: result.data?.length || 0 });
 
@@ -355,8 +369,11 @@ export function job51DomGenerator() {
       };
     }));
     
-    performanceMonitor.end('job51HtmlGeneration', { htmlCount: htmlContents.length, htmlContents });
-    console.log('所有前程无忧HTML生成完成，准备创建文件...', htmlContents);
+    performanceMonitor.end('job51HtmlGeneration', { htmlCount: htmlContents.length });
+    console.log('所有前程无忧HTML生成完成，准备创建文件...', {
+      htmlCount: htmlContents.length,
+      resumeIds: htmlContents.slice(0, 10).map((item) => maskLogIdentifier(item.id))
+    });
     
     // 直接返回HTML内容，不进行图片转换
     const finalResult = htmlContents.reduce((obj, item) => {

@@ -11,6 +11,10 @@
  *     能在一个地方看到请求参数、响应摘要、耗时、失败原因；
  *   - 简历 content / rawResume 这类大字段只打长度和关键 ID，避免控制台刷屏。
  */
+import {
+  redactSensitiveLogData,
+  summarizeErrorForLog
+} from "./logRedaction";
 
 const MAX_STRING = 300;
 const MAX_ARRAY = 10;
@@ -48,7 +52,19 @@ function summarizeTaskResumeRow(row) {
 function summarizeValue(key, value, depth) {
   if (value === null || value === undefined) return value;
   if (typeof value === "string") {
-    if (key === "content" || value.length > MAX_STRING) {
+    if (
+      [
+        "content",
+        "resumeContent",
+        "rawContent",
+        "html",
+        "bodyText",
+        "bodyJson",
+        "chatHistory",
+        "messages"
+      ].includes(key) ||
+      value.length > MAX_STRING
+    ) {
       return `<string len=${value.length}>`;
     }
     return value;
@@ -78,7 +94,7 @@ function summarizeValue(key, value, depth) {
 /** 把一个请求/响应对象转成适合打日志的摘要（大字段折叠、超长数组截断）。 */
 export function summarizePayload(payload) {
   if (payload === undefined) return undefined;
-  return summarizeValue("", payload, 0);
+  return redactSensitiveLogData(summarizeValue("", payload, 0));
 }
 
 function nowMs() {
@@ -124,8 +140,7 @@ export async function traceApiCall({
     const cost = Math.round(nowMs() - startedAt);
     console.warn(
       `[任务流程] [${tag}] !!! ${method} ${path} failed ${cost}ms | error=`,
-      e?.message || e,
-      e
+      summarizeErrorForLog(e)
     );
     throw e;
   }

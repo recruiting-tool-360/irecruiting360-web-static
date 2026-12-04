@@ -54,6 +54,9 @@
     <!-- 无UI的SSE管理组件 -->
     <SseManager ref="sseManagerRef"></SseManager>
 
+    <!-- Electron 客户端：AI 寻聘日计划、任务状态和回复候选人运行面板 -->
+    <AiRecruitRuntimePanel />
+
     <!-- 客户端模式下：i 人事 manage 未登录 / 会话失效时弹的"账号授权"框 -->
     <IhrAuthModal />
 
@@ -69,11 +72,16 @@ import { useStore } from "vuex";
 import LeftMenu from "layouts/menu/LeftMenu.vue";
 import IhrAuthModal from "src/components/clients/IhrAuthModal.vue";
 import ClientHeader from "src/components/clients/ClientHeader.vue";
+import AiRecruitRuntimePanel from "src/components/clients/AiRecruitRuntimePanel.vue";
 import { isElectronClient } from "src/util/openChannelLoginUrl";
 import { useUpdateResumeStatus } from "src/hooks/useUpdateResumeStatus";
 import { importResumeCallbackPlus } from "src/api/jobList/JobListApi";
-import { ensureBossJobList, bindBossLoginListener } from "src/util/automation/bossJobListAutoFetch";
 import { startBossResidentWatcher } from "src/util/automation/bossResidentWatcher";
+import {
+  ensureAiRecruitClientSession,
+  handleRecruitAuthFailureEvent
+} from "src/util/aiRecruitClientSession";
+import { startAiRecruitChannelSync } from "src/util/aiRecruitChannelSync";
 import { initJob51LoginWatcher } from "src/util/automation/job51LoginWatcher";
 import { initZhilianLoginWatcher } from "src/util/automation/zhilianLoginWatcher";
 import { applyChannelEnableConfig } from "src/util/applyChannelEnable";
@@ -81,15 +89,14 @@ import {
   isSameClientChannelConfig,
   normalizeClientChannelConfig
 } from "src/util/clientChannelAvailability";
+import { summarizeErrorForLog } from "src/util/logRedaction";
 import notify from "src/util/notify";
 const store = useStore();
 const router = useRouter();
 
-// 客户端模式：mount 时静默拉一次 BOSS 我的职位列表 + 监听 BOSS 登录成功后自动重拉
-// （隐藏 BrowserWindow + CDP，用户不可见；详见 src/util/automation/bossJobListAutoFetch.js）
-let unbindBossLogin = null;
-// BOSS 常驻登录态监视（main 常驻隐藏窗口加载职位列表页 → 检测登录失效 + 抓数据）的清理函数
+// BOSS 常驻登录态监视（main 后台可见主签加载职位列表页 → 检测登录失效）的清理函数
 let unbindBossResident = null;
+let unbindAiRecruitChannel = null;
 // 51job 登录态轮询（10s）的清理函数
 let unbindJob51Watcher = null;
 // 智联 登录态轮询（10s）的清理函数
@@ -97,6 +104,7 @@ let unbindZhilianWatcher = null;
 
 // 客户端模式：监听 deep link（用户在工作台再次点"打开 i 快招"或换职位推过来）
 let unbindDeepLink = null;
+let unbindIhrAuthExpired = null;
 
 /**
  * 已登录页面（用户已进入业务主页）收到 deep link 时的策略：
@@ -122,6 +130,10 @@ let unbindDeepLink = null;
  */
 async function closeIhrAuthModalIfTokenValid(reason) {
   if (!isElectronClient()) return;
+  if (store.state.AiRecruitClient?.recruitAuthFailure?.code) {
+    console.log(`[MainLayout] 招聘授权已失效，保留 IhrAuthModal（${reason}）`);
+    return;
+  }
   try {
     const ihrBridge = window?.api?.ihrBridge;
     // 拿不到状态接口：能进主页本身说明登录流程跑通了，保守直接关
@@ -140,7 +152,10 @@ async function closeIhrAuthModalIfTokenValid(reason) {
       );
     }
   } catch (e) {
-    console.warn("[MainLayout] closeIhrAuthModalIfTokenValid failed:", e?.message || e);
+    console.warn(
+      "[MainLayout] closeIhrAuthModalIfTokenValid failed:",
+      summarizeErrorForLog(e)
+    );
   }
 }
 
@@ -183,6 +198,23 @@ async function handleClientDeepLink(data) {
 
   // ★ 同一用户 → 静默走：缓存职位 JD + 触发 LeftMenu 刷新职位列表，不切页面
   console.log("[MainLayout] deep link same user, silent refresh chatList + cache JD");
+  const authorizationRecovered = Boolean(
+    store.state.AiRecruitClient?.recruitAuthFailure?.code
+  );
+  if (authorizationRecovered) {
+    try {
+      await ensureAiRecruitClientSession({
+        store,
+        force: true,
+        authorizationRecovered: true
+      });
+      console.log("[MainLayout] 招聘重新授权成功，客户端会话已重建");
+    } catch (error) {
+      store.commit("setIhrAuthModalVisible", true);
+      notify.error(error?.message || "招聘重新授权失败，请重新登录");
+      return;
+    }
+  }
   try {
     const positionIds = Array.isArray(data.payload.positionIds) ? data.payload.positionIds : [];
     if (positionIds.length > 0) {
@@ -191,12 +223,16 @@ async function handleClientDeepLink(data) {
       const ihrBridge = window?.api?.ihrBridge;
       if (ihrBridge?.getApplicationPosition) {
         const resp = await ihrBridge.getApplicationPosition();
+        const positionList = resp?.data?.list || resp?.data || [];
         console.log(
-          "[API-TRACE] GET /candidate/AiManager/client/noauth/application/position 返回值:",
-          resp
+          "[API-TRACE] GET /candidate/AiManager/client/noauth/application/position",
+          {
+            success: resp?.success === true,
+            positionCount: Array.isArray(positionList) ? positionList.length : 0,
+            requestedPositionCount: positionIds.length
+          }
         );
         if (resp?.success) {
-          const positionList = resp?.data?.list || resp?.data || [];
           if (Array.isArray(positionList) && positionList.length > 0) {
             const idSet = new Set(positionIds);
             const filtered = positionList.filter((p) =>
@@ -210,7 +246,10 @@ async function handleClientDeepLink(data) {
       }
     }
   } catch (e) {
-    console.warn("[MainLayout] silent rebuildPositionList failed:", e?.message || e);
+    console.warn(
+      "[MainLayout] silent rebuildPositionList failed:",
+      summarizeErrorForLog(e)
+    );
   }
   // 触发 LeftMenu watch 静默 loadChatList
   store.commit("triggerChatListRefresh");
@@ -285,7 +324,17 @@ iframeMsg.on("ihrSuccessIds", async (data, context) => {
             : "加入人才库失败（其他原因）"
       }))
     ];
-    console.log(data, "data-ihrSuccessIds", params);
+    console.log("[MainLayout] ihrSuccessIds", {
+      type: data?.type || "",
+      callbackCount: params.length,
+      successCount: Array.isArray(data?.successResumeIds) ? data.successResumeIds.length : 0,
+      repeatCount: Array.isArray(data?.failRepeatResumeIds)
+        ? data.failRepeatResumeIds.length
+        : 0,
+      failedCount: Array.isArray(data?.failOtherResumeIds)
+        ? data.failOtherResumeIds.length
+        : 0
+    });
 
     // ★ 全部失败（无成功项）且带 errorMsg（如全是「重复简历」）：不再调 importResume 回写接口，
     //   直接弹 errorMsg 提示。避免对纯失败结果多调一次没意义的回写。
@@ -322,7 +371,7 @@ iframeMsg.on("ihrSuccessIds", async (data, context) => {
       notify.error(`${actionName}失败`);
     }
   } catch (error) {
-    console.error("更新简历状态失败:", error);
+    console.error("更新简历状态失败:", summarizeErrorForLog(error));
     const actionName = data?.type === "ASSIGN_POSITIONS" ? "分配职位" : "加入人才库";
     notify.error(`${actionName}失败，请稍后重试`);
   }
@@ -388,8 +437,6 @@ onMounted(() => {
   // 首次触发一次检测
   handleScroll();
 
-  // 客户端模式：BOSS 已开启 + 已登录 → 隐藏窗口静默拉一次"我的职位"
-  // 不阻塞渲染；节流（5 分钟内已成功抓过则跳过）+ in-flight 去重在工具内部处理
   const inClient = isElectronClient();
   console.log(
     `[MainLayout] mounted: isElectronClient=${inClient}, ` +
@@ -401,6 +448,13 @@ onMounted(() => {
       }`
   );
   if (inClient) {
+    void ensureAiRecruitClientSession({ store }).catch((error) => {
+      console.warn(
+        "[MainLayout] AI 寻聘客户端会话恢复失败:",
+        summarizeErrorForLog(error)
+      );
+    });
+
     // 当前桌面端只开放 BOSS：首次进入默认启用 BOSS；暂时隐藏的渠道统一禁用，
     // 避免它们虽然不显示，仍在后台参与登录检测或创建搜索任务。
     const currentChannelConfig = store.getters.getUserChannelConfig || [];
@@ -414,15 +468,12 @@ onMounted(() => {
     //   NOT_LOGGED_IN 把弹框设 true，但进主页后没人关它。
     void closeIhrAuthModalIfTokenValid("mainlayout_mounted");
 
-    // 职位数据：进主页拉一次 + 监听 BOSS 登录态 false→true 自动再取一次。
-    void ensureBossJobList(store, { reason: "mainlayout_mounted" });
-    unbindBossLogin = bindBossLoginListener(store);
-
-    // ★ BOSS 常驻登录态监视：开了 BOSS 渠道时，main 启动一个常驻隐藏窗口加载
-    //   BOSS「我的职位列表」页（不关闭），**只读导航 URL** 判定登录失效（不打接口，避免被风控发现），
-    //   登录恢复时弹通知 + 把 channelConf.BOSS.login 翻 true（顺带触发 bindBossLoginListener 拉数据）。
+    // ★ BOSS 常驻登录态监视：开了 BOSS 渠道时，main 创建一个可见的 background BOSS
+    //   主签加载「我的职位列表」页（不切走 i快招），**只读导航 URL** 判定登录失效，
+    //   登录恢复时更新 channelConf.BOSS.login，并由 AI 寻聘同步流程自动触发快照采集。
     //   详见 src/util/automation/bossResidentWatcher.js
     unbindBossResident = startBossResidentWatcher(store);
+    unbindAiRecruitChannel = startAiRecruitChannelSync(store);
 
     // ★ 51job 登录态轮询：启用了 51job 渠道就每 10s 探测登录态。
     //   详见 src/util/automation/job51LoginWatcher.js
@@ -438,6 +489,23 @@ onMounted(() => {
         void handleClientDeepLink(data);
       });
     }
+
+    if (window?.api?.ihrBridge?.onAuthExpired) {
+      unbindIhrAuthExpired = window.api.ihrBridge.onAuthExpired((event) => {
+        void handleRecruitAuthFailureEvent(event, { store })
+          .then((result) => {
+            if (result?.handled) {
+              notify.warning("招聘授权已失效，当前任务已停止，请重新登录");
+            }
+          })
+          .catch((error) => {
+            console.warn(
+              "[MainLayout] 处理招聘授权失效失败:",
+              summarizeErrorForLog(error)
+            );
+          });
+      });
+    }
   }
 });
 
@@ -445,13 +513,13 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("scroll", handleScroll);
   visibleThirdSwitchPlus.value && window.addEventListener("popstate", handleIframeBack);
-  if (unbindBossLogin) {
-    unbindBossLogin();
-    unbindBossLogin = null;
-  }
   if (unbindBossResident) {
     unbindBossResident();
     unbindBossResident = null;
+  }
+  if (unbindAiRecruitChannel) {
+    unbindAiRecruitChannel();
+    unbindAiRecruitChannel = null;
   }
   if (unbindJob51Watcher) {
     unbindJob51Watcher();
@@ -468,6 +536,14 @@ onUnmounted(() => {
       /* ignore */
     }
     unbindDeepLink = null;
+  }
+  if (unbindIhrAuthExpired) {
+    try {
+      unbindIhrAuthExpired();
+    } catch (_e) {
+      /* ignore */
+    }
+    unbindIhrAuthExpired = null;
   }
 });
 </script>
