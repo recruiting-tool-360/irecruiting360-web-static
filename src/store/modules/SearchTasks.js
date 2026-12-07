@@ -4087,6 +4087,7 @@ const actions = {
         );
         commit("enqueue", task.taskId);
         void dispatch("processQueue");
+        return true;
       } else {
         console.log("[任务流程] [SearchTasks] resumeFromCurrent: 任务无可执行渠道或已终态，不连 SSE");
       }

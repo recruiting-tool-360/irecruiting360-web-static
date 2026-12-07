@@ -173,19 +173,19 @@ class CurrentTaskPoller {
             this.tickCount +
             ": 拿到 current taskId=" +
             taskId +
-            "，触发 resumeFromCurrent 入队执行 + 停轮询"
+            "，尝试恢复搜索任务"
         );
         // dispatch resumeFromCurrent 让 store 走完整的入队 + processQueue 逻辑
         // （它内部包含 channel 过滤 / hydrate tasksById / enqueue 等完整处理）
         try {
-          await this._store.dispatch("SearchTasks/resumeFromCurrent");
+          const queued = await this._store.dispatch("SearchTasks/resumeFromCurrent");
+          if (queued) this.stop("got-current");
         } catch (e) {
           console.warn(
-            "[任务流程] [CurrentTaskPoller] resumeFromCurrent 异常（但 poller 仍 stop）:",
+            "[任务流程] [CurrentTaskPoller] resumeFromCurrent 异常（继续轮询）:",
             e?.message || e
           );
         }
-        this.stop("got-current");
       } else {
         console.log(
           "[任务流程]", "[CurrentTaskPoller] tick " +
