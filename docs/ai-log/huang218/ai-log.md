@@ -93,3 +93,5 @@
 | 2026-12-02 | 回复候选人列表异步就绪               | 修复“未读”切换后 `.user-list` 短暂卸载再挂载仍被立即判失败的问题；激活未读后约 10 秒内轮询列表、URL、聊天壳层和未读状态，支持 `.user-container .user-list` 与 `.user-list`，超时才失败关闭。定向 20 个、全量 246 个 Node 测试、目标 ESLint、根 lint、Web build 和 Electron typecheck 通过；真实 BOSS 弱网重挂载待复测                                                                                                                                  | [2026-12-02-003](../../ai_log/huang218/2026-12-02-003-ai-recruit-reply-async-list-readiness.md)              |
 
 - 2026-12-07 [搜索轮询接受状态](../../ai_log/huang218/2026-12-07-001-ai-recruit-search-poller.md)
+
+- 2026-12-08 [客户端会话恢复](../../ai_log/huang218/2026-12-08-003-client-session-heartbeat-recovery.md)

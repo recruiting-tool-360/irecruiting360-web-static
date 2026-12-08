@@ -201,19 +201,20 @@ async function handleClientDeepLink(data) {
   const authorizationRecovered = Boolean(
     store.state.AiRecruitClient?.recruitAuthFailure?.code
   );
-  if (authorizationRecovered) {
-    try {
-      await ensureAiRecruitClientSession({
-        store,
-        force: true,
-        authorizationRecovered: true
-      });
-      console.log("[MainLayout] 招聘重新授权成功，客户端会话已重建");
-    } catch (error) {
+  try {
+    await ensureAiRecruitClientSession({
+      store,
+      force: authorizationRecovered,
+      authorizationRecovered,
+      verifyOnWake: true
+    });
+  } catch (error) {
+    if (authorizationRecovered) {
       store.commit("setIhrAuthModalVisible", true);
       notify.error(error?.message || "招聘重新授权失败，请重新登录");
       return;
     }
+    console.warn("[MainLayout] 唤醒客户端时会话校验失败", summarizeErrorForLog(error));
   }
   try {
     const positionIds = Array.isArray(data.payload.positionIds) ? data.payload.positionIds : [];

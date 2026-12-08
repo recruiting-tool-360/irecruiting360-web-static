@@ -33,11 +33,12 @@ const CLOSE_HEARTBEAT_WAIT_MS = 900;
 
 let storeRef = null;
 let heartbeatTimer = null;
-let heartbeatInflight = null;
+const heartbeatsBySession = new Map();
 let openInflight = null;
 let openInflightScopeKey = "";
 let openRequest = null;
 let heartbeatFailureCount = 0;
+let closeGeneration = 0;
 let pageHideHandlerInstalled = false;
 let appLifecycleHandlerInstalled = false;
 let onlineHandlerInstalled = false;
@@ -124,9 +125,9 @@ function sessionScopeKey(userScope, recruitCompanyId) {
   return `${userScope}|${recruitCompanyId}`;
 }
 
-function ensureOpenRequest(scopeKey, forceNew = false) {
-  if (forceNew || !openRequest || openRequest.scopeKey !== scopeKey) {
-    openRequest = { scopeKey, openRequestId: randomId() };
+function ensureOpenRequest(scopeKey, forceNew = false, replacesSession = "") {
+  if (forceNew || !openRequest || openRequest.scopeKey !== scopeKey || openRequest.replacesSession !== replacesSession) {
+    openRequest = { scopeKey, replacesSession, openRequestId: randomId() };
   }
   return openRequest.openRequestId;
 }
@@ -198,7 +199,9 @@ async function sendHeartbeat(state) {
   if (!client?.clientSessionId || !client?.sessionEpoch) return null;
   if (["CLOSED", "ERROR"].includes(String(client.state || ""))) return null;
 
+  const sessionKey = currentSessionKey(store);
   const recruitAccessTokenValid = await readRecruitAccessTokenValid();
+  if (currentSessionKey(store) !== sessionKey) return null;
   const heartbeatPayload = buildHeartbeatPayload(store, state, recruitAccessTokenValid);
   const response = await heartbeatAiRecruitClientSession(heartbeatPayload);
   const data = assertAiRecruitApiSuccess(response, {
@@ -279,16 +282,37 @@ async function sendHeartbeat(state) {
   return data;
 }
 
-function runHeartbeat() {
-  if (heartbeatInflight) return heartbeatInflight;
+// 仅显式的会话身份错误允许重建；连接超时、授权失败和任务租约错误另行处理。
+export function isInvalidAiRecruitSession(code) {
+  return ["CLIENT_SESSION_CLOSED", "CLIENT_SESSION_NOT_FOUND", "CLIENT_SESSION_EPOCH_MISMATCH"].includes(code);
+}
+
+function runHeartbeat(allowRecovery = true) {
   if (!hasActiveClientSession(storeRef)) return Promise.resolve(null);
-  heartbeatInflight = sendHeartbeat()
+  const store = storeRef;
+  const sessionKey = currentSessionKey(store);
+  if (heartbeatsBySession.has(sessionKey)) return heartbeatsBySession.get(sessionKey);
+  const generation = closeGeneration;
+  const stillCurrent = () => generation === closeGeneration && currentSessionKey(store) === sessionKey &&
+    !store.state.AiRecruitClient.recruitAuthFailure?.code;
+  const heartbeat = sendHeartbeat()
+    .catch(async (error) => {
+      if (!stillCurrent()) return null;
+      const { code } = normalizeAiRecruitApiError(error);
+      if (!allowRecovery || !isInvalidAiRecruitSession(code)) {
+        throw error;
+      }
+      // 保留旧标识直到建立成功；断网重试仍使用同一个替换请求号。
+      await ensureAiRecruitClientSession({ store, replacesSession: sessionKey });
+      return null;
+    })
     .catch((error) => {
       const normalized = normalizeAiRecruitApiError(
         error,
         "CLIENT_HEARTBEAT_FAILED",
         "客户端会话心跳失败"
       );
+      if (!stillCurrent()) return null;
       heartbeatFailureCount += 1;
       if (storeRef) {
         storeRef.commit("patchAiRecruitClientSession", {
@@ -299,15 +323,16 @@ function runHeartbeat() {
       return null;
     })
     .finally(() => {
-      heartbeatInflight = null;
+      heartbeatsBySession.delete(sessionKey);
     });
-  return heartbeatInflight;
+  heartbeatsBySession.set(sessionKey, heartbeat);
+  return heartbeat;
 }
 
-function scheduleHeartbeat() {
+function scheduleHeartbeat(allowImmediateRecovery = true) {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
-  void runHeartbeat();
   heartbeatTimer = setInterval(runHeartbeat, HEARTBEAT_INTERVAL_MS);
+  return runHeartbeat(allowImmediateRecovery);
 }
 
 function ensureChannelStateVersion(store) {
@@ -527,7 +552,7 @@ function installPageHideHeartbeat() {
   if (pageHideHandlerInstalled) return;
   pageHideHandlerInstalled = true;
   window.addEventListener("pagehide", () => {
-    void sendClosedHeartbeatKeepalive();
+    void closeAiRecruitClientSession("CLIENT_CLOSED", { keepalive: true });
   });
 }
 
@@ -589,6 +614,8 @@ export async function ensureAiRecruitClientSession(options = {}) {
   const scopeKey = sessionScopeKey(userScope, recruitCompanyId);
 
   const existing = store.state.AiRecruitClient;
+  if (options.replacesSession && (options.replacesSession !== currentSessionKey(store) ||
+      existing.recruitUserId !== userScope || existing.recruitCompanyId !== recruitCompanyId)) return null;
   if (existing.recruitAuthFailure?.code && options.authorizationRecovered !== true) {
     throw new AiRecruitApiError(
       "RECRUIT_AUTH_EXPIRED",
@@ -596,7 +623,7 @@ export async function ensureAiRecruitClientSession(options = {}) {
     );
   }
   if (
-    !options.force &&
+    !options.force && !options.replacesSession &&
     existing.clientSessionId &&
     existing.sessionEpoch > 0 &&
     existing.recruitCompanyId === recruitCompanyId &&
@@ -605,13 +632,14 @@ export async function ensureAiRecruitClientSession(options = {}) {
     !existing.recruitAuthFailure?.code
   ) {
     ensureChannelStateVersion(store);
-    scheduleHeartbeat();
+    const check = scheduleHeartbeat();
+    if (options.verifyOnWake) await check;
     installPageHideHeartbeat();
     installAppLifecycleHandler();
     return getAiRecruitClientSessionContext(store);
   }
 
-  if (existing.clientSessionId && existing.sessionEpoch > 0) {
+  if (!options.replacesSession && existing.clientSessionId && existing.sessionEpoch > 0) {
     await closeAiRecruitClientSession("SESSION_CONTEXT_CHANGED", {
       skipClearTimer: true
     });
@@ -634,7 +662,9 @@ export async function ensureAiRecruitClientSession(options = {}) {
     }
   }
 
-  const openRequestId = ensureOpenRequest(scopeKey, options.force === true);
+  const replacesSession = options.replacesSession || "";
+  const generation = closeGeneration;
+  const openRequestId = ensureOpenRequest(scopeKey, options.force === true, replacesSession);
   const clientInstanceId = options.clientInstanceId || getClientInstanceId(recruitCompanyId);
   const payload = {
     openRequestId,
@@ -646,12 +676,25 @@ export async function ensureAiRecruitClientSession(options = {}) {
   if (clientInstanceId) payload.clientInstanceId = clientInstanceId;
 
   openInflightScopeKey = scopeKey;
-  openInflight = openAiRecruitClientSession(payload)
-    .then((response) => {
+  async function requestActiveSession() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await openAiRecruitClientSession(payload);
       const data = assertAiRecruitApiSuccess(response, {
         fallbackCode: "CLIENT_SESSION_OPEN_FAILED",
         fallbackMessage: "创建 AI 寻聘客户端会话失败"
       });
+      if (!["CLOSED", "ERROR"].includes(data.state)) return data;
+      if (generation !== closeGeneration) return null;
+      payload.openRequestId = ensureOpenRequest(scopeKey, true, replacesSession);
+    }
+    throw new AiRecruitApiError("CLIENT_SESSION_CLOSED", "新建客户端会话已失效");
+  }
+
+  openInflight = requestActiveSession()
+    .then((data) => {
+      if (!data || generation !== closeGeneration ||
+          (replacesSession && currentSessionKey(store) !== replacesSession) ||
+          (store.state.AiRecruitClient.recruitAuthFailure?.code && !options.authorizationRecovered)) return null;
       if (!data.clientInstanceId || !data.clientSessionId || Number(data.sessionEpoch) <= 0) {
         throw new AiRecruitApiError(
           "CLIENT_SESSION_OPEN_FAILED",
@@ -659,6 +702,7 @@ export async function ensureAiRecruitClientSession(options = {}) {
         );
       }
       const channelStateVersion = nextAiRecruitChannelStateVersion(0);
+      if (replacesSession) store.commit("clearAiRecruitClientSession");
       saveClientInstanceId(recruitCompanyId, data.clientInstanceId);
       store.commit("setLastRecruitCompanyId", recruitCompanyId);
       store.commit("setAiRecruitClientSession", {
@@ -674,12 +718,13 @@ export async function ensureAiRecruitClientSession(options = {}) {
         recruitAuthFailure: null
       });
       heartbeatFailureCount = 0;
-      scheduleHeartbeat();
+      scheduleHeartbeat(!replacesSession);
       installPageHideHeartbeat();
       installAppLifecycleHandler();
       return getAiRecruitClientSessionContext(store);
     })
     .catch((error) => {
+      if (generation !== closeGeneration || (replacesSession && replacesSession !== currentSessionKey(store))) return null;
       const normalized = normalizeAiRecruitApiError(
         error,
         "CLIENT_SESSION_OPEN_FAILED",
@@ -700,6 +745,7 @@ export async function ensureAiRecruitClientSession(options = {}) {
 
 /** 主动结束当前客户端会话。正常退出时服务端会终止任务并发送通知。 */
 export async function closeAiRecruitClientSession(reason = "CLIENT_CLOSED", options = {}) {
+  closeGeneration += 1;
   if (!options.skipClearTimer && heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;

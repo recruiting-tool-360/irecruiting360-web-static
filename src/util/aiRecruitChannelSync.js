@@ -23,7 +23,7 @@ import {
   normalizeAiRecruitApiError,
   serializeAiRecruitApiError
 } from "src/util/aiRecruitApiError";
-import { ensureAiRecruitClientSession } from "src/util/aiRecruitClientSession";
+import { ensureAiRecruitClientSession, isInvalidAiRecruitSession } from "src/util/aiRecruitClientSession";
 
 // 临时关闭 BOSS 登录后的自动采集；恢复时改为 true 即可。
 const AUTO_BOSS_COLLECTION_ENABLED = false;
@@ -141,6 +141,8 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     jobSnapshotVersion,
     occurredAt: new Date().toISOString()
   });
+  const isCurrentSession = () => store.state.AiRecruitClient.clientSessionId === payload.clientSessionId &&
+    Number(store.state.AiRecruitClient.sessionEpoch) === payload.sessionEpoch;
   let data;
   try {
     const response = await reportAiRecruitChannelState(payload);
@@ -154,6 +156,12 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
       "CHANNEL_STATE_SYNC_FAILED",
       "BOSS 渠道状态同步失败"
     );
+    if (!isCurrentSession()) return null;
+    if (isInvalidAiRecruitSession(normalized.code)) {
+      // 新会话写入后，已有的 session watcher 会用当前登录周期的完整快照重新上报。
+      await ensureAiRecruitClientSession({ store, replacesSession: `${payload.clientSessionId}:${payload.sessionEpoch}` });
+      return null;
+    }
     if (normalized.code === "SESSION_CONTEXT_CHANGED" && !options.contextRetry) {
       await rebuildClientSessionAfterContextChange(store);
       return reportChannelState(store, channelLoginState, fullSnapshot, {
@@ -162,6 +170,7 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     }
     throw normalized;
   }
+  if (!isCurrentSession()) return null;
   store.commit("patchAiRecruitClientSession", {
     clientSessionId: data.clientSessionId || client.clientSessionId,
     sessionEpoch: data.sessionEpoch || client.sessionEpoch,
