@@ -1,6 +1,8 @@
 # irecruiting360-web-static：路线图
 
-最后更新：2026-12-07
+最后更新：2026-12-08
+
+- 已完成 AI 寻聘符合条件人才数量展示修复：状态卡完成态不再使用各渠道抓取数 `totalResultsCount`，改为使用评分批次完成事件回写的 `passedCount`；搜索和推荐完成态统一展示“已抓取 N 条符合条件人才数据”，与最终完成结果人数一致。目标文件 ESLint、`yarn build` 和差异检查通过；真实“抓取 10、通过 5”的 SSE 链路待复测。见 [2026-12-08-001](../../ai_log/huang218/2026-12-08-001-ai-recruit-qualified-count-display.md)。
 
 - 已完成 BOSS 职位分页内联购买权益：第一页继续先监听职位接口再点击职位管理菜单，每页响应后先检查开放购买职位；首次命中只触发一次“更多 → 剩余权益”，关闭抽屉后继续当前分页，正常路径不再额外进入职位列表或等待第二轮 `/job/data/list`。跨页单次命中测试、定向 28 个和全量 277 个 Node 测试通过；根 lint 0 error，目标 ESLint、语法、Web build 和差异检查通过；真实 Electron/BOSS 跨页触发与抽屉关闭后继续翻页待复测。见 [057](../../requirements/huang218/057-boss-pagination-inline-purchased-privileges.md)。
 
