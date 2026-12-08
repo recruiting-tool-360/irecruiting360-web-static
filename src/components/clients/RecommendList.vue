@@ -44,10 +44,6 @@
         <span class="rl-count">
           共 <strong>{{ bucket.geekList.length }}</strong> 人
         </span>
-        <span class="rl-meta" v-if="bucket.fetchedAt">
-          抓取于 {{ formatTime(bucket.fetchedAt) }}
-        </span>
-        <span class="rl-spacer" />
       </div>
 
       <!--
@@ -255,19 +251,6 @@ const errorMessage = computed(() => {
   return e.message || e.code || '未知错误';
 });
 
-function pad2(n) {
-  return String(n).padStart(2, '0');
-}
-
-function formatTime(ts) {
-  try {
-    const d = new Date(ts);
-    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  } catch (_e) {
-    return '';
-  }
-}
-
 function onCardClick(geek) {
   // 不再新开页签跳渠道详情页（渠道详情页参数已变更、前端无法复刻），
   // 改为弹窗自绘详情：把列表 geek 适配成生成器需要的 resume 形态后交给弹窗。
@@ -402,11 +385,6 @@ $neutral-900: #171717;
     color: $primary-600;
     font-weight: 800;
   }
-  .rl-meta {
-    font-size: 11px;
-    color: $neutral-400;
-  }
-  .rl-spacer { flex: 1; }
 }
 
 /**

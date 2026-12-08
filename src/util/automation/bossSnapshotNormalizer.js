@@ -5,6 +5,8 @@
  * 少量旧职位下拉需要的兼容字段和后续 V2.1 可直接消费的标准化字段。
  */
 
+import { isBossJobOpen } from "../bossSearchFilters.js";
+
 export const BOSS_SNAPSHOT_SCHEMA_VERSION = 1;
 export const BOSS_SNAPSHOT_ADAPTER_VERSION = "1.0.0-local";
 
@@ -169,7 +171,7 @@ export function parseBossRightsPage(viewRightsUrl) {
 
 export function normalizeBossJobStatus(value) {
   const status = Number(value);
-  if (status === 0) return BOSS_JOB_STATUS.OPEN;
+  if (isBossJobOpen(value)) return BOSS_JOB_STATUS.OPEN;
   if (status === 1 || status === 3) return BOSS_JOB_STATUS.NOT_OPEN;
   return BOSS_JOB_STATUS.UNKNOWN;
 }

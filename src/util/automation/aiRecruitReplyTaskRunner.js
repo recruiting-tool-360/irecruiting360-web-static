@@ -669,8 +669,18 @@ async function processReplyAttachment({
     identity,
     selector: inspected.selector,
   });
+  if (!screenshot?.complete) {
+    const error = new Error("附件截图未确认覆盖全文，已停止上传");
+    error.code = "ATTACHMENT_COVERAGE_UNVERIFIED";
+    throw error;
+  }
   logReplyTaskStep("candidate.attachment", "SCREENSHOT_READY", identity, {
     ...attachmentLogContext,
+    sliceCount: screenshot.sliceCount,
+    scrollPositions: screenshot.scrollPositions,
+    coveredHeight: screenshot.coveredHeight,
+    scrollHeight: screenshot.scrollHeight,
+    endReason: screenshot.endReason,
     width: Number(screenshot?.width || 0),
     height: Number(screenshot?.height || 0),
     bytes: Number(screenshot?.bytes || 0),
@@ -1520,6 +1530,7 @@ async function executeReplyScan(store, event) {
           identity,
           {
             ...candidateLogDetails,
+            ...error?.captureDiagnostics,
             errorCode: normalized.code,
             errorMessage: normalized.message,
           },

@@ -6,10 +6,26 @@ import {
   currentBusinessDate
 } from "./aiRecruitChannelStatePayload.js";
 
+import { normalizeBossJob } from "./automation/bossSnapshotNormalizer.js";
+
 const session = {
   clientSessionId: "session-1",
   sessionEpoch: 3
 };
+
+test("reports open BOSS jobs with status 0 or 2 in channel-state", () => {
+  const jobs = [0, 1, "2", 3, 99].map((jobStatus) =>
+    normalizeBossJob({ encryptJobId: `job-${jobStatus}`, jobStatus })
+  );
+  const payload = buildAiRecruitChannelStatePayload({
+    session,
+    channelLoginState: "LOGGED_IN",
+    channelStateVersion: 1,
+    jobSnapshotVersion: 1,
+    snapshot: { account: {}, jobs }
+  });
+  assert.deepEqual(payload.snapshot.jobs.map((job) => job.externalJobId), ["job-0", "job-2"]);
+});
 
 test("builds a full BOSS snapshot without raw sensitive URLs", () => {
   const payload = buildAiRecruitChannelStatePayload({

@@ -121,7 +121,7 @@ test("normalizeBossJob maps an open VIP_CREATED job to ACCOUNT_POOL", () => {
     {
       encryptJobId: "job-2",
       jobName: "后端开发工程师",
-      jobStatus: 0,
+      jobStatus: 2,
       viewRightsUrl: rightsUrl("/mpa/v3/html/vip/privilege/boss"),
     },
     { externalUserId: "658444611" }
@@ -138,7 +138,7 @@ test("normalizeBossJob keeps unknown status and closed rights safely", () => {
     {
       encryptJobId: "job-closed",
       jobName: "后端开发工程师",
-      jobStatus: 2,
+      jobStatus: 99,
       viewRightsUrl: rightsUrl("/mpa/v3/html/vip/privilege/boss"),
     },
     { externalUserId: "658444611" }
