@@ -2,6 +2,8 @@
 
 最后更新：2026-12-07
 
+- 账号和职位权益抽屉首次关闭超时后重新探测。仅在原页面仍能命中左侧遮罩时补点一次，记录两次探测和点击、轮询耗时。
+
 - 已完成 BOSS 职位分页内联购买权益：第一页继续先监听职位接口再点击职位管理菜单，每页响应后先检查开放购买职位；首次命中只触发一次“更多 → 剩余权益”，关闭抽屉后继续当前分页，正常路径不再额外进入职位列表或等待第二轮 `/job/data/list`。跨页单次命中测试、定向 28 个和全量 277 个 Node 测试通过；根 lint 0 error，目标 ESLint、语法、Web build 和差异检查通过；真实 Electron/BOSS 跨页触发与抽屉关闭后继续翻页待复测。见 [057](../../requirements/huang218/057-boss-pagination-inline-purchased-privileges.md)。
 
 - 已完成 BOSS 权益抽屉左侧遮罩关闭：账号权益和职位权益归一化后，分别识别对应 H5 iframe 和 `.iframe-box-shade`，只在抽屉左侧安全区通过 CDP 鼠标三连关闭，并以 iframe 与遮罩同时消失作为成功条件；无安全点或关闭超时失败关闭。定向 5 个、全量 276 个 Node 测试通过；根 lint 0 error，目标 ESLint、语法、Web build 和差异检查通过；真实 Electron/BOSS 两类权益抽屉关闭及后续完整采集待复测。见 [056](../../requirements/huang218/056-boss-rights-drawer-dismiss.md)。

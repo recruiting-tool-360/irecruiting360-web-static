@@ -1310,10 +1310,12 @@ async function clickBossText(tabId, text, opts = {}) {
   }
 }
 
-async function closeBossRightsDrawerOrFail(tabId, step, signal) {
+async function closeBossRightsDrawerOrFail(tabId, step, signal, allowedPaths) {
   return runBossCollectionStep(step, async () => {
     const result = await closeBossRightsDrawer(tabId, {
       signal,
+      allowedPaths,
+      onDiagnostic: (details) => logBossCollectionStep(step, "PROBE", details),
       openWaitMs: 1_200,
       closeTimeoutMs: 3_000,
       pollMs: 100,
@@ -2751,7 +2753,8 @@ async function collectBossAccountPrivileges(
   await closeBossRightsDrawerOrFail(
     tabId,
     "accountPrivileges.close_rights_drawer",
-    signal
+    signal,
+    BOSS_ACCOUNT_PRIVILEGES_ALLOWED_PATHS
   );
   throwIfAborted(signal);
   return normalized;
@@ -2923,7 +2926,8 @@ async function collectPurchasedJobPrivilegesAttempt(
     await closeBossRightsDrawerOrFail(
       tabId,
       "purchased.close_rights_drawer",
-      signal
+      signal,
+      ["/web/chat/job/list"]
     );
     throwIfAborted(signal);
     return normalized;

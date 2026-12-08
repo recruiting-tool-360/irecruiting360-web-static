@@ -139,6 +139,8 @@ export function buildBossRightsDrawerProbeScript() {
       };
     }
     return {
+      origin: location.origin,
+      pathname: location.pathname,
       open: Boolean(drawer),
       shadeVisible: shades.length > 0,
       viewport: viewport,
@@ -161,10 +163,19 @@ async function readProbe(tabId) {
       result?.error?.message || "读取 BOSS 权益抽屉状态失败"
     );
   }
-  return result.result || { open: false, shadeVisible: false };
+  if (
+    typeof result.result?.open !== "boolean" ||
+    typeof result.result?.shadeVisible !== "boolean"
+  ) {
+    throw createCloseError(
+      "BOSS_RIGHTS_DRAWER_PROBE_FAILED",
+      "权益抽屉探测结果不完整"
+    );
+  }
+  return result.result;
 }
 
-async function sendMouseClick(tabId, point, pressHoldMs) {
+async function sendMouseClick(tabId, point, pressHoldMs, signal) {
   const automation = window.api.automation;
   const base = {
     tabId,
@@ -188,6 +199,7 @@ async function sendMouseClick(tabId, point, pressHoldMs) {
       moved?.error?.message || "移动鼠标到 BOSS 权益遮罩失败"
     );
   }
+  throwIfAborted(signal);
   const pressed = await automation.sendCdp({
     ...base,
     params: { ...base.params, type: "mousePressed" },
@@ -211,12 +223,12 @@ async function sendMouseClick(tabId, point, pressHoldMs) {
   }
 }
 
-async function waitForDrawerClosed(tabId, timeoutMs, pollMs, signal) {
+async function waitForDrawerClosed(probePage, timeoutMs, pollMs, signal) {
   const startedAt = Date.now();
   let last = null;
   while (Date.now() - startedAt < timeoutMs) {
     throwIfAborted(signal);
-    last = await readProbe(tabId);
+    last = await probePage();
     if (!last.open && !last.shadeVisible) return last;
     await sleep(pollMs);
   }
@@ -234,6 +246,8 @@ export async function closeBossRightsDrawer(
     closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
     pollMs = DEFAULT_POLL_MS,
     pressHoldMs = 55,
+    allowedPaths,
+    onDiagnostic,
     signal,
   } = {}
 ) {
@@ -250,11 +264,31 @@ export async function closeBossRightsDrawer(
   }
 
   try {
+    let initialPage;
+    const probePage = async () => {
+      throwIfAborted(signal);
+      const probe = await readProbe(tabId);
+      throwIfAborted(signal);
+      const path = probe.pathname?.replace(/\/+$/, "");
+      if (
+        (allowedPaths && !allowedPaths.includes(path)) ||
+        (initialPage &&
+          (probe.origin !== initialPage.origin ||
+            probe.pathname !== initialPage.pathname))
+      ) {
+        throw createCloseError(
+          "BOSS_RIGHTS_DRAWER_ROUTE_CHANGED",
+          "关闭权益抽屉时页面已变化"
+        );
+      }
+      initialPage ??= probe;
+      return probe;
+    };
     let probe = null;
     const openStartedAt = Date.now();
     while (Date.now() - openStartedAt < openWaitMs) {
       throwIfAborted(signal);
-      probe = await readProbe(tabId);
+      probe = await probePage();
       if (probe.open && probe.shadeVisible && probe.point) break;
       await sleep(pollMs);
     }
@@ -276,32 +310,59 @@ export async function closeBossRightsDrawer(
         errorMessage: "权益抽屉已打开，但未找到可点击的页面遮罩",
       };
     }
-    const hitClasses = String(probe?.hit?.className || "")
-      .split(/\s+/)
-      .filter(Boolean);
-    if (!probe?.point || !hitClasses.includes("iframe-box-shade")) {
-      return {
-        closed: false,
-        errorCode: "BOSS_RIGHTS_DRAWER_SAFE_POINT_NOT_FOUND",
-        errorMessage: "权益抽屉左侧未找到可安全点击的遮罩区域",
-      };
-    }
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const safe =
+        probe.open &&
+        probe.shadeVisible &&
+        probe.point &&
+        String(probe.hit?.className || "")
+          .split(/\s+/)
+          .includes("iframe-box-shade");
+      if (!safe) {
+        onDiagnostic?.({
+          attempt,
+          before: probe,
+          openWaitMs: Date.now() - openStartedAt,
+        });
+        return {
+          closed: false,
+          errorCode:
+            attempt === 1
+              ? "BOSS_RIGHTS_DRAWER_SAFE_POINT_NOT_FOUND"
+              : "BOSS_RIGHTS_DRAWER_REMAINS",
+          errorMessage: "权益抽屉未关闭，当前没有安全的遮罩点击位置",
+        };
+      }
 
-    await sendMouseClick(tabId, probe.point, pressHoldMs);
-    const remaining = await waitForDrawerClosed(
-      tabId,
-      closeTimeoutMs,
-      pollMs,
-      signal
-    );
-    if (!remaining?.open && !remaining?.shadeVisible) {
-      return { closed: true, point: probe.point };
+      const clickStarted = Date.now();
+      await sendMouseClick(tabId, probe.point, pressHoldMs, signal);
+      const waitStarted = Date.now();
+      const after = await waitForDrawerClosed(
+        probePage,
+        closeTimeoutMs,
+        pollMs,
+        signal
+      );
+      onDiagnostic?.({
+        attempt,
+        before: probe,
+        after,
+        clickMs: waitStarted - clickStarted,
+        pollMs: Date.now() - waitStarted,
+        elapsedMs: Date.now() - openStartedAt,
+      });
+      if (after && !after.open && !after.shadeVisible) {
+        return { closed: true, point: probe.point };
+      }
+      if (attempt === 1) {
+        probe = await probePage();
+        if (!probe.open && !probe.shadeVisible) return { closed: true };
+      }
     }
     return {
       closed: false,
       errorCode: "BOSS_RIGHTS_DRAWER_REMAINS",
       errorMessage: "点击抽屉左侧遮罩后，权益抽屉或遮罩仍未关闭",
-      point: probe.point,
     };
   } catch (error) {
     return {

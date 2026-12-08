@@ -565,7 +565,12 @@ function measureResumeSlice(options) {
     canvasBounds.bottom,
     window.innerHeight
   );
-  for (const element of ancestors) {
+  const heightClipTrace = {
+    minimumHeight: Math.min(120, Math.ceil(rootBounds.height)),
+    initial: { top, bottom, height: bottom - top },
+    layers: [],
+  };
+  for (const [ancestorIndex, element] of ancestors.entries()) {
     const bounds = globalBounds(element);
     const style = element.ownerDocument.defaultView.getComputedStyle(element);
     const isFrame = element.tagName === "IFRAME";
@@ -577,11 +582,27 @@ function measureResumeSlice(options) {
       );
     }
     if (isFrame || /auto|scroll|hidden|clip|overlay/.test(style.overflowY)) {
+      const previousTop = top;
+      const previousBottom = bottom;
       top = Math.max(top, bounds.top + element.clientTop);
       bottom = Math.min(
         bottom,
         bounds.top + element.clientTop + element.clientHeight
       );
+      if (top !== previousTop || bottom !== previousBottom) {
+        heightClipTrace.layers.push({
+          ancestorIndex,
+          tag: element.tagName,
+          className: String(element.className || "").slice(0, 160),
+          documentPath: element.ownerDocument.defaultView.location?.pathname,
+          overflowY: style.overflowY,
+          boundsTop: bounds.top,
+          clientTop: element.clientTop,
+          clientHeight: element.clientHeight,
+          before: { top: previousTop, bottom: previousBottom, height: previousBottom - previousTop },
+          after: { top, bottom, height: bottom - top },
+        });
+      }
     }
   }
   const rect = {
@@ -650,6 +671,7 @@ function measureResumeSlice(options) {
     },
     rootBounds,
     clippedRect: rect,
+    heightClipTrace: rect.height < heightClipTrace.minimumHeight ? heightClipTrace : undefined,
     readiness,
     revealActions,
     frameAdjustments,
@@ -761,7 +783,7 @@ const ATTACHMENT_SCROLL_STEP_RATIO = 0.42;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-03-offscreen-recovery-v22";
+  "2026-12-08-height-clip-trace-v23";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-03-pdf-scroller-stitch-v1";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
@@ -1549,6 +1571,7 @@ export async function captureBossResumeLongScreenshot(
       state?.diagnostics?.selectedCanvasRect || state?.canvasBounds,
     rootBounds: state?.diagnostics?.rootBounds || state?.rootBounds,
     clippedRect: state?.diagnostics?.clippedRect,
+    heightClipTrace: state?.diagnostics?.heightClipTrace,
     ancestors: state?.diagnostics?.ancestors?.slice(0, 8),
     frameAdjustments:
       state?.frameAdjustments || state?.diagnostics?.frameAdjustments,

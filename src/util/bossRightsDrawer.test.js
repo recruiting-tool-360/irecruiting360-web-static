@@ -127,12 +127,75 @@ test("BOSS rights drawer refuses to click when no safe shade point exists", asyn
     });
 
     assert.equal(result.closed, false);
-    assert.equal(
-      result.errorCode,
-      "BOSS_RIGHTS_DRAWER_SAFE_POINT_NOT_FOUND"
-    );
+    assert.equal(result.errorCode, "BOSS_RIGHTS_DRAWER_SAFE_POINT_NOT_FOUND");
     assert.equal(cdpCount, 0);
   } finally {
     delete globalThis.window;
   }
 });
+
+for (const scenario of [
+  "retry",
+  "shade-only",
+  "route-change",
+  "cancel",
+  "already-closed",
+  "still-open",
+]) {
+  test("BOSS drawer close after timeout: " + scenario, async (t) => {
+    const controller = new AbortController();
+    const open = {
+      open: true,
+      shadeVisible: true,
+      pathname: "/jobs",
+      point: { x: 20, y: 30 },
+      hit: { className: "iframe-box-shade" },
+    };
+    let probes = 0;
+    const pressed = [];
+    t.after(() => {
+      delete globalThis.window;
+    });
+    globalThis.window = {
+      api: {
+        automation: {
+          evalOnTab: async () => {
+            probes++;
+            let result = open;
+            if (probes === 2 || probes === 4)
+              await new Promise((resolve) => setTimeout(resolve, 5));
+            if (probes >= 3) {
+              result = { ...open, point: { x: 40, y: 30 } };
+              if (scenario === "cancel") controller.abort();
+              if (scenario === "route-change") result.pathname = "/elsewhere";
+              if (scenario === "shade-only") result.open = false;
+              if (
+                scenario === "already-closed" ||
+                (scenario === "retry" && probes >= 4)
+              ) {
+                result.open = result.shadeVisible = false;
+              }
+            }
+            return { ok: true, result };
+          },
+          sendCdp: async ({ params }) => {
+            if (params.type === "mousePressed") pressed.push(params.x);
+            return { ok: true };
+          },
+        },
+      },
+    };
+    const result = await closeBossRightsDrawer("tab", {
+      pollMs: 1,
+      closeTimeoutMs: 2,
+      pressHoldMs: 1,
+      allowedPaths: ["/jobs"],
+      signal: controller.signal,
+    });
+    assert.equal(result.closed, ["retry", "already-closed"].includes(scenario));
+    assert.deepEqual(
+      pressed,
+      ["retry", "still-open"].includes(scenario) ? [20, 40] : [20]
+    );
+  });
+}
