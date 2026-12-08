@@ -104,6 +104,11 @@ const updateChannelScore = (msg) => {
   allChannelRef.updateResumeScoreFN({ id: resumeId, score: msg.score })
 }
 
+const countOrZero = (value) => {
+  const count = Number(value)
+  return Number.isFinite(count) ? count : 0
+}
+
 // 退出登录函数 - 从Header.vue复制过来的逻辑
 async function logout() {
   await teardownAiRecruitClientForLogout('USER_LOGOUT_SSE_AUTH_ERROR');
@@ -283,9 +288,22 @@ function handleSseMessage(data) {
           updateChannelScore(message.data);
           break;
         case 'RESUME_SCORE_BATCH_COMPLETED': {
-          // 实际消费方是 src/util/scoringBatch.js 的 waitForScoreBatchCompleted，
-          // 这里只打日志，避免落进 default 被当成"未知场景"。
           const d = message.data || {};
+          const taskId = d.taskId == null ? '' : String(d.taskId)
+          if (!taskId) {
+            console.warn('[任务流程] [SseManager] RESUME_SCORE_BATCH_COMPLETED 缺少 taskId:', d)
+            break
+          }
+          store.commit('SearchTasks/patchTask', {
+            taskId,
+            patch: {
+              scoreTotalCount: countOrZero(d.totalCount),
+              scoreCompletedCount: countOrZero(d.completedCount),
+              passedCount: countOrZero(d.passedCount),
+              failedCount: countOrZero(d.failedCount),
+              filteredCount: countOrZero(d.filteredCount)
+            }
+          })
           console.log(
             `[任务流程] [SseManager] 评分批次完成 taskId=${d.taskId ?? '-'} scoreBatchNo=${
               d.scoreBatchNo ?? '-'

@@ -5,6 +5,24 @@
 ### 2026-12-07 权益抽屉关闭恢复
 
 账号和职位权益抽屉首次关闭超时后重新探测。仅在原页面仍能命中左侧遮罩时补点一次，记录两次探测和点击、轮询耗时。
+### 2026-12-08 AI 寻聘符合条件人才数量展示
+
+#### 修复
+
+- 状态卡完成态不再使用各渠道抓取数 `totalResultsCount` 展示最终结果，改为读取评分批次完成统计 `passedCount`。
+- SSE 收到 `RESUME_SCORE_BATCH_COMPLETED` 后按 `taskId` 回写 `scoreTotalCount`、`scoreCompletedCount`、`passedCount`、`failedCount` 和 `filteredCount`，使完成前的状态卡与最终完成结果使用同一人物数量口径。
+- 搜索和推荐完成态统一展示“已抓取 N 条符合条件人才数据”；评分完成事件到达前显示“正在确认符合条件人才数据...”。
+
+#### 验证
+
+- 目标文件 ESLint 0 error。
+- `yarn build` 成功，保留仓库既有 CSS、browserslist 和大 chunk warning。
+- `git diff --check` 通过。
+- 真实“全渠道抓取 10、最终符合条件 5”的 SSE 链路待复测。
+
+#### 数据影响
+
+- 不新增或修改后端接口、表、字段、索引、唯一键和数据库迁移。
 
 ### 2026-12-03 BOSS 职位分页内联购买权益
 
