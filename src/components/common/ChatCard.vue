@@ -157,8 +157,9 @@
                   v-if="resolveCardProfile(msg) || currentProfileLockType"
                   :ref="(el) => setProfileCardRef(msg, el)"
                   :profile="resolveCardProfile(msg)"
-                  :version="msg.harnessProfileVersion"
+                  :version="resolveCardVersion(msg)"
                   :enabled="currentProfileEnabled"
+                  :editable="index === displayMessages.length - 1"
                   :lock-type="currentProfileLockType"
                   @copy="handleProfileCopy"
                   @save="(payload) => handleProfileSave(msg, payload)"
@@ -850,25 +851,37 @@ function unlockActionPanel(msg) {
   nextTick(unlock);
 }
 
-/** 单条消息对应的画像：本地覆盖 > 消息自带 positionProfile > harnessPositionProfile > 当前会话画像 */
-function resolveMessageProfile(msg) {
+/** 单条消息对应的画像：本地覆盖 > 消息自带 positionProfile > harnessPositionProfile */
+function resolveOwnProfile(msg) {
   if (!msg) return null;
   if (msg.id && profileOverrideByMsgId.value[msg.id]) {
     return profileOverrideByMsgId.value[msg.id];
   }
-  const own = extractProfile(msg.positionProfile) || extractProfile(msg.harnessPositionProfile);
-  if (own) return own;
-  return currentHarnessProfile.value;
+  return extractProfile(msg.positionProfile) || extractProfile(msg.harnessPositionProfile);
+}
+
+const firstProfileCard = computed(() => {
+  // 更早的历史还未加载时，当前页第一张卡未必是会话首卡。
+  if (historyPagination.value.hasNext) return null;
+  return displayMessages.value.find(
+    (msg) => msg.type === "bot" && msg.content?.includes?.("[&AI_SEARCH&]")
+  );
+});
+
+function resolveCardVersion(msg) {
+  if (msg.harnessProfileVersion) return msg.harnessProfileVersion;
+  if (msg !== firstProfileCard.value || resolveOwnProfile(msg)) return "";
+  return currentHarnessProfile.value?.version || "";
 }
 
 /**
  * 卡片数据源优先级：
- *   1. 本地保存覆盖 / 消息自带 positionProfile / getChatHistory.harnessPositionProfile.profile
+ *   1. 本地保存覆盖或消息自己的画像；仅首卡可使用当前会话画像
  *   2. 后端还没返回画像时，用 [&AI_SEARCH&] 的旧 JD 结构映射成 13 维（缺的维度补「不限」）
  *   3. 都拿不到返回 null → 走 markdown fallback
  */
 function resolveCardProfile(msg) {
-  const profile = resolveMessageProfile(msg);
+  const profile = resolveOwnProfile(msg) || (msg === firstProfileCard.value && currentHarnessProfile.value?.profile);
   if (profile) return profile;
   if (!msg?.content || !msg.content.includes("[&AI_SEARCH&]")) return null;
   return legacyProfileFromParsed(parseAISearchJD(msg.content));
@@ -1492,7 +1505,7 @@ async function persistProfile(msg, payload) {
         };
         profilePublishedByMsgId.add(msg.id);
       }
-      currentHarnessProfile.value = profile;
+      currentHarnessProfile.value = { profile, version: result.version };
       if (msg) {
         msg.positionProfile = profile;
         if (result.version) msg.harnessProfileVersion = result.version;
@@ -3150,9 +3163,12 @@ const loadHistory = async () => {
     }
 
     // 职位画像：兼容顶层 positionProfile / harnessPositionProfile / profile
-    currentHarnessProfile.value = extractProfile(
-      data?.positionProfile || data?.harnessPositionProfile || data?.profile || null
-    );
+    const source = data?.positionProfile || data?.harnessPositionProfile || data?.profile;
+    const profile = extractProfile(source);
+    currentHarnessProfile.value = profile ? {
+      profile,
+      version: source === data?.harnessPositionProfile ? source.profileVersion : null
+    } : null;
 
     if (data?.chatHistory?.length) {
       data.chatHistory.forEach((msg) => {
@@ -3345,6 +3361,7 @@ const setMsgContainer = (msg) => {
       "searchConditionId",
       "previousSearchTaskId",
       "searchReady",
+      "harnessProfileVersion",
       "profileChanged"
     ].forEach((field) => {
       if (msg[field] != null) target[field] = msg[field];

@@ -37,7 +37,7 @@
             <q-icon name="content_copy" size="13px" />
             <span>复制</span>
           </button>
-          <button class="hdr-btn" type="button" :disabled="!enabled" @click="startEdit">
+          <button v-if="editable" class="hdr-btn" type="button" :disabled="!enabled" @click="startEdit">
             <q-icon name="edit" size="13px" />
             <span>编辑</span>
           </button>
@@ -257,6 +257,10 @@ const props = defineProps({
     type: String,
     default: ""
   },
+  editable: {
+    type: Boolean,
+    default: false
+  },
   enabled: {
     type: Boolean,
     default: true
@@ -365,14 +369,17 @@ watch(
 );
 
 watch(
-  () => props.enabled,
+  () => props.enabled && props.editable,
   (on) => {
-    if (!on) isEditing.value = false;
+    if (!on && isEditing.value) {
+      isEditing.value = false;
+      applyProfile(props.profile);
+    }
   }
 );
 
 function startEdit() {
-  if (!props.enabled) return;
+  if (!props.enabled || !props.editable) return;
   if (savePending.value) return;
   collapsed.value = false;
 
@@ -493,7 +500,7 @@ function buildPayload() {
 
 /** 头部「保存修改」：仅通知父组件发起后端保存，失败时保持当前编辑态。 */
 function saveEdit() {
-  if (!canSave.value || savePending.value) return false;
+  if (!props.enabled || !props.editable || !isEditing.value || !canSave.value || savePending.value) return false;
   savePending.value = true;
   emit("save", buildPayload());
   return true;
