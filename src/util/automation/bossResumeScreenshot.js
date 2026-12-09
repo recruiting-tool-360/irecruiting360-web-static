@@ -796,7 +796,7 @@ const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
   "2026-12-09-recommend-frame-viewport-v24";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
-  "2026-12-08-verified-attachment-scroll-v4";
+  "2026-12-09-verified-attachment-scroll-v5";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
 const BOSS_PDF_SCROLLER_SELECTOR = ".bzl-office-pdf";
 
@@ -2624,6 +2624,18 @@ export async function captureBossReplyAttachmentLongScreenshot(
         const frame = dialog?.querySelector('iframe.attachment-iframe');
         const loading = dialog?.querySelector('.data-tips .attachment-blank');
         const rect = frame?.getBoundingClientRect?.();
+        const bounds = (left, top, width, height) => ({
+          left, top, right: left + width, bottom: top + height, width, height
+        });
+        const ready = Boolean(dialog && frame && isVisible(frame) && !isVisible(loading));
+        const viewport = {
+          window: bounds(0, 0, innerWidth, innerHeight),
+          iframe: rect ? bounds(rect.left, rect.top, rect.width, rect.height) : null,
+          iframeClient: frame ? bounds(0, 0, frame.clientWidth, frame.clientHeight) : null,
+          scrollerInFrame: null,
+          scrollerInWindow: null,
+          failedChecks: []
+        };
         let captureRect = null;
         let innerDocAccessible = false;
         let innerScrollerClass = '';
@@ -2665,13 +2677,28 @@ export async function captureBossReplyAttachmentLongScreenshot(
               const x = rect.left + frame.clientLeft + left;
               const y = rect.top + frame.clientTop + top;
               const width = scroller.clientWidth;
-              // Only use a fully visible, unscaled scroll viewport for document coordinates.
-              if (Math.abs(frame.offsetHeight - rect.height) < 1 &&
-                  Math.abs(frame.offsetWidth - rect.width) < 1 &&
-                  left >= 0 && top >= 0 && left + width <= frame.clientWidth + 1 &&
-                  top + innerClientHeight <= frame.clientHeight + 1 &&
-                  x >= 0 && y >= 0 && x + width <= innerWidth + 1 &&
-                  y + innerClientHeight <= innerHeight + 1) {
+              viewport.scrollerInFrame = bounds(left, top, width, innerClientHeight);
+              viewport.scrollerInWindow = bounds(x, y, width, innerClientHeight);
+              const check = (name, differencePx, tolerancePx, strict = false) => {
+                if (strict ? differencePx >= tolerancePx : differencePx > tolerancePx) {
+                  viewport.failedChecks.push({ name, differencePx, tolerancePx });
+                }
+              };
+              check('iframe.scaleHeight', Math.abs(frame.offsetHeight - rect.height), 1, true);
+              check('iframe.scaleWidth', Math.abs(frame.offsetWidth - rect.width), 1, true);
+              check('scroller.width', 1 - width, 0);
+              check('scroller.height', 1 - innerClientHeight, 0);
+              check('scroller.scrollHeight', innerClientHeight - innerScrollHeight, 0);
+              for (const [name, area, limit] of [
+                ['iframe', viewport.scrollerInFrame, viewport.iframeClient],
+                ['window', viewport.scrollerInWindow, viewport.window]
+              ]) {
+                check(name + '.left', limit.left - area.left, 0);
+                check(name + '.top', limit.top - area.top, 0);
+                check(name + '.right', area.right - limit.right, 1);
+                check(name + '.bottom', area.bottom - limit.bottom, 1);
+              }
+              if (!viewport.failedChecks.length) {
                 captureRect = { x, y, width, height: innerClientHeight };
                 const recovery = ${JSON.stringify(recovery)};
                 if (recovery && scroller === preferred &&
@@ -2692,7 +2719,8 @@ export async function captureBossReplyAttachmentLongScreenshot(
         } catch {}
         return {
           ok: Boolean(dialog && frame && isVisible(frame)),
-          ready: Boolean(dialog && frame && isVisible(frame) && !isVisible(loading)),
+          ready,
+          viewport,
           innerDocAccessible,
           captureRect,
           innerScrollerClass,
@@ -2736,8 +2764,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
     let stableReads = 0;
     for (let attempt = 0; attempt < 40; attempt += 1) {
       state = await readFrameState();
-      if (state.innerDocAccessible === false) return state;
-      if (state.ready && state.innerContentReady) {
+      if (state.ready && state.innerContentReady && state.captureRect) {
         const signature = JSON.stringify([
           state.captureRect,
           state.innerScrollTop,
@@ -2754,7 +2781,10 @@ export async function captureBossReplyAttachmentLongScreenshot(
       }
       await sleep(250);
     }
-    throw attachmentError("ATTACHMENT_LAYOUT_UNSTABLE", "附件 PDF 布局未稳定");
+    if (!state?.captureRect) {
+      throw attachmentError("ATTACHMENT_VIEWPORT_UNVERIFIED", "等待附件正文完整截图区域超时");
+    }
+    throw attachmentError("ATTACHMENT_LAYOUT_UNSTABLE", "附件 PDF 内容或截图区域未稳定");
   };
 
   const normalizeRect = (rect) => {
@@ -2924,6 +2954,13 @@ export async function captureBossReplyAttachmentLongScreenshot(
     pageCount: lastState?.innerPageCount,
     coveredHeight: covered,
     endReason,
+    ...(endReason === "FULL_DOCUMENT_COVERED" ? {} : {
+      viewport: lastState?.viewport,
+      frameReady: lastState?.ready,
+      documentAccessible: lastState?.innerDocAccessible,
+      contentReady: lastState?.innerContentReady,
+      captureRect: lastState?.captureRect,
+    }),
   });
   const verifyState = (state) => {
     lastState = state;
