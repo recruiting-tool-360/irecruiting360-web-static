@@ -96,3 +96,5 @@
 - 2026-12-07 [搜索轮询接受状态](../../ai_log/huang218/2026-12-07-001-ai-recruit-search-poller.md)
 
 - 2026-12-08 [客户端会话恢复](../../ai_log/huang218/2026-12-08-003-client-session-heartbeat-recovery.md)
+
+- 2026-12-09 [推荐页锁滚时的截图边界](../../ai_log/huang218/2026-12-09-001-boss-recommend-lock-scroll-clip.md)

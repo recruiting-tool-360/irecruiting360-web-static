@@ -59,6 +59,14 @@ function measureResumeSlice(options) {
       height: bounds.height,
     };
   }
+  function usesRecommendFrameViewport(element) {
+    const doc = element.ownerDocument;
+    // 锁滚 body 会随列表滚动偏移；祖先链中的宿主 iframe 会按自身内容区参与裁剪。
+    return element === doc.body &&
+      element.classList.contains("boss-layer__lock-scroll") &&
+      /^\/web\/frame\/recommend\/?$/.test(doc.defaultView.location.pathname) &&
+      Boolean(doc.defaultView.frameElement);
+  }
   function describeInputTarget(x, y) {
     let doc = document;
     let localX = x;
@@ -331,6 +339,7 @@ function measureResumeSlice(options) {
     const innerBottom = innerTop + scroller.clientHeight;
     let visibleBottom = Math.min(innerBottom, window.innerHeight);
     for (const element of ancestors.slice(scrollerIndex + 1)) {
+      if (usesRecommendFrameViewport(element)) continue;
       const outerStyle =
         element.ownerDocument.defaultView.getComputedStyle(element);
       if (
@@ -381,6 +390,7 @@ function measureResumeSlice(options) {
     let visibleTop = Math.max(innerTop, 0);
     let visibleBottom = Math.min(innerBottom, window.innerHeight);
     for (const element of ancestors.slice(scrollerIndex + 1)) {
+      if (usesRecommendFrameViewport(element)) continue;
       const style = element.ownerDocument.defaultView.getComputedStyle(element);
       if (
         element.tagName !== "IFRAME" &&
@@ -571,6 +581,7 @@ function measureResumeSlice(options) {
     layers: [],
   };
   for (const [ancestorIndex, element] of ancestors.entries()) {
+    if (usesRecommendFrameViewport(element)) continue;
     const bounds = globalBounds(element);
     const style = element.ownerDocument.defaultView.getComputedStyle(element);
     const isFrame = element.tagName === "IFRAME";
@@ -783,7 +794,7 @@ const ATTACHMENT_SCROLL_STEP_RATIO = 0.42;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-08-height-clip-trace-v23";
+  "2026-12-09-recommend-frame-viewport-v24";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-08-verified-attachment-scroll-v4";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
