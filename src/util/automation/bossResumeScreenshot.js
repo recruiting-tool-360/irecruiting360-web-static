@@ -792,7 +792,7 @@ const ATTACHMENT_SCREENSHOT_STABLE_POLL_MS = 240;
 const ATTACHMENT_SCREENSHOT_STABLE_ATTEMPTS = 4;
 const ATTACHMENT_SCROLL_SETTLE_TIMEOUT_MS = 2400;
 const ATTACHMENT_SCROLL_SETTLE_STABLE_READS = 2;
-const ATTACHMENT_SCROLL_STEP_RATIO = 0.42;
+const ATTACHMENT_SCROLL_STEP_PERCENT = 70;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
@@ -3097,7 +3097,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       }
       if (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
         const maxTop = after.innerScrollHeight - after.innerClientHeight;
-        const step = Math.max(120, Math.round(rect.height * ATTACHMENT_SCROLL_STEP_RATIO));
+        const step = Math.max(1, Math.floor((rect.height * ATTACHMENT_SCROLL_STEP_PERCENT) / 100));
         state = await moveAttachment(after, Math.min(maxTop, top + step));
       }
     }
