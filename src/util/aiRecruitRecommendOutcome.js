@@ -29,10 +29,10 @@ export function buildAiRecruitRecommendFinishPayload({
 
   if (COMPLETED_OUTCOME_STOP_REASONS.has(code)) {
     return {
-      status: "COMPLETED",
+      status: outcome?.phase === "QUOTA_PRECHECK" ? "STOPPED" : "COMPLETED",
       errorCode: COMPLETED_OUTCOME_STOP_REASONS.get(code),
       errorMessage: message || (code === "BOSS_ENTITLEMENT_REQUIRED"
-        ? "BOSS 沟通权益不足，当前职位已完成"
+        ? "BOSS 沟通权益不足"
         : "当前职位的 AI 沟通上限已用尽")
     };
   }

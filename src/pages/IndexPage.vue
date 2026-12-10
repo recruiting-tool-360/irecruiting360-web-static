@@ -1650,6 +1650,7 @@ async function doFetchRecommend(args) {
 
           if (quota?.allowed !== true) {
             const outcome = {
+              phase: "QUOTA_PRECHECK",
               code: quota?.reasonCode || "AI_COMMUNICATION_LIMIT_REACHED",
               message:
                 quota?.reasonMessage ||

@@ -74,3 +74,15 @@ test("no recommendation outcome keeps the legacy success path", () => {
     }
   );
 });
+
+test("启动前额度耗尽按停止收口，无需等待评分批次", () => {
+  for (const [code, errorCode] of [
+    ["AI_COMMUNICATION_LIMIT_REACHED", "AI_COMMUNICATION_LIMIT_REACHED"],
+    ["BOSS_ENTITLEMENT_REQUIRED", "RIGHTS_EXHAUSTED"]
+  ]) {
+    const result = buildAiRecruitRecommendFinishPayload({
+      outcome: { phase: "QUOTA_PRECHECK", code, message: "额度已耗尽" }
+    });
+    assert.deepEqual(result, { status: "STOPPED", errorCode, errorMessage: "额度已耗尽" });
+  }
+});
