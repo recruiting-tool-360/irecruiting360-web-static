@@ -383,12 +383,18 @@ const searchCardSteps = computed(() => {
 
 /* ============== 推荐牛人流程卡 ============== */
 
+const quotaPrecheckStopped = computed(() => {
+  const outcome = store.getters['SearchTasks/getRecommendClientOutcome'](task.value?.taskId);
+  return outcome?.phase === 'QUOTA_PRECHECK' && outcome.code === 'AI_COMMUNICATION_LIMIT_REACHED';
+});
+
 const recommendCardContent = computed(() => {
   const t = task.value;
   if (!t) return '推荐牛人数据获取流程';
   const bossRec = findChannel(recommendChannels.value, 'BOSS');
   if (!bossRec) return '推荐牛人数据获取流程';
   if (t.restartCleanup?.status === 'RUNNING') return '正在清理上次推荐任务收藏...';
+  if (quotaPrecheckStopped.value) return '本轮推荐搜索已结束';
   if (bossRec.taskChannelStatus === 'COMPLETED') return '推荐牛人流程已完成';
   if (bossRec.taskChannelStatus === 'FAILED') return '推荐牛人流程异常停止';
   if (bossRec.taskChannelStatus === 'STOPPED') return '推荐牛人流程已停止';
@@ -451,6 +457,9 @@ const recommendCardSteps = computed(() => {
   if (!bossRec) return [];
 
   const phase = recommendClientPhase.value;
+  if (quotaPrecheckStopped.value) {
+    return [{ title: '沟通上限已用尽，本轮新增 0 人', status: 'complete' }];
+  }
   const st = bossRec.taskChannelStatus;
   const isChannelDone = st === 'COMPLETED';
   const isChannelFailed = st === 'FAILED' || st === 'STOPPED' || phase === 'FAILED';

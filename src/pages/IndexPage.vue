@@ -1436,9 +1436,14 @@ async function doFetchRecommend(args) {
   // 拿当前 task 的 taskId，用于驱动 recommendClientPhase（让 TaskStatusCard 推荐卡的
   // 步骤推进跟前端实际进度对齐，不被后端 SSE 的 channel.taskChannelStatus 误推到 RUNNING）。
   const _cidForPhase = args?.chatId || store.getters.getLatestChatId;
-  const _taskForPhase = _cidForPhase
+  const _taskForPhase = args?.taskId
+    ? store.state.SearchTasks.tasksById[args.taskId]
+    : _cidForPhase
     ? store.getters["SearchTasks/getLatestTaskByChat"](_cidForPhase)
     : null;
+  if (args?.taskId && !_taskForPhase) {
+    return { status: "FAILED", code: "TASK_NOT_FOUND", message: "当前搜索任务不存在" };
+  }
   const _taskIdForPhase = _taskForPhase?.taskId || "";
   // 跨批次累计展示的候选人（推荐 tab 不会因为进入下一批而只剩当前批）
   const cumulativeGeeks = [];
@@ -1458,6 +1463,7 @@ async function doFetchRecommend(args) {
       recChannel &&
       (recChannel.taskChannelStatus === "COMPLETED" ||
         recChannel.taskChannelStatus === "FAILED" ||
+        recChannel.taskChannelStatus === "STOPPED" ||
         recChannel.taskChannelStatus === "SKIPPED");
     if (recTerminal) {
       console.log(
@@ -1649,6 +1655,7 @@ async function doFetchRecommend(args) {
           }
 
           if (quota?.allowed !== true) {
+            const previous = store.state.SearchTasks.recommendClientOutcome?.[_taskIdForPhase];
             const outcome = {
               phase: "QUOTA_PRECHECK",
               code: quota?.reasonCode || "AI_COMMUNICATION_LIMIT_REACHED",
@@ -1660,15 +1667,18 @@ async function doFetchRecommend(args) {
               taskId: _taskIdForPhase,
               outcome
             });
-            setPhase("FAILED");
-            notify.warning(outcome.message);
+            const exhausted = outcome.code === "AI_COMMUNICATION_LIMIT_REACHED";
+            setPhase(exhausted ? "DONE" : "FAILED");
+            if (previous?.phase !== outcome.phase || previous?.code !== outcome.code) {
+              notify.warning(outcome.message);
+            }
             console.warn("[任务流程] [IndexPage] 启动前沟通额度不足，未打开 BOSS", {
               taskId: maskLogIdentifier(_taskIdForPhase),
               taskChannelId: maskLogIdentifier(recCh.taskChannelId),
               reasonCode: outcome.code,
               effectiveRemainingCount: quota?.effectiveRemainingCount
             });
-            return { status: "FAILED", ...outcome };
+            return { status: exhausted ? "QUOTA_EXHAUSTED" : "FAILED", ...outcome };
           }
 
           greetingQuotaPrecheckSnapshots.set(String(recCh.taskChannelId), quota);
@@ -3781,6 +3791,8 @@ async function runRealAggregateSearch(opts) {
       //   5) 按 shouldContinue 决定是否抓下一批。
       // targetCount 传给后端计算 shouldContinue，前端不再自行判断目标数量。
       const args = {
+        taskId: opts?.taskId,
+        chatId: effectiveChatId,
         encryptJobId: jobId,
         targetCount,
         batchSize,
@@ -4392,7 +4404,9 @@ async function handleAggregateSearch(payload) {
     searchRequestData: searchRequestDataForExec
   })
     .then((res) => {
-      if (res && res.ok) {
+      if (res?.blockedReason === "AI_COMMUNICATION_LIMIT_REACHED") {
+        notify.warning("当前职位的 AI 沟通上限已用尽");
+      } else if (res && res.ok) {
         notify.success("任务创建成功，开始执行搜索");
       } else if (res && res.ok === false) {
         const silentCodes = ["NO_ENABLED_CHANNEL", "ALREADY_RUNNING"];

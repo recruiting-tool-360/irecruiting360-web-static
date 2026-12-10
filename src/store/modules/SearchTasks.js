@@ -2054,6 +2054,9 @@ const actions = {
         .join(",")
     );
     commit("setTask", task);
+    if (task.taskStatus === TASK_STATUS.STOPPED && data.blockedReason === "AI_COMMUNICATION_LIMIT_REACHED") {
+      return { ok: true, taskId: task.taskId, blockedReason: data.blockedReason };
+    }
 
     // ★ 用户要求：创建后**不立刻执行**，由 current 接口驱动启动。
     //
@@ -2688,7 +2691,8 @@ const actions = {
       //    这些是同步写入的 reactive object，永远是真实状态。
       //
       // 同时加 **最小等待 2s**：给 scoreAutoUpdater 启动（被 Vue watcher 触发，next tick 才跑）留时间。
-      if (!runFailed) {
+      const precheckBlocked = state.recommendClientOutcome?.[taskId]?.phase === "QUOTA_PRECHECK";
+      if (!runFailed && !(precheckBlocked && !hasSearch)) {
         const MAX_WAIT_AI_MS = 10 * 60 * 1000;
         const MIN_WAIT_AI_MS = 2000; // 给异步状态推送 settle 时间
         // ★ 「等 AI 启动」窗口：AI 评分是 saveResumeDetailPlus 异步触发的（详情解析完才
@@ -2838,7 +2842,7 @@ const actions = {
           } catch (_e) {
             /* ignore */
           }
-          const recBucket = jobIdForCount
+          const recBucket = !precheckBlocked && jobIdForCount
             ? rootState?.BossRecommendData?.byJobId?.[jobIdForCount]
             : null;
           channelCount = Array.isArray(recBucket?.geekList) ? recBucket.geekList.length : 0;
@@ -2915,7 +2919,7 @@ const actions = {
         // 这里加 per-channel 保险：finish RECOMMEND 之前再 polling 一次 recommendScoreUpdater，
         // **既要等 timer 启动**（推荐流程开始），**也要等 pending 清零**（评分跑完）。
         // 最长 10 分钟兜底，避免推荐通道异常时永远卡死。
-        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" && !runFailed) {
+        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" && !runFailed && !precheckBlocked) {
           try {
             const rsuMod = await import("src/utils/recommendScoreUpdater");
             const rsu = rsuMod.default || rsuMod;
@@ -3012,6 +3016,9 @@ const actions = {
             fallbackCode: "TASK_FINISH_FAILED",
             fallbackMessage: "搜索渠道结束确认失败"
           });
+          if ([TASK_STATUS.COMPLETED, TASK_STATUS.STOPPED, TASK_STATUS.FAILED].includes(finishData?.taskStatus)) {
+            commit("patchTask", { taskId, patch: { taskStatus: finishData.taskStatus } });
+          }
           console.log(
             `[任务流程] [SearchTasks] runTask: postFinishChannel ${finishPayload.status} channel=${ch.channelSubType} leaseEpoch=${leaseContext.taskLeaseEpoch}`
           );
