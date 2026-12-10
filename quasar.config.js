@@ -27,6 +27,7 @@ module.exports = configure(function (/* ctx */) {
     // --> boot files are part of "main.js"
     // https://v2.quasar.dev/quasar-cli-vite/boot-files
     boot: [
+      'runtimeErrors',
       'i18n',
       'axios',
       'intersection-observer',

@@ -1,3 +1,4 @@
+import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../runtimeLog.js";
 function measureResumeSlice(options) {
   function visible(element) {
     const bounds = element.getBoundingClientRect();
@@ -1129,7 +1130,7 @@ export async function stitchResumeSlices(slices, totalHeight) {
 
 export async function captureBossResumeLongScreenshot(
   tabId,
-  { shouldAbort } = {}
+  { shouldAbort, logContext = captureRuntimeTask() } = {}
 ) {
   const captureStartedAt = Date.now();
   console.info(
@@ -2187,6 +2188,7 @@ export async function captureBossResumeLongScreenshot(
       checkStopped();
       const shot = await captureSlice(state.rect, phaseLabel);
       const { base64 } = shot;
+      runtimeEvent("search", "screenshot.slice", "CAPTURED", { ...logContext, lastScrollTop: Math.round(state.scrollTop), scrollHeight: Math.round(state.scrollHeight), clientHeight: Math.round(state.clientHeight) });
       console.log("[任务流程] [BOSS简历长图] 分片截图返回", {
         phaseLabel,
         captureMode: shot.captureMode || "unknown",
@@ -2518,6 +2520,7 @@ export async function captureBossResumeLongScreenshot(
       details: { maxSlices: MAX_RESUME_SLICES },
     });
   } catch (error) {
+    runtimeFailure("search", "screenshot.capture", error, { ...logContext, durationMs: Date.now() - captureStartedAt, coveredHeight: covered, sliceCount: slices.length, errorCode: "RESUME_CAPTURE_FAILED" });
     console.warn("[任务流程] [BOSS简历长图] 截图流程失败 ✗", {
       tabId,
       elapsedMs: Date.now() - captureStartedAt,
@@ -2587,7 +2590,7 @@ export async function captureBossResumeLongScreenshot(
 
 export async function captureBossReplyAttachmentLongScreenshot(
   tabId,
-  { shouldAbort } = {}
+  { shouldAbort, logContext = captureRuntimeTask() } = {}
 ) {
   const startedAt = Date.now();
   const automation = window.api?.automation;
@@ -3055,6 +3058,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       });
       positions.push(top);
       covered = end;
+      runtimeEvent("reply", "attachment.slice", "CAPTURED", { ...logContext, sliceCount: slices.length, lastScrollTop: top, coveredHeight: covered, scrollHeight: state.innerScrollHeight });
       console.info("[任务流程] [BOSS附件截图] 分片已覆盖", {
         tabId,
         sliceCount: slices.length,

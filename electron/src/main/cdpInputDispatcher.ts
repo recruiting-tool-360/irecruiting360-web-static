@@ -18,6 +18,9 @@
  * 安全：本模块**只对外暴露 click**，不暴露 type / keypress 等，避免被滥用做密码输入之类。
  */
 
+import { canContinueInput, inputPowerGeneration } from './systemPower'
+import { nextClickId, observeRelease, safeTag } from './clickDiagnostics'
+import { recordRuntimeEvent, captureRuntimeTask } from './runtimeLog'
 import type { Debugger, WebContents } from 'electron'
 
 /** 鼠标按下到释放的默认 dwell（ms），50ms 接近真实人类点击 */
@@ -142,6 +145,7 @@ export interface ClickResult {
       | 'BAD_REQUEST'
       | 'WC_DESTROYED'
       | 'CDP_NOT_ATTACHED'
+      | 'SYSTEM_SUSPEND'
       | 'ELEMENT_NOT_FOUND'
       | 'ELEMENT_NOT_VISIBLE'
       | 'ELEMENT_OCCLUDED'
@@ -397,18 +401,62 @@ async function findElement(wc: WebContents, selector: string): Promise<FindEleme
  * @param opts.strictHitTest 默认 false。敏感点击可开启：按下前和释放前都必须
  *   明确命中目标；目标在按住期间消失、移动或被遮挡时中止本次点击。
  */
+type ClickOptions = {
+  pressHoldMs?: number
+  requireVisible?: boolean
+  /** 先把真实鼠标移动到该元素，等待 hover UI 出现后再定位并点击 selector。 */
+  hoverSelector?: string
+  hoverWaitMs?: number
+  strictHitTest?: boolean
+}
+
+interface ClickTrace {
+  context: ReturnType<typeof captureRuntimeTask>
+  id: number
+  stage: string
+  sample?: FindElementResult
+}
+
 export async function dispatchClick(
   wc: WebContents,
   selector: string,
-  opts?: {
-    pressHoldMs?: number
-    requireVisible?: boolean
-    /** 先把真实鼠标移动到该元素，等待 hover UI 出现后再定位并点击 selector。 */
-    hoverSelector?: string
-    hoverWaitMs?: number
-    strictHitTest?: boolean
-  }
+  opts?: ClickOptions
 ): Promise<ClickResult> {
+  const trace: ClickTrace = { id: nextClickId(), stage: 'LOCATE', context: captureRuntimeTask() }
+  const result = await executeClick(wc, selector, trace, opts)
+  recordRuntimeEvent({
+    group: 'boss',
+    ...trace.context,
+    step: 'dom.click',
+    phase: result.ok ? 'DISPATCHED' : 'FAILED',
+    clickId: trace.id,
+    clickStage: trace.stage,
+    errorCode: result.error?.code,
+    targetFound: trace.sample?.found,
+    targetVisible: trace.sample?.visible,
+    pointHit: trace.sample?.hitTest?.toUpperCase(),
+    pointTag: safeTag(trace.sample?.hitTag)
+  })
+  return result
+}
+
+async function executeClick(
+  wc: WebContents,
+  selector: string,
+  trace: ClickTrace,
+  opts?: ClickOptions
+): Promise<ClickResult> {
+  const generation = inputPowerGeneration()
+  const powerStop: ClickResult = {
+    ok: false,
+    error: { code: 'SYSTEM_SUSPEND', message: '电脑已休眠，点击已停止' },
+    logs: []
+  }
+  if (!canContinueInput(generation)) return powerStop
+  const inspect = async (target: string): Promise<FindElementResult> => {
+    trace.sample = await findElement(wc, target)
+    return trace.sample
+  }
   const logs: string[] = []
   const log = (m: string): void => {
     logs.push(`[${new Date().toISOString()}] ${m}`)
@@ -449,7 +497,8 @@ export async function dispatchClick(
   // 2) 可选：先真实 hover 容器。用于 BOSS 互动页这类“鼠标移入卡片才显示操作按钮”的 UI。
   if (hoverSelector) {
     log(`querying hover element: ${hoverSelector}`)
-    const hoverFound = await findElement(wc, hoverSelector)
+    trace.stage = 'HOVER'
+    const hoverFound = await inspect(hoverSelector)
     if (!hoverFound.found || !hoverFound.visible) {
       return {
         ok: false,
@@ -487,7 +536,8 @@ export async function dispatchClick(
 
   // 3) 找元素 + 拿坐标。hover 后重新查询，确保刚出现的按钮已有真实尺寸。
   log(`querying element: ${selector}`)
-  const found = await findElement(wc, selector)
+  trace.stage = 'LOCATE'
+  const found = await inspect(selector)
   if (!found.found) {
     return {
       ok: false,
@@ -602,7 +652,7 @@ export async function dispatchClick(
       let stabilized = false
       for (let attempt = 0; attempt < 4; attempt += 1) {
         await new Promise((r) => setTimeout(r, 70))
-        stableCheck = await findElement(wc, selector)
+        stableCheck = await inspect(selector)
         if (!isExactHit(stableCheck)) break
         if (!hasMoved(stableCheck)) {
           stabilized = true
@@ -622,7 +672,7 @@ export async function dispatchClick(
       }
       if (!stabilized) {
         await new Promise((r) => setTimeout(r, 70))
-        stableCheck = await findElement(wc, selector)
+        stableCheck = await inspect(selector)
         if (isExactHit(stableCheck) && !hasMoved(stableCheck)) {
           stabilized = true
         }
@@ -642,6 +692,9 @@ export async function dispatchClick(
       log(`strict target stable before press at (${x},${y})`)
     }
 
+    if (!canContinueInput(generation)) return powerStop
+    observeRelease(wc, x, y, trace.id, trace.context)
+    trace.stage = 'PRESS'
     log(`dispatching Input.dispatchMouseEvent at (${x}, ${y})`)
     await dbg.sendCommand('Input.dispatchMouseEvent', {
       type: 'mousePressed',
@@ -661,7 +714,7 @@ export async function dispatchClick(
         (candidate.hitTest === 'target' ||
           candidate.hitTest === 'descendant' ||
           candidate.hitTest === 'host')
-      let releaseCheck = await findElement(wc, selector)
+      let releaseCheck = await inspect(selector)
       let releaseReady = false
       for (let attempt = 0; attempt < 4; attempt += 1) {
         if (!isExactHit(releaseCheck)) break
@@ -684,7 +737,7 @@ export async function dispatchClick(
           modifiers: 0
         })
         await new Promise((r) => setTimeout(r, 40))
-        releaseCheck = await findElement(wc, selector)
+        releaseCheck = await inspect(selector)
       }
       if (!releaseReady && isExactHit(releaseCheck)) {
         const finalX = Number(releaseCheck.x)
@@ -727,6 +780,18 @@ export async function dispatchClick(
       log(`strict release check ok at (${x},${y}) hitTest=${releaseCheck.hitTest}`)
     }
 
+    if (!canContinueInput(generation)) {
+      await dbg.sendCommand('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: 1,
+        y: 1,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1
+      })
+      return powerStop
+    }
+    trace.stage = 'RELEASE'
     await dbg.sendCommand('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x,

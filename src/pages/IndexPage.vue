@@ -210,6 +210,7 @@
 </template>
 
 <script setup>
+import { captureRuntimeTask, runtimeEvent } from "src/util/runtimeLog";
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useStore } from "vuex";
 import JobSearchFilter from "src/pages/search/JobSearchFilter.vue";
@@ -1093,6 +1094,7 @@ function base64ToArrayBuffer(base64) {
  * iframe 内 canvas 采用滚动分片截图，拼成长图后上传。
  */
 async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbort) {
+  const logContext = captureRuntimeTask();
   if (!tabId) throw new Error("缺少 BOSS tabId，无法打开候选人详情");
   const automation = window?.api?.automation;
   const ihrBridge = window?.api?.ihrBridge;
@@ -1189,7 +1191,7 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
       phase = "capture-screenshot";
       const captureStartedAt = Date.now();
       try {
-        screenshot = await captureBossResumeLongScreenshot(detailTabId, { shouldAbort });
+        screenshot = await captureBossResumeLongScreenshot(detailTabId, { shouldAbort, logContext });
         const captureMs = Date.now() - captureStartedAt;
         console.log("[任务流程] [IndexPage] 详情长图完成", {
           localId: maskLogIdentifier(localId),
@@ -1552,6 +1554,7 @@ async function doFetchRecommend(args) {
           currentTask,
           store.state.AiRecruitClient || {}
         );
+        runtimeEvent("search", "channel.execution", "START", { taskId: currentTask.taskId, taskChannelId: recCh.taskChannelId });
         const response = await postExecuteChannel(recCh.taskChannelId, {
           clientSessionId: requestLeaseContext.clientSessionId,
           sessionEpoch: requestLeaseContext.sessionEpoch
@@ -2519,6 +2522,7 @@ async function doFetchRecommend(args) {
           const code = prefilterOutcome.timedOut
             ? "PREFILTER_BATCH_TIMEOUT"
             : prefilterOutcome.error?.code || "PREFILTER_BATCH_FAILED";
+          runtimeEvent("search", "prefilter.batch", "FAILED", { taskId: prefilterTaskId, taskChannelId: prefilterTaskChannelId, errorCode: code });
           const message = prefilterOutcome.timedOut
             ? "等待列表预筛结果超时，任务已停止"
             : prefilterOutcome.error?.message || "列表预筛批次提交失败，任务已停止";

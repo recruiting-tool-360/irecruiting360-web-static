@@ -1,3 +1,4 @@
+import { runtimeEvent } from "./runtimeLog.js";
 import { reportAiRecruitChannelState } from "src/api/aiRecruit/ClientSessionApi";
 import {
   BOSS_COLLECTION_LOG_PREFIX,
@@ -141,6 +142,7 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     jobSnapshotVersion,
     occurredAt: new Date().toISOString()
   });
+  const collectionId = fullSnapshot ? store.getters.getBossSnapshot?.collectionStartedAt : null;
   const isCurrentSession = () => store.state.AiRecruitClient.clientSessionId === payload.clientSessionId &&
     Number(store.state.AiRecruitClient.sessionEpoch) === payload.sessionEpoch;
   let data;
@@ -156,6 +158,7 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
       "CHANNEL_STATE_SYNC_FAILED",
       "BOSS 渠道状态同步失败"
     );
+    runtimeEvent("collection", "channel.state", "FAILED", { collectionId, errorCode: normalized.code });
     if (!isCurrentSession()) return null;
     if (isInvalidAiRecruitSession(normalized.code)) {
       // 新会话写入后，已有的 session watcher 会用当前登录周期的完整快照重新上报。
@@ -171,6 +174,7 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     throw normalized;
   }
   if (!isCurrentSession()) return null;
+  runtimeEvent("collection", "channel.state", "RESPONSE", { collectionId, jobCount: data.jobCount, state: data.state, status: channelLoginState });
   store.commit("patchAiRecruitClientSession", {
     clientSessionId: data.clientSessionId || client.clientSessionId,
     sessionEpoch: data.sessionEpoch || client.sessionEpoch,

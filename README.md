@@ -67,3 +67,9 @@ npm run build
 - 插件与 Electron 桥接：[docs/plugin-bridge.md](docs/plugin-bridge.md)
 - 招聘站自动化协议：[docs/automation-protocol.md](docs/automation-protocol.md)
 - 构建、签名与发版：[docs/build-and-package.md](docs/build-and-package.md)
+
+### 桌面运行日志
+
+新版客户端默认在本机应用日志目录的 `runtime` 子目录保存脱敏 JSONL。打开「设置功能 → 本地运行日志」，按本机时间范围导出。空闲时的登录态变化、权益采集及异常可按时间查询。每个分片最多 5 MiB，本地保留约 7 天，总量上限 100 MiB。
+
+系统锁屏、解锁、休眠、唤醒会写入本地运行日志（system.power）。锁屏期间任务可继续；休眠中止当前自动化和回复预约。唤醒先确认旧会话关闭，重新建立会话并确认心跳后恢复调度。断网时等待重试。

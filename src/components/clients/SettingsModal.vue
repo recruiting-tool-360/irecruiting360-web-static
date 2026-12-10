@@ -49,6 +49,7 @@
 
           <!-- 主体 -->
           <div class="sm-body">
+            <RuntimeLogExport />
             <!-- 加载中 -->
             <div v-if="loading" class="sm-loading">
               <q-spinner color="primary" size="2em" />
@@ -368,6 +369,7 @@
 </template>
 
 <script setup>
+import RuntimeLogExport from "../settings/RuntimeLogExport.vue";
 /**
  * 聚合搜索设置弹框（iHR / 客户端模式底部「设置功能」按钮触发）
  *

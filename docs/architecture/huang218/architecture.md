@@ -181,3 +181,11 @@ electron renderer
 - 左侧“招聘中职位”必须同时满足在招、`jobProfileEnabled=true` 和 `aiRecruitEnabled=true`。`application/position` 提供在招白名单和开关字段，职位详情中的 `positionHarnessSwitch` 可覆盖同名字段；接口不可用时保留原列表，接口可用但双开关不完整时隐藏并清空无效当前职位。
 - 职位画像和重试配置卡的 BOSS 职位下拉只使用 `BossData.jobList` 中具有 RPA `externalJobId/encryptJobId` 的开放职位。完整职位快照属于当前 BOSS 账号且不在采集中时，卡片可先读取 `manual-search-context?displayOnly=true` 回显招聘侧原关联；展示态允许当前客户端会话尚未进入 `READY/BUSY`，但固定不可执行。搜索执行仍使用严格上下文，要求筛选模式与时段、配置同步、`clientSessionReady=true`、`bindingStatus=ACTIVE` 且选中职位等于招聘侧已接受职位。历史只读卡和已执行重试卡跳过请求，相同 `headcountId + chatId` 的展示或严格请求分别合并。
 - BOSS 账号或公司切换后，`manual-search-context` 返回最新原绑定和具体 `CHANNEL_ACCOUNT_MISMATCH/EXTERNAL_COMPANY_MISMATCH`，不再用错误中断上下文。前端只回显当前账号和公司一致的原关联，不把旧 `externalJobId` 放进可执行选择；下拉使用 `bindingLocks` 排除其他系统职位占用的当前账号渠道职位，当前职位自己的绑定不排除。改绑使用当前账号、BOSS 用户、公司身份和原 `bindingVersion`，选择后立即保存并重读上下文，成功为 `ACTIVE` 后才允许搜索；不在点击搜索时静默修改招聘关联。
+
+## 2026-12-10 本地运行日志
+
+SPA 经 preload 将结构化事件传给 Electron 主进程，主进程仅接受受信主页主框架并复核白名单后落盘。
+
+本地运行日志的字段协议由 Web 与 Electron 共同引用 shared/runtimeLog.mjs。任务相关的异步操作在发起时保存上下文，主进程串行写入数据与丢失计数。
+
+Electron powerMonitor 接收系统电源事件并记录到本地。仅向主页发送休眠与唤醒通知。SPA 使用休眠代次隔离旧的搜索和回复操作，新会话心跳确认前暂停派发。

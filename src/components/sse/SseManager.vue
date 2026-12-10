@@ -4,6 +4,7 @@
 </template>
 
 <script setup>
+import { runtimeEvent } from "src/util/runtimeLog";
 import { onMounted, onUnmounted, watch, computed } from 'vue'
 import { useStore } from 'vuex'
 import notify from 'src/util/notify'
@@ -313,6 +314,7 @@ function handleSseMessage(data) {
         }
         case 'AI_RECRUIT_PREFILTER_BATCH_COMPLETED': {
           const d = message.data || {};
+          runtimeEvent("search", "prefilter.batch", "CALLBACK", { ...d, batchNo: d.prefilterBatchNo });
           console.log(
             `[任务流程] [SseManager] 列表预筛批次完成 taskId=${d.taskId ?? '-'} taskChannelId=${
               d.taskChannelId ?? '-'

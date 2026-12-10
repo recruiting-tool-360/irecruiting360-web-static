@@ -1,3 +1,6 @@
+import currentTaskPoller from "./automation/currentTaskPoller.js";
+import { expectPowerHeartbeat, beginPowerRecovery, finishPowerRecovery, powerBlocksTasks, powerGeneration, suspendTasks } from "./clientPowerState.js";
+import { captureRuntimeTask, runtimeEvent } from "./runtimeLog.js";
 import Cookies from "js-cookie";
 import {
   heartbeatAiRecruitClientSession,
@@ -32,12 +35,16 @@ const HEARTBEAT_INTERVAL_MS = 10_000;
 const CLOSE_HEARTBEAT_WAIT_MS = 900;
 
 let storeRef = null;
+let sleepSession = null;
+let powerRetry = null;
+let recoverPower = null;
 let heartbeatTimer = null;
 const heartbeatsBySession = new Map();
 let openInflight = null;
 let openInflightScopeKey = "";
 let openRequest = null;
 let heartbeatFailureCount = 0;
+let lastHealthyHeartbeat = 0;
 let closeGeneration = 0;
 let pageHideHandlerInstalled = false;
 let appLifecycleHandlerInstalled = false;
@@ -194,6 +201,7 @@ function buildHeartbeatPayload(store, state, recruitAccessTokenValid) {
 }
 
 async function sendHeartbeat(state) {
+  const generation = closeGeneration;
   const store = storeRef;
   const client = store?.state?.AiRecruitClient;
   if (!client?.clientSessionId || !client?.sessionEpoch) return null;
@@ -201,13 +209,21 @@ async function sendHeartbeat(state) {
 
   const sessionKey = currentSessionKey(store);
   const recruitAccessTokenValid = await readRecruitAccessTokenValid();
-  if (currentSessionKey(store) !== sessionKey) return null;
+  if (generation !== closeGeneration || currentSessionKey(store) !== sessionKey) return null;
   const heartbeatPayload = buildHeartbeatPayload(store, state, recruitAccessTokenValid);
-  const response = await heartbeatAiRecruitClientSession(heartbeatPayload);
-  const data = assertAiRecruitApiSuccess(response, {
-    fallbackCode: "CLIENT_HEARTBEAT_FAILED",
-    fallbackMessage: "客户端会话心跳失败"
-  });
+  const heartbeatContext = heartbeatPayload.currentTaskId ? captureRuntimeTask(heartbeatPayload.currentTaskId) : {};
+  let data;
+  try {
+    const response = await heartbeatAiRecruitClientSession(heartbeatPayload);
+    data = assertAiRecruitApiSuccess(response, {
+      fallbackCode: "CLIENT_HEARTBEAT_FAILED", fallbackMessage: "客户端会话心跳失败"
+    });
+  } catch (error) {
+    runtimeEvent("session", "heartbeat", "FAILED", { ...heartbeatContext, taskLeaseEpoch: heartbeatPayload.taskLeaseEpoch,
+      durationMs: lastHealthyHeartbeat ? Date.now() - lastHealthyHeartbeat : undefined, errorCode: normalizeAiRecruitApiError(error).code });
+    throw error;
+  }
+  if (generation !== closeGeneration) return null;
   const currentClient = store.state?.AiRecruitClient || client;
   if (!isAiRecruitHeartbeatSessionCurrent(heartbeatPayload, currentClient)) {
     console.warn("[AI寻聘会话] 忽略已切换客户端会话的心跳响应");
@@ -226,6 +242,13 @@ async function sendHeartbeat(state) {
     lastHeartbeatAt: Date.now(),
     lastError: null
   };
+  if (!leaseResponseCurrent || data.taskLeaseState === "LOST" || (data.taskLeaseState || "NONE") !== (currentClient.taskLeaseState || "NONE") || heartbeatFailureCount > 0 || data.state !== client.state) {
+    runtimeEvent("session", "heartbeat", leaseResponseCurrent ? "STATE" : "STALE", {
+      ...heartbeatContext, taskLeaseEpoch: heartbeatPayload.taskLeaseEpoch,
+      state: data.state, status: data.taskLeaseState
+    });
+  }
+  if (leaseResponseCurrent && (!heartbeatPayload.currentTaskId || data.taskLeaseState === "ACTIVE")) lastHealthyHeartbeat = Date.now();
   if (leaseResponseCurrent) {
     sessionPatch.taskLeaseState = String(data.taskLeaseState || "NONE").toUpperCase();
     sessionPatch.currentTaskLeaseEpoch = Number(data.taskLeaseEpoch) || 0;
@@ -288,6 +311,7 @@ export function isInvalidAiRecruitSession(code) {
 }
 
 function runHeartbeat(allowRecovery = true) {
+  if (powerBlocksTasks()) return Promise.resolve(null);
   if (!hasActiveClientSession(storeRef)) return Promise.resolve(null);
   const store = storeRef;
   const sessionKey = currentSessionKey(store);
@@ -329,9 +353,13 @@ function runHeartbeat(allowRecovery = true) {
   return heartbeat;
 }
 
-function scheduleHeartbeat(allowImmediateRecovery = true) {
+function startHeartbeatTimer() {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(runHeartbeat, HEARTBEAT_INTERVAL_MS);
+}
+
+function scheduleHeartbeat(allowImmediateRecovery = true) {
+  startHeartbeatTimer();
   return runHeartbeat(allowImmediateRecovery);
 }
 
@@ -347,6 +375,7 @@ function installOnlineHeartbeat() {
   if (onlineHandlerInstalled || typeof window === "undefined") return;
   onlineHandlerInstalled = true;
   window.addEventListener("online", () => {
+    if (recoverPower) { void recoverPower(); return; }
     if (hasActiveClientSession(storeRef)) void runHeartbeat();
   });
 }
@@ -381,7 +410,7 @@ function uniqueTaskIds(...values) {
   return [...new Set(values.flat().map((value) => String(value || "").trim()).filter(Boolean))];
 }
 
-async function stopLocalRpaForAuthFailure(store, taskIds, taskLeaseEpoch) {
+async function stopLocalRpa(store, taskIds, taskLeaseEpoch, errorCode, errorMessage) {
   const activeTaskIds = uniqueTaskIds(taskIds);
   const searchState = store?.state?.SearchTasks || {};
   const searchTaskIds = uniqueTaskIds(searchState.runningTaskId, activeTaskIds);
@@ -402,8 +431,7 @@ async function stopLocalRpaForAuthFailure(store, taskIds, taskLeaseEpoch) {
       .dispatch("SearchTasks/stopForChat", {
         chatId,
         skipFinish: true,
-        errorCode: "RECRUIT_AUTH_EXPIRED",
-        errorMessage: "招聘授权已失效，当前任务已停止"
+        errorCode, errorMessage
       })
       .then((result) => {
         if (!result?.ok) {
@@ -434,7 +462,7 @@ async function stopLocalRpaForAuthFailure(store, taskIds, taskLeaseEpoch) {
     const replyRunner = await import("src/util/automation/aiRecruitReplyTaskRunner");
     const runner = replyRunner.default || replyRunner;
     for (const taskId of activeTaskIds) {
-      runner.stopActiveReplyTask?.(taskId, taskLeaseEpoch, "RECRUIT_AUTH_EXPIRED");
+      runner.stopActiveReplyTask?.(taskId, taskLeaseEpoch, errorCode);
     }
   } catch (error) {
     console.warn("[AI寻聘会话] 标记回复任务停止失败:", error?.message || error);
@@ -505,7 +533,7 @@ export async function handleRecruitAuthFailureEvent(event, options = {}) {
 
   authFailureHandlingGeneration = failure.tokenGeneration;
   authFailureHandling = (async () => {
-    await stopLocalRpaForAuthFailure(store, taskIds, taskLeaseEpoch);
+    await stopLocalRpa(store, taskIds, taskLeaseEpoch, "RECRUIT_AUTH_EXPIRED", "招聘授权已失效，当前任务已停止");
     const closed = await closeAiRecruitClientSession("CLIENT_CLOSED");
     if (!closed) await sendClosedHeartbeatKeepalive();
 
@@ -556,11 +584,111 @@ function installPageHideHeartbeat() {
   });
 }
 
+function handleSystemPower(signal) {
+  const store = storeRef;
+  if (!store) return;
+  if (signal === "suspend") {
+    if (!suspendTasks()) return;
+    clearTimeout(powerRetry);
+    recoverPower = null;
+    closeGeneration++;
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+    currentTaskPoller.stop("SYSTEM_SUSPEND");
+    const client = store.state.AiRecruitClient;
+    const key = currentSessionKey(store);
+    const closePayload = hasActiveClientSession(store) ? buildHeartbeatPayload(store, "CLOSED") : null;
+    const interrupted = { key, closePayload, opening: !!openInflight, cleanup: null };
+    sleepSession = interrupted;
+    if (client.dayPlan?.nextReplyAt) store.commit("clearLocalReplyAppointment");
+    if (closePayload) void sendClosedHeartbeatKeepalive();
+    interrupted.cleanup = stopLocalRpa(store, uniqueTaskIds(client.currentTaskId, client.replyRun?.taskId),
+      client.currentTaskLeaseEpoch, "SYSTEM_SUSPEND", "电脑已休眠，当前任务已停止")
+      .catch(() => runtimeEvent("session", "power.cleanup", "FAILED", { errorCode: "LOCAL_STOP_FAILED" }));
+    return;
+  }
+  if (!beginPowerRecovery()) {
+    if (!powerBlocksTasks()) void runHeartbeat();
+    return;
+  }
+  const generation = powerGeneration();
+  const old = sleepSession;
+  let busy = false;
+  const current = () => generation === powerGeneration() && sleepSession === old;
+  const recover = async () => {
+    if (busy || !current()) return;
+    busy = true;
+    clearTimeout(powerRetry);
+    try {
+      const client = store.state.AiRecruitClient;
+      if (!old) {
+        finishPowerRecovery(generation);
+        recoverPower = null;
+        return;
+      }
+      if ((!old.closePayload && !old.opening) || client.recruitAuthFailure?.code ||
+          (old.newKey || old.key) !== currentSessionKey(store)) {
+        finishPowerRecovery(generation);
+        recoverPower = null;
+        if (!client.recruitAuthFailure?.code && hasActiveClientSession(store)) await scheduleHeartbeat();
+        return;
+      }
+      // 即使系统冻结前的 keepalive 没送到，也先让旧会话的任务和预约在服务端收口。
+      if (old.closePayload && !old.newKey) {
+        try {
+          assertAiRecruitApiSuccess(await heartbeatAiRecruitClientSession(old.closePayload));
+        } catch (error) {
+          if (!isInvalidAiRecruitSession(normalizeAiRecruitApiError(error).code)) throw error;
+        }
+      }
+      await old.cleanup;
+      if (openInflight) await openInflight.catch(() => null);
+      if (!current()) return;
+      if (!old.newKey) {
+        const context = await ensureAiRecruitClientSession({ store, replacesSession: old.key,
+          powerRecovery: true, force: !old.key });
+        if (!current()) return;
+        if (!context) throw new Error("会话尚未恢复");
+        old.newKey = currentSessionKey(store);
+        expectPowerHeartbeat(context.clientSessionId);
+      }
+      try {
+        if (!await sendHeartbeat()) throw new Error("会话心跳尚未确认");
+      } catch (error) {
+        if (isInvalidAiRecruitSession(normalizeAiRecruitApiError(error).code)) {
+          old.key = old.newKey;
+          old.newKey = null;
+          old.closePayload = null;
+          old.opening = true;
+        }
+        throw error;
+      }
+      if (!current()) return;
+      finishPowerRecovery(generation);
+      recoverPower = null;
+      sleepSession = null;
+      startHeartbeatTimer();
+      void store.dispatch("SearchTasks/fetchTaskQueue").catch(() => {});
+      void store.dispatch("SearchTasks/resumeFromCurrent").catch(() => {});
+      runtimeEvent("session", "power.recovery", "END", { status: "HEARTBEAT_CONFIRMED" });
+    } catch (error) {
+      if (!current()) return;
+      runtimeEvent("session", "power.recovery", "FAILED", { errorCode: normalizeAiRecruitApiError(error).code });
+      powerRetry = setTimeout(recover, HEARTBEAT_INTERVAL_MS);
+    } finally {
+      busy = false;
+    }
+  };
+  recoverPower = recover;
+  void recover();
+}
+
 function installAppLifecycleHandler() {
   if (appLifecycleHandlerInstalled) return;
   const appLifecycle = window.api?.appLifecycle;
   if (!appLifecycle || typeof appLifecycle.onBeforeQuit !== "function") return;
   appLifecycleHandlerInstalled = true;
+  appLifecycle.onPowerTransition?.(handleSystemPower);
   appLifecycle.onBeforeQuit(async ({ requestId } = {}) => {
     try {
       await closeAiRecruitClientSession("CLIENT_CLOSED", { keepalive: true });
@@ -600,6 +728,8 @@ export async function ensureAiRecruitClientSession(options = {}) {
   }
   storeRef = store;
   installOnlineHeartbeat();
+  installAppLifecycleHandler();
+  if (powerBlocksTasks() && !options.powerRecovery) return null;
 
   const userInfo = options.userInfo || store.getters.getUserInfo;
   const userScope = currentUserScope(userInfo);
@@ -745,6 +875,10 @@ export async function ensureAiRecruitClientSession(options = {}) {
 
 /** 主动结束当前客户端会话。正常退出时服务端会终止任务并发送通知。 */
 export async function closeAiRecruitClientSession(reason = "CLIENT_CLOSED", options = {}) {
+  sleepSession = null;
+  clearTimeout(powerRetry);
+  recoverPower = null;
+  finishPowerRecovery(powerGeneration());
   closeGeneration += 1;
   if (!options.skipClearTimer && heartbeatTimer) {
     clearInterval(heartbeatTimer);

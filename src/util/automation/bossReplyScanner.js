@@ -1,3 +1,4 @@
+import { captureRuntimeTask, runtimeEvent } from "../runtimeLog.js";
 import {
   BOSS_REPLY_ATTACHMENT_BUTTON_SELECTOR,
   BOSS_REPLY_ATTACHMENT_SHELL_SELECTOR,
@@ -202,13 +203,25 @@ async function pollTabDomScript({
   awaitPromise = false,
   beforeAttempt = null,
 }) {
-  return pollBossReplyDomState({
+  const startedAt = Date.now();
+  const logContext = captureRuntimeTask();
+  const poll = await pollBossReplyDomState({
     attempts,
     intervalMs,
     beforeAttempt,
     read: () => evalOnTab(tabId, code, awaitPromise),
     isReady,
   });
+  if (!poll.ready) {
+    const state = poll.error ? null : poll.result;
+    runtimeEvent("reply", "dom.wait", "TIMEOUT", {
+      ...logContext,
+      durationMs: Date.now() - startedAt,
+      targetFound: state?.found, targetVisible: state?.visible,
+      targetDisabled: state?.disabled, errorCode: poll.error?.code,
+    });
+  }
+  return poll;
 }
 
 async function waitForElementReady(
@@ -2871,7 +2884,7 @@ async function closeBossCommonPhrasePanel(tabId) {
   }
 }
 
-export async function sendBossFixedReply({ tabId, beforeOperation = null }) {
+export async function sendBossFixedReply({ tabId, beforeOperation = null, onClick }) {
   await throwIfBossReplyEntitlementRequired(tabId, "before_reply");
   const phrase = await openBossCommonPhrasePanel(tabId, beforeOperation);
   const message = phrase.firstItemText;
@@ -2888,6 +2901,7 @@ export async function sendBossFixedReply({ tabId, beforeOperation = null }) {
         hoverSelector: COMMON_PHRASE_FIRST_ITEM_SELECTOR,
         hoverWaitMs: 180 + Math.floor(Math.random() * 181),
       });
+      onClick?.("message.send");
       lastClickError = null;
       break;
     } catch (error) {
@@ -2969,7 +2983,7 @@ export async function inspectBossReplyToolbarAction({
 }
 
 export async function performBossReplyToolbarAction({
-  tabId,
+  tabId, onClick,
   actionType,
   beforeOperation = null,
   availabilityTimeoutMs = 0,
@@ -3051,6 +3065,7 @@ export async function performBossReplyToolbarAction({
     try {
       await waitReplyHumanizedStep("toolbar.trigger", {}, beforeOperation);
       await clickOnTab(tabId, currentMarker.selector);
+      onClick?.("toolbar.trigger");
       clicked = true;
     } catch (error) {
       await throwIfBossReplyEntitlementRequired(
@@ -3093,6 +3108,7 @@ export async function performBossReplyToolbarAction({
   try {
     await waitReplyHumanizedStep("toolbar.confirm", {}, beforeOperation);
     await clickOnTab(tabId, confirm.selector);
+    onClick?.("toolbar.confirm");
   } catch (error) {
     await throwIfBossReplyEntitlementRequired(
       tabId,

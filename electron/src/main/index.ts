@@ -4,6 +4,9 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import icon128 from '../../resources/icons/128x128.png?asset'
 import iconIco from '../../resources/icons/128x128.png?asset'
+import { registerBossRestrictionLog } from './bossRestrictionLog'
+import { registerSystemPower } from './systemPower'
+import { registerRuntimeLog } from './runtimeLog'
 import { tabManager, pickChannelForUrl } from './TabManager'
 import {
   registerRecruitBridgeIpc,
@@ -1410,6 +1413,9 @@ function setupApplicationMenu(displayName: string): void {
 }
 
 app.whenReady().then(() => {
+  registerRuntimeLog(resolveTargetUrl, () => mainWindow)
+  registerSystemPower(() => tabManager.getHomeWebContents())
+  registerBossRestrictionLog()
   // 用户确认二级修复后，必须在创建 persist:ihr360-main session 之前备份旧分区。
   // BOSS 等招聘渠道分区与 launcher-data.json 都不在该目录内，不受影响。
   const recoveryResult = applyPendingHomePartitionRecovery()

@@ -1,3 +1,4 @@
+import { runtimeEvent } from "../../util/runtimeLog.js";
 import request from "src/api/request";
 
 /** 使用当前职位画像执行列表字段硬规则预筛。 */
@@ -11,6 +12,7 @@ export function prefilterAiRecruitCandidate(taskId, data) {
 
 /** 批量提交 BOSS 列表候选人，由 i快招异步调用招聘 Harness。 */
 export function prefilterAiRecruitCandidates(taskId, data) {
+  runtimeEvent("search", "prefilter.batch", "REQUEST", { ...data, taskId, batchNo: data.prefilterBatchNo });
   return request({
     method: "POST",
     url: `/ai-recruit/task/${encodeURIComponent(taskId)}/prefilter-batch`,
@@ -20,6 +22,7 @@ export function prefilterAiRecruitCandidates(taskId, data) {
 
 /** 统一上报搜索任务的自动打招呼结果。 */
 export function reportAiRecruitCandidateAction(data) {
+  runtimeEvent("search", "greeting.report", "REQUEST", { taskId: data.taskId, taskChannelId: data.taskChannelId, status: data.actionStatus || data.status, errorCode: data.errorCode });
   return request({
     method: "POST",
     url: "/ai-recruit/task/candidate-action-result",

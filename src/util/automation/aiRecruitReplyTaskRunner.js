@@ -1,3 +1,5 @@
+import { powerBlocksTasks, powerGeneration } from "../clientPowerState.js";
+import { runtimeEvent, runtimeFailure } from "../runtimeLog.js";
 import {
   buildReplyActionIdempotencyKey,
   buildReplyCandidatePayload,
@@ -70,6 +72,14 @@ const MAX_STOPPED_REPLY_LEASES = 200;
 const REPLY_TASK_LOG_PREFIX = "[任务流程] [AI寻聘回复任务]";
 
 function logReplyTaskStep(step, phase, identity, details = {}, level = "info") {
+  // 成功的持久化回执可从数据库查询；失败和未回传的页面动作保留。
+  const persisted = phase === "SUCCESS" && (step.endsWith(".report") || step === "finish") ||
+    ["UPLOAD_SUCCESS", "SCORE_RESULT", "IMPORT_RESULT"].includes(phase) ||
+    step === "candidate.action" && phase === "RESULT";
+  const status = details.status || details.importStatus || details.detailStatus;
+  if (!persisted || level === "warn" || level === "error" || details.errorCode || status === "FAILED") {
+    runtimeEvent("reply", step, phase, { ...details, ...identity, status, reason: details.reason || details.endReason });
+  }
   const logger = level === "warn" ? console.warn : console.log;
   logger(`${REPLY_TASK_LOG_PREFIX} step=${step} phase=${phase}`, {
     taskId: maskLogIdentifier(identity?.taskId),
@@ -283,6 +293,9 @@ function responseData(response) {
 }
 
 function assertLease(store, identity) {
+  if (powerBlocksTasks() || identity.powerGeneration !== powerGeneration()) {
+    throw Object.assign(new Error("电脑已休眠，当前回复任务已停止"), { code: "SYSTEM_SUSPEND" });
+  }
   if (isReplyTaskUserStopped(identity)) {
     const errorCode = replyTaskStopErrorCode(identity);
     const error = new Error(
@@ -460,15 +473,23 @@ async function executeCandidateAction({
   backendConversation,
   actionType,
   attemptNo,
+  candidateIndex,
   toolbarAvailabilityTimeoutMs = 0,
 }) {
   assertLease(store, identity);
 
+  const logContext = { ...identity, candidateIndex, actionType };
+  const onClick = (step) => runtimeEvent("reply", step, "CLICKED", logContext);
+  const recordPageResult = (result) => runtimeEvent("reply", "candidate.action", "PAGE_RESULT", {
+    ...logContext, status: result.status, errorCode: result.errorCode,
+    reason: result.duplicate ? "ALREADY_SENT" : undefined,
+  });
   if (actionType === "REPLY_MESSAGE") {
     const result = await sendBossFixedReply({
-      tabId,
+      tabId, onClick,
       beforeOperation: () => assertLease(store, identity),
     });
+    recordPageResult(result);
     await reportAction(
       identity,
       backendConversation,
@@ -484,11 +505,12 @@ async function executeCandidateAction({
   }
 
   const result = await performBossReplyToolbarAction({
-    tabId,
+    tabId, onClick,
     actionType,
     beforeOperation: () => assertLease(store, identity),
     availabilityTimeoutMs: toolbarAvailabilityTimeoutMs,
   });
+  recordPageResult(result);
   await reportAction(
     identity,
     backendConversation,
@@ -553,6 +575,7 @@ async function captureReplyAttachmentPreview({
       beforeOperation,
     });
     const screenshot = await captureBossReplyAttachmentLongScreenshot(tabId, {
+      logContext: { taskId: identity.taskId, taskChannelId: identity.taskChannelId },
       shouldAbort: () => {
         try {
           assertLease(store, identity);
@@ -811,6 +834,7 @@ async function executeReplyScan(store, event) {
   const session = store?.state?.AiRecruitClient || {};
   const identity = {
     ...buildReplyTaskIdentity(context, session),
+    powerGeneration: powerGeneration(),
     channelAccountId: String(context.channelAccountId || ""),
     externalCompanyId: String(context.externalCompanyId || ""),
     externalJobId: readExternalJobId(event, context),
@@ -1377,7 +1401,7 @@ async function executeReplyScan(store, event) {
               actionType,
             });
             const actionResult = await executeCandidateAction({
-              store,
+              candidateIndex, store,
               tabId,
               identity,
               backendConversation,
@@ -1467,6 +1491,7 @@ async function executeReplyScan(store, event) {
                 attemptNo
               );
             } catch (reportError) {
+              runtimeFailure("reply", "candidate.action.report", reportError, { ...identity, candidateIndex, actionType });
               console.warn(
                 `${REPLY_TASK_LOG_PREFIX} 动作失败结果回传失败:`,
                 summarizeErrorForLog(reportError)
@@ -1551,9 +1576,10 @@ async function executeReplyScan(store, event) {
   } catch (error) {
     const normalized = normalizeError(error, "REPLY_TASK_EXECUTION_FAILED");
     if (
-      isReplyTaskUserStopped(identity) ||
+      normalized.code === "SYSTEM_SUSPEND" || isReplyTaskUserStopped(identity) ||
       isReplyTaskUserStoppedErrorCode(normalized.code)
     ) {
+      const reason = powerGeneration() !== identity.powerGeneration ? "SYSTEM_SUSPEND" : "STOPPED_BY_USER";
       terminalStatus = "STOPPED";
       terminalError = null;
       store.commit("setAiRecruitReplyTaskState", {
@@ -1562,15 +1588,15 @@ async function executeReplyScan(store, event) {
       });
       store.commit("finishAiRecruitReplyRun", {
         state: "STOPPED",
-        phase: "STOPPED_BY_USER",
+        phase: reason,
       });
       console.info(
-        `${REPLY_TASK_LOG_PREFIX} 用户停止当前轮次 taskId=${maskLogIdentifier(
+        `${REPLY_TASK_LOG_PREFIX} 当前轮次已停止 reason=${reason} taskId=${maskLogIdentifier(
           identity.taskId
         )}`
       );
       logReplyTaskStep("dispatch", "STOPPED", identity, {
-        reason: "STOPPED_BY_USER",
+        reason,
       });
     } else {
       terminalStatus = "FAILED";
@@ -1646,6 +1672,8 @@ async function executeReplyScan(store, event) {
 }
 
 export function handleAiRecruitTaskEvent(store, event) {
+  const generation = powerGeneration();
+  if (powerBlocksTasks()) return Promise.resolve({ handled: false, reason: "SYSTEM_SUSPEND" });
   const context = event?.context || {};
   const instructionKey = eventInstructionKey(event, context);
   if (handledInstructionIds.has(instructionKey)) {
@@ -1659,6 +1687,7 @@ export function handleAiRecruitTaskEvent(store, event) {
 
   executionQueue = executionQueue
     .then(() => {
+      if (powerBlocksTasks() || generation !== powerGeneration()) return { handled: false, reason: "SYSTEM_SUSPEND" };
       activeExecution = executeReplyScan(store, event);
       return activeExecution;
     })

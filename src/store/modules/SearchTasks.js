@@ -1,3 +1,5 @@
+import { powerBlocksTasks, powerGeneration } from "../../util/clientPowerState.js";
+import { runtimeEvent, runtimeFailure, captureRuntimeTask } from "../../util/runtimeLog.js";
 /**
  * 任务化搜索 store —— 任务 / 队列 / SSE / 状态 全闭环
  *
@@ -609,6 +611,7 @@ const mutations = {
   finishTask(state, { taskId, taskStatus, error, isManualStopped }) {
     const t = state.tasksById[taskId];
     if (!t) return;
+    runtimeEvent("search", "execution", "END", { ...captureRuntimeTask(taskId), triggerSource: t.triggerSource, status: taskStatus, errorCode: error?.code });
     console.log(`[任务流程] [任务结束] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(t.chatId)} status=${taskStatus}`, {
       isManualStopped: !!isManualStopped,
       totalResultsCount: t.totalResultsCount,
@@ -1863,6 +1866,7 @@ const actions = {
       positionId: maskLogIdentifier(payload?.positionId),
       fieldNames: Object.keys(payload || {})
     });
+    runtimeEvent("search", "create", "REQUEST", { triggerSource: "USER_CLICK" });
     let resp;
     try {
       resp = await createSearchTaskWithRetry(payload);
@@ -1871,6 +1875,7 @@ const actions = {
         "[任务流程] [SearchTasks] createSearchTask HTTP failed:",
         summarizeErrorForLog(e)
       );
+      runtimeFailure("search", "create.transport", e, { errorCode: "HTTP_ERROR" });
       return { ok: false, errorCode: "HTTP_ERROR", message: e?.message || String(e) };
     }
     const data = resp?.data || resp;
@@ -1885,6 +1890,7 @@ const actions = {
       // 业务失败（success:'fail'）时 resp.data 为 null，errorCode/errorMessage 在外层 envelope（resp）上；
       // 优先用后端返回的真实错误消息（如"active search task queue limit exceeded: 20"），
       // 让 IndexPage notify 能把准确原因告诉用户，而不是泛泛的"返回缺少 taskId"。
+      runtimeEvent("search", "create", "FAILED", { errorCode: resp?.errorCode });
       const apiErrorCode = resp?.errorCode || data?.errorCode;
       const apiErrorMessage = resp?.errorMessage || data?.errorMessage;
       return {
@@ -2092,6 +2098,7 @@ const actions = {
    *   - runTask 跑完 → 调 resumeFromCurrent 拉下一个 → 入队
    */
   async processQueue({ state, dispatch }) {
+    if (powerBlocksTasks()) return;
     if (state.runningTaskId) return;
     const next = state.queue[0];
     if (!next) return;
@@ -2117,6 +2124,7 @@ const actions = {
    *   现在的实现把执行权拉回前端，SSE 仅作可观测旁路（log + 心跳）。
    */
   async runTask({ state, commit, dispatch, rootState, rootGetters }, taskId) {
+    if (powerBlocksTasks()) return;
     const task = state.tasksById[taskId];
     if (!task || !task.channels?.length) {
       commit("dequeue", taskId);
@@ -2158,6 +2166,7 @@ const actions = {
       });
     }
 
+    runtimeEvent("search", "execution", "CHECK", { taskId, triggerSource: task.triggerSource });
     console.log(`[任务流程] [启动检查] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(task.chatId)}`, {
       targetCount: task.targetCount,
       channels: task.channels.map((channel) => ({
@@ -2194,6 +2203,7 @@ const actions = {
         rootGetters?.getChannelConf?.[ch.channelSubType]?.login === false
     );
     if (blockedChannels.length > 0) {
+      runtimeEvent("search", "execution", "BLOCKED", { taskId, triggerSource: task.triggerSource, reason: "CHANNEL_LOGGED_OUT" });
       const CH_NAME = {
         BOSS: "BOSS直聘",
         ZHILIAN: "智联招聘",
@@ -2251,6 +2261,9 @@ const actions = {
         { root: true }
       );
     }
+    const runnableChannels = task.channels.filter(ch => ch.taskChannelId && !["COMPLETED", "FAILED", "SKIPPED"].includes(ch.taskChannelStatus));
+    const logContext = captureRuntimeTask(taskId, runnableChannels.length === 1 ? runnableChannels[0].taskChannelId : undefined);
+    runtimeEvent("search", "execution", "START", { ...logContext, triggerSource: task.triggerSource });
     console.log(`[任务流程] [任务启动] taskId=${maskLogIdentifier(taskId)} chatId=${maskLogIdentifier(task.chatId)} status=${TASK_STATUS.RUNNING}`);
     // 任务启动时拉一次队列（拿最新预计时间）—— fire and forget，不阻塞主流程
     void dispatch("fetchTaskQueue");
@@ -2334,6 +2347,7 @@ const actions = {
             currentTask,
             rootState?.AiRecruitClient || {}
           );
+          runtimeEvent("search", "channel.execution", "START", { taskId, taskChannelId: ch.taskChannelId });
           const response = await taskApi.postExecuteChannel(ch.taskChannelId, {
             clientSessionId: requestLeaseContext.clientSessionId,
             sessionEpoch: requestLeaseContext.sessionEpoch
@@ -2649,6 +2663,7 @@ const actions = {
           );
         }
         } catch (e) {
+          runtimeFailure("search", "execution.aggregate", e, { ...logContext, errorCode: "RUN_ERROR" });
           console.error("[任务流程] [SearchTasks] runTask 执行聚合搜索异常:", e?.message || e);
           runFailed = true;
           runError = { code: "RUN_ERROR", message: e?.message || String(e) };
@@ -3802,12 +3817,15 @@ const actions = {
    *   主动 CHANNEL_FAILED → 后端能正常收敛任务状态。
    */
   async resumeFromCurrent({ state, commit, dispatch, rootGetters, rootState }) {
+    if (powerBlocksTasks()) return;
     try {
       if (rootState?.AiRecruitClient?.recruitAuthFailure?.code) {
         console.log("[任务流程] [SearchTasks] 招聘授权已失效，跳过当前任务恢复");
         return;
       }
+      const generation = powerGeneration();
       const resp = await taskApi.getCurrentSearchTask();
+      if (powerBlocksTasks() || generation !== powerGeneration()) return;
       const data = resp?.data || resp;
       if (!data || !data.taskId) return;
       if (String(data.taskKind || "").toUpperCase() === "REPLY") {

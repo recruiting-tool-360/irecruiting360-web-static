@@ -1,3 +1,5 @@
+import { pendingPowerHeartbeat, powerBlocksTasks, powerGeneration } from "../../util/clientPowerState.js";
+import { runtimeEvent } from "../../util/runtimeLog.js";
 import {
   mergeReplyCandidate,
   normalizeReplyCandidate,
@@ -26,6 +28,7 @@ function searchTaskWakeupTaskId(source, event = {}) {
 }
 
 function requestSearchTaskWakeup({ dispatch, rootState }, event, source) {
+  if (powerBlocksTasks()) return Promise.resolve({ woken: false, reason: "SYSTEM_SUSPEND" });
   const searchTaskState = rootState?.SearchTasks || {};
   if (!canWakeSearchTaskQueue(searchTaskState)) {
     return Promise.resolve({ woken: false, reason: "LOCAL_TASK_ACTIVE" });
@@ -205,7 +208,12 @@ export default {
       state.recruitAuthFailure = null;
     },
 
+    clearLocalReplyAppointment(state) {
+      if (state.dayPlan) state.dayPlan = { ...state.dayPlan, nextReplyAt: null };
+    },
+
     setAiRecruitDayPlanEvent(state, payload = {}) {
+      if (powerBlocksTasks() && !pendingPowerHeartbeat(payload.ownerClientSessionId)) return;
       state.lastDayPlanEvent = payload;
       const result = applyAiRecruitDayPlanEvent(state.dayPlan, payload);
       if (result.applied) state.dayPlan = result.plan;
@@ -458,7 +466,16 @@ export default {
           reason: "RECRUIT_AUTH_EXPIRED",
         });
       }
+      if (powerBlocksTasks()) {
+        const owner = payload.context?.clientSessionId;
+        const pending = pendingPowerHeartbeat(owner);
+        if (pending) return pending.then(ready => ready && owner === state.clientSessionId
+          ? dispatch("handleAiRecruitTaskEvent", payload) : { handled: false, reason: "SYSTEM_SUSPEND" });
+        return Promise.resolve({ handled: false, reason: "SYSTEM_SUSPEND" });
+      }
+      const generation = powerGeneration();
       const leaseEvent = resolveAiRecruitTaskLeaseEvent(payload);
+      if (leaseEvent) runtimeEvent("session", "task.lease", leaseEvent.action, { ...leaseEvent, status: leaseEvent.taskLeaseState });
       if (leaseEvent?.action === "CLEAR") {
         commit("clearAiRecruitTaskLease", leaseEvent.taskId);
       } else if (leaseEvent?.action === "SET") {
@@ -471,7 +488,7 @@ export default {
           commit: (type, data) => commit(type, data, { root: true }),
         };
         return import("src/util/automation/aiRecruitReplyTaskRunner")
-          .then((module) =>
+          .then((module) => generation !== powerGeneration() ? { handled: false, reason: "SYSTEM_SUSPEND" } :
             (module.default || module).handleAiRecruitTaskEvent(
               storeFacade,
               payload
@@ -512,6 +529,7 @@ export default {
           reason: "RECRUIT_AUTH_EXPIRED",
         });
       }
+      runtimeEvent("search", "day.plan", "RECEIVED", { taskId: searchTaskWakeupTaskId("DAY_PLAN", payload), triggerSource: "SYSTEM" });
       commit("setAiRecruitDayPlanEvent", payload);
       if (!shouldWakeSearchTasksForDayPlanEvent(payload, state)) {
         return Promise.resolve({ woken: false, reason: "NO_CURRENT_TASK" });

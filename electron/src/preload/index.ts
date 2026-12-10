@@ -113,6 +113,13 @@ const appWindow = {
 
 /** 客户端退出握手：SPA 发送已关闭会话心跳后通知主进程继续退出。 */
 const appLifecycle = {
+  onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void {
+    const handler = (_event: unknown, signal: unknown): void => {
+      if (signal === 'suspend' || signal === 'resume') callback(signal)
+    }
+    ipcRenderer.on('app:power-transition', handler)
+    return () => ipcRenderer.removeListener('app:power-transition', handler)
+  },
   onBeforeQuit: (callback: (data: { requestId: string }) => void): (() => void) => {
     const handler = (_e: unknown, data: { requestId?: unknown }): void => {
       const requestId = typeof data?.requestId === 'string' ? data.requestId : ''
@@ -930,6 +937,10 @@ const siteNetwork = {
  * 自己跑在 Electron 客户端里（用于隐藏插件相关 UI、走客户端原生能力）
  */
 const native = {
+  runtimeLog: {
+    record: (event: Record<string, unknown>) => ipcRenderer.invoke('runtimeLog:record', event),
+    export: (filter: { start: number; end: number; taskId: string }) => ipcRenderer.invoke('runtimeLog:export', filter)
+  },
   mode: 'electron' as const,
   version: process.env.npm_package_version ?? '0.0.0',
   platform: process.platform,

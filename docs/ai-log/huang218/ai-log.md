@@ -98,3 +98,13 @@
 - 2026-12-08 [客户端会话恢复](../../ai_log/huang218/2026-12-08-003-client-session-heartbeat-recovery.md)
 
 - 2026-12-09 [推荐页锁滚时的截图边界](../../ai_log/huang218/2026-12-09-001-boss-recommend-lock-scroll-clip.md)
+
+## 2026-12-10 本地运行日志
+
+[桌面运行日志与本地验证](../../ai_log/huang218/2026-12-10-001-local-runtime-log.md)。
+
+桌面脱敏点击诊断与隐藏窗口验证见[运行日志](../../ai_log/huang218/2026-12-10-001-local-runtime-log.md)。
+
+任务归属、共享字段校验和丢失计数验证见[运行日志](../../ai_log/huang218/2026-12-10-001-local-runtime-log.md)。
+
+锁屏、休眠、唤醒与断网恢复验证见[桌面运行日志](../../ai_log/huang218/2026-12-10-001-local-runtime-log.md)。

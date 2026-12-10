@@ -17,6 +17,7 @@
  *   登录监视不解析或写入职位、账号和权益快照；快照由 SPA 渠道同步流程在登录态有效后自动触发。
  */
 
+import { recordRuntimeEvent } from './runtimeLog'
 import { tabManager } from './TabManager'
 import type { WebContents } from 'electron'
 import { sanitizeLogUrl, summarizeErrorForLog } from './util/logRedaction'
@@ -73,6 +74,7 @@ function isLoggedInUrl(url: string): boolean {
 function setLoginState(next: boolean, reason: string): void {
   if (loginState === next) return
   loginState = next
+  recordRuntimeEvent({ group: 'boss', step: 'login', phase: 'CHANGE', state: next ? 'LOGGED_IN' : 'LOGGED_OUT' })
   console.log(`[bossLoginWatcher] loginState → ${next} (${reason})`)
   sendToHome('boss:loginStatusChanged', { login: next, reason })
 }

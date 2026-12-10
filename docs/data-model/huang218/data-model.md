@@ -193,3 +193,13 @@ Electron 招聘站点 cookie、header 和登录态由独立站点 partition/sess
 
 - 后端数据库表、索引、外键和迁移顺序不在本仓库。
 - 现有 V2.1 DDL 文档描述的是跨项目后端方案，不能视为本仓库已执行迁移。
+
+## 2026-12-10 本地运行日志
+
+运行事件包含 UTC 毫秒时间、进程序号、应用版本、流程、步骤和阶段，以及允许的任务编号、采集编号、动作状态和计数。
+
+本地 dom.click 通过进程内 clickId 关联定位和事件观测。pointTag 是命中测试的标签，actualTag 是捕获到的点击事件目标标签。domChange 表示点击后 500 毫秒内同一文档是否发生 DOM 变动；无法观测记 UNKNOWN。回复任务 dom.wait 超时仅记录能确认的布尔状态和耗时。
+
+任务归属字段是 taskId 与 taskChannelId。多渠道任务按实际启动的渠道建立上下文；无法确认归属的异常允许缺省。log.dropped 的 droppedCount 统计当前主进程自上次成功补记以来因队列容量或文件写入失败丢失的事件数。
+
+system.power 事件的 phase 为 LOCK_SCREEN、UNLOCK_SCREEN、SUSPEND 或 RESUME。session 分组下 power.recovery / END / HEARTBEAT_CONFIRMED 表示唤醒后的新会话已确认心跳。

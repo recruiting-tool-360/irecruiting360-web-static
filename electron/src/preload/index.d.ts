@@ -73,6 +73,7 @@ export interface AppWindowBridge {
 
 /** 客户端正常退出前的 SPA 会话关闭握手。 */
 export interface AppLifecycleBridge {
+  onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void
   onBeforeQuit(callback: (data: { requestId: string }) => void): () => void
   beforeQuitDone(requestId: string): void
 }
@@ -626,6 +627,10 @@ export interface SiteNetworkBridge {
 }
 
 export interface IKuaiZhaoNative {
+  runtimeLog?: {
+    record(event: Record<string, unknown>): Promise<void>
+    export(filter: { start: number; end: number; taskId: string }): Promise<number | null>
+  }
   mode: 'electron'
   version: string
   platform: NodeJS.Platform

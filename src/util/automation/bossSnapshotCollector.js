@@ -1,3 +1,4 @@
+import { runtimeEvent } from "../runtimeLog.js";
 /**
  * BOSS 本地快照采集器。
  *
@@ -113,7 +114,9 @@ export function resolveBossSnapshotTimeouts(opts = {}) {
   };
 }
 
+let collectionId;
 function logBossCollectionStep(step, phase, details = {}) {
+  if (step !== "trigger.precheck" && phase !== "PROBE") runtimeEvent("collection", step, phase, { ...details, collectionId, errorCode: details.error?.code });
   const logger = phase === "FAILED" ? console.warn : console.info;
   logger.call(
     console,
@@ -3062,7 +3065,7 @@ async function runBossSnapshotCollection(store, opts) {
   throwIfAborted(ctx.signal);
   if (
     !commitIfActive(ctx, "beginBossSnapshotCollection", {
-      startedAt: Date.now(),
+      startedAt: collectionId,
     })
   ) {
     throwIfAborted(ctx.signal);
@@ -3358,6 +3361,7 @@ async function runBossSnapshotCollection(store, opts) {
       errors: ctx.errors,
       skipped: null,
     };
+    runtimeEvent("collection", "jobs.collected", "RESULT", { collectionId, jobCount: result.snapshot?.jobs?.length, status });
     logBossSnapshotDetails(store, result, Date.now() - startedAt);
     logBossCollectionStep(
       "collection.complete",
@@ -3461,6 +3465,8 @@ export async function ensureBossSnapshot(store, opts = {}) {
   const { totalTimeoutMs } = timeouts;
   const reason = opts.reason || "unspecified";
   const controller = new AbortController();
+  collectionId = Date.now();
+  runtimeEvent("collection", "snapshot", "START", { collectionId });
   const collectionTask = runBossSnapshotCollection(store, {
     ...opts,
     ...timeouts,

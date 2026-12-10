@@ -1,4 +1,5 @@
 import axios from "axios";
+import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../util/runtimeLog";
 import { Notify, Dialog } from 'quasar';
 import notify from "../util/notify";
 import Cookies from "js-cookie";
@@ -18,18 +19,40 @@ const service = axios.create({
 
 // ✅ 请求拦截器：每次请求都加上 satoken
 service.interceptors.request.use(config => {
+  const path = String(config.url || "").split(/[?#]/, 1)[0];
+  const body = config.data || {};
+  const task = body.taskId ?? body.searchTaskId ?? body.currentTaskId ?? /\/task\/(\d+)(?:\/|$)/.exec(path)?.[1];
+  const channel = body.taskChannelId ?? /\/taskChannel\/(\d+)(?:\/|$)/.exec(path)?.[1];
+  if (task || channel || /\/(?:ai-recruit\/task|search\/taskChannel)\//.test(path)) {
+    config.runtimeLogContext = captureRuntimeTask(task, channel);
+  }
   const token = Cookies.get('satoken')
   if (token) {
     config.headers['satoken'] = token  // 你也可以用 Authorization 或其他名称
   }
   return config
 }, error => {
-  return Promise.reject(error)
-})
+  throw error
+}, { synchronous: true })
+
+// 路径只用于选择固定的操作名，不记录原始 URL、查询参数或请求体。
+function requestStep(url = "") {
+  const path = String(url).split(/[?#]/, 1)[0];
+  if (path.endsWith("/prefilter-batch")) return "http.prefilter";
+  if (path.endsWith("/channel-state")) return "http.channelState";
+  if (path.endsWith("/heartbeat")) return "http.heartbeat";
+  if (path.endsWith("/candidate-action-result")) return "http.actionReport";
+  return "http.request";
+}
 
 // 结果集处理器
 service.interceptors.response.use(
     res => {
+        if (res.status !== 200 || !res.data || res.data.success === "fail") {
+          runtimeEvent("client", requestStep(res.config?.url), "FAILED", {
+            ...res.config?.runtimeLogContext, httpStatus: res.status, errorCode: res.data?.errorCode || "INVALID_RESPONSE"
+          });
+        }
         if(res.status===200){
             return validateError(res.data);
         }else{
@@ -38,6 +61,7 @@ service.interceptors.response.use(
         }
     },
     err => {
+        runtimeFailure("client", requestStep(err?.config?.url), err, { ...err?.config?.runtimeLogContext, errorCode: "TRANSPORT_FAILED" });
         console.log("服务异常,请联系管理员")
         errorAlert("服务异常","请联系管理员");
         return Promise.reject(err);
