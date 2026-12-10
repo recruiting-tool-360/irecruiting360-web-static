@@ -16,6 +16,7 @@ function id(value) {
   return /^\d{1,20}$/.test(String(value)) ? String(value) : undefined;
 }
 
+const frameHits = new Set(["ATTACHMENT", "OTHER_IFRAME", "TOP_DOCUMENT", "NONE"]);
 const warned = new Set();
 function warnName(kind, key) {
   const name = typeof key === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(key) ? key : "[非标准名称]";
@@ -36,6 +37,8 @@ export function sanitizeEvent(input, dev = false) {
       typeof phase !== "string" || !/^[A-Z_]{1,32}$/.test(phase)) return null;
   const row = { group, step, phase };
   const dom = step === "dom.click" || step === "dom.wait";
+  const wheel = group === "reply" && step === "attachment.wheel";
+  const attachmentInput = group === "reply" && (step === "attachment.drag" || step === "attachment.wheel");
   for (const [key, value] of Object.entries(input)) {
     if (key === "group" || key === "step" || key === "phase") continue;
     if (ids.has(key)) {
@@ -45,6 +48,26 @@ export function sanitizeEvent(input, dev = false) {
       if (Number.isSafeInteger(value)) row[key] = value;
     } else if (codes.has(key)) {
       if (typeof value === "string" && /^[A-Z][A-Z_0-9]{0,60}$/.test(value)) row[key] = value;
+    } else if (wheel && key === "requestedDeltaY") {
+      if (Number.isFinite(value)) row[key] = value;
+    } else if (wheel && key === "wheelEvents" && Array.isArray(value)) {
+      row[key] = [];
+      for (const sample of value.slice(0, 128)) {
+        if (!sample) continue;
+        const { deltaY, deltaMode, hitPdfContainer, defaultPrevented } = sample;
+        if (Number.isFinite(deltaY) && [0, 1, 2].includes(deltaMode) &&
+            typeof hitPdfContainer === "boolean" && typeof defaultPrevented === "boolean") {
+          row[key].push({ deltaY, deltaMode, hitPdfContainer, defaultPrevented });
+        }
+      }
+    } else if (wheel && key === "wheelEventCount") {
+      if (Number.isSafeInteger(value) && value >= 0) row[key] = value;
+    } else if (wheel && key === "wheelTargetTag") {
+      row[key] = domTags.has(value) ? value : "OTHER";
+    } else if (attachmentInput && key === "frameHit") {
+      if (frameHits.has(value)) row[key] = value;
+    } else if (attachmentInput && (key === "outerTag" || key === "innerTag")) {
+      row[key] = domTags.has(value) ? value : "OTHER";
     } else if (dom && flags.has(key)) {
       if (typeof value === "boolean") row[key] = value;
     } else if (dom && enums.has(key)) {

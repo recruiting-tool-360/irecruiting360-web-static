@@ -10,6 +10,8 @@ import {
 } from "./bossRecommendDetailRecovery.js";
 import {
   isBossResumeScrollerRetryableError,
+  isReplyAttachmentBottomCovered,
+  recoverSearchFirstSlice,
   resolveBossReplyAttachmentScrollMetrics,
   resolveBossReplyAttachmentStitchRatio,
   resolveBossResumeDetailReadiness
@@ -252,4 +254,26 @@ test("uses the real PDF scroll delta for attachment stitching", () => {
     }),
     null
   );
+});
+
+test("附件末屏仅在滚动到底且实际覆盖差值不超过 1px 时完成", () => {
+  const page = { innerScrollHeight: 4260, innerClientHeight: 731, innerScrollTop: 3528.571533203125 };
+  assert.equal(isReplyAttachmentBottomCovered(page, 4259.571533203125), true);
+  assert.equal(isReplyAttachmentBottomCovered({ ...page, innerScrollTop: 3528 }, 4259), true);
+  assert.equal(isReplyAttachmentBottomCovered(page, 4258.99), false);
+  assert.equal(isReplyAttachmentBottomCovered({ ...page, innerScrollTop: 3527 }, 4259.9), false);
+  assert.equal(isReplyAttachmentBottomCovered(page, 4261), false);
+});
+
+test("搜索首片小幅缺口只重截一次，使用补齐顶部的实际图片", async () => {
+  const at = (contentTop) => ({ state: { contentTop } });
+  const replacement = at(0);
+  for (const offset of [1, 8, 10]) {
+    assert.equal(await recoverSearchFirstSlice(at(offset), () => replacement), replacement);
+  }
+  await assert.rejects(recoverSearchFirstSlice(at(8), () => at(1)), /仍缺少/);
+  for (const offset of [0, 11]) {
+    const original = at(offset);
+    assert.equal(await recoverSearchFirstSlice(original, () => assert.fail()), original);
+  }
 });

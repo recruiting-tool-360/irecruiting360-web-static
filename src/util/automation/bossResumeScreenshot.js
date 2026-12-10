@@ -772,7 +772,8 @@ function measureResumeSlice(options) {
 
 const sleep = (duration) =>
   new Promise((resolve) => setTimeout(resolve, duration));
-const FINAL_SLICE_ROUNDING_TOLERANCE = 20;
+const SEARCH_FIRST_SLICE_RETRY_PX = 10;
+const ATTACHMENT_BOTTOM_TOLERANCE_PX = 1;
 const INITIAL_RENDER_TIMEOUT_MS = 15000;
 const SLICE_RENDER_TIMEOUT_MS = 8000;
 const SCROLL_SETTLE_TIMEOUT_MS = 1200;
@@ -797,7 +798,7 @@ const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
   "2026-12-09-recommend-frame-viewport-v24";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
-  "2026-12-09-verified-attachment-scroll-v5";
+  "2026-12-10-attachment-scrollbar-v6";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
 const BOSS_PDF_SCROLLER_SELECTOR = ".bzl-office-pdf";
 
@@ -885,17 +886,25 @@ function isScrollerAtEnd(state) {
   return (
     scrollRange > 0 &&
     Number(state.scrollTop) + Number(state.clientHeight) >=
-      Number(state.scrollHeight) - FINAL_SLICE_ROUNDING_TOLERANCE
+      Number(state.scrollHeight) - 1
   );
 }
 
-function hasOnlyFinalPixelGap(state, coveredTo) {
-  const remaining = Number(state?.totalHeight) - Number(coveredTo);
-  return (
-    remaining > 0 &&
-    remaining <= FINAL_SLICE_ROUNDING_TOLERANCE &&
-    isScrollerAtEnd(state)
-  );
+export async function recoverSearchFirstSlice(slice, repositionAndCapture) {
+  const missingTop = slice.state.contentTop;
+  if (missingTop <= 0 || missingTop > SEARCH_FIRST_SLICE_RETRY_PX) return slice;
+  const recovered = await repositionAndCapture();
+  if (recovered.state.contentTop > 0) {
+    throw new Error(`简历首片重截后顶部仍缺少 ${recovered.state.contentTop}px，已取消上传`);
+  }
+  return recovered;
+}
+
+export function isReplyAttachmentBottomCovered(state, covered) {
+  const missing = state.innerScrollHeight - covered;
+  const distanceToBottom = state.innerScrollHeight - state.innerClientHeight - state.innerScrollTop;
+  return missing >= 0 && missing <= ATTACHMENT_BOTTOM_TOLERANCE_PX &&
+    Math.abs(distanceToBottom) <= ATTACHMENT_BOTTOM_TOLERANCE_PX;
 }
 
 async function loadScreenshot(base64) {
@@ -1128,6 +1137,79 @@ export async function stitchResumeSlices(slices, totalHeight) {
   }
 }
 
+async function dispatchScrollbarDrag(automation, tabId, checkStopped, input) {
+  if (!automation.sendCdp) throw new Error("当前客户端不支持滚动条拖动");
+  const { x, startY, endY, reason, fromScrollTop, toScrollTop, steps: requestedSteps } = input;
+  const send = async (params, release = false) => {
+    if (!release) checkStopped();
+    const result = await automation.sendCdp({ tabId, method: "Input.dispatchMouseEvent", params });
+    if (!result?.ok) throw new Error(result?.error?.message || "滚动条拖动失败");
+  };
+  const steps = Math.max(
+    1,
+    Math.min(
+      12,
+      Math.round(Number(requestedSteps) || CDP_SCROLLBAR_DRAG_STEPS)
+    )
+  );
+  // Hover the native scrollbar first so overlay scrollbars have time to appear.
+  await send({
+    type: "mouseMoved",
+    x,
+    y: startY,
+    button: "none",
+    buttons: 0,
+    pointerType: "mouse",
+  });
+  await sleep(160);
+  await send({
+    type: "mousePressed",
+    x,
+    y: startY,
+    button: "left",
+    buttons: 1,
+    clickCount: 1,
+    pointerType: "mouse",
+  });
+  try {
+    await sleep(60);
+
+    for (let index = 1; index <= steps; index += 1) {
+      const y = Math.round(startY + (endY - startY) * (index / steps));
+      await send({
+        type: "mouseMoved",
+        x,
+        y,
+        button: "left",
+        buttons: 1,
+        pointerType: "mouse",
+      });
+      if (index < steps) await sleep(24);
+    }
+  } finally {
+    await send({
+      type: "mouseReleased",
+      x,
+      y: endY,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+      pointerType: "mouse",
+    }, true);
+  }
+  console.log("[任务流程] [BOSS简历长图] 原生滚动条拖动 >>>", {
+    reason,
+    x,
+    startY,
+    endY,
+    fromScrollTop,
+    toScrollTop,
+    steps,
+    inputMode: "scrollbar-drag",
+  });
+  return { inputMode: "scrollbar-drag", eventCount: steps + 3 };
+}
+
 export async function captureBossResumeLongScreenshot(
   tabId,
   { shouldAbort, logContext = captureRuntimeTask() } = {}
@@ -1245,81 +1327,6 @@ export async function captureBossResumeLongScreenshot(
     });
     return { inputMode: "cdp", eventCount };
   };
-  const dispatchScrollbarDrag = async ({
-    x,
-    startY,
-    endY,
-    reason,
-    fromScrollTop,
-    toScrollTop,
-    steps: requestedSteps,
-  }) => {
-    checkStopped();
-    if (!automation.sendCdp) {
-      throw new Error("当前客户端不支持滚动条拖动");
-    }
-
-    // Hover the native scrollbar first so overlay scrollbars have time to appear.
-    await sendCdp("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x,
-      y: startY,
-      button: "none",
-      buttons: 0,
-      pointerType: "mouse",
-    });
-    await sleep(160);
-    await sendCdp("Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x,
-      y: startY,
-      button: "left",
-      buttons: 1,
-      clickCount: 1,
-      pointerType: "mouse",
-    });
-    await sleep(60);
-
-    const steps = Math.max(
-      1,
-      Math.min(
-        12,
-        Math.round(Number(requestedSteps) || CDP_SCROLLBAR_DRAG_STEPS)
-      )
-    );
-    for (let index = 1; index <= steps; index += 1) {
-      const y = Math.round(startY + (endY - startY) * (index / steps));
-      await sendCdp("Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        x,
-        y,
-        button: "left",
-        buttons: 1,
-        pointerType: "mouse",
-      });
-      if (index < steps) await sleep(24);
-    }
-    await sendCdp("Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x,
-      y: endY,
-      button: "left",
-      buttons: 0,
-      clickCount: 1,
-      pointerType: "mouse",
-    });
-    console.log("[任务流程] [BOSS简历长图] 原生滚动条拖动 >>>", {
-      reason,
-      x,
-      startY,
-      endY,
-      fromScrollTop,
-      toScrollTop,
-      steps,
-      inputMode: "scrollbar-drag",
-    });
-    return { inputMode: "scrollbar-drag", eventCount: steps + 3 };
-  };
   const isWheelBlockedByIframe = (scrollInput) => {
     const target = scrollInput?.target;
     return Number(target?.frameDepth) > 0 && target?.insideScroller === false;
@@ -1408,7 +1415,7 @@ export async function captureBossResumeLongScreenshot(
       }
     }
     if (result.result?.scrollbarInput) {
-      const dispatch = await dispatchScrollbarDrag(
+      const dispatch = await dispatchScrollbarDrag(automation, tabId, checkStopped,
         result.result.scrollbarInput
       );
       result.result.inputDispatchMode = dispatch.inputMode;
@@ -2243,36 +2250,6 @@ export async function captureBossResumeLongScreenshot(
   let initialScrollTop = null;
   let covered = 0;
   let bottomAdjustAttempt = 0;
-  const finishPartialCapture = async ({ reason, state, details = {} }) => {
-    if (!slices.length) {
-      throw new Error("简历无法继续覆盖，且没有可拼接的分片");
-    }
-    const detectedTotalHeight =
-      Number(state?.totalHeight) ||
-      Number(slices[slices.length - 1]?.state?.totalHeight) ||
-      covered;
-    checkStopped();
-    const partialResult = await stitchResumeSlices(slices, covered);
-    checkStopped();
-    console.warn("[任务流程] [BOSS简历长图] 无法继续覆盖，拼接已获取分片", {
-      reason,
-      slices: partialResult.sliceCount,
-      capturedHeight: covered,
-      totalHeight: detectedTotalHeight,
-      missingHeight: Math.max(0, detectedTotalHeight - covered),
-      width: partialResult.width,
-      height: partialResult.height,
-      totalElapsedMs: Date.now() - captureStartedAt,
-      ...details,
-    });
-    return {
-      ...partialResult,
-      incomplete: covered < detectedTotalHeight,
-      capturedHeight: covered,
-      totalHeight: detectedTotalHeight,
-      partialReason: reason,
-    };
-  };
   try {
     // 先记录调用前位置，再把滚动容器恢复到顶部，保证第一条带从内容 0 开始；
     // 结束时仍恢复用户原来的位置。
@@ -2327,32 +2304,26 @@ export async function captureBossResumeLongScreenshot(
       });
       await scrollToContentOffset(Math.max(0, covered - 80), phaseLabel);
       let slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, phaseLabel);
+      if (index === 0) {
+        slice = await recoverSearchFirstSlice(slice, async () => {
+          console.info("[任务流程] [BOSS简历长图] 首片顶部有缺口，重新定位并截图", {
+            missingTop: slice.state.contentTop,
+          });
+          await revealResumeDetailViewport(slice.state);
+          await scrollToContentOffset(0, "首片重新定位");
+          return captureStableSlice(SLICE_RENDER_TIMEOUT_MS, "首片重新截图");
+        });
+      }
       let state = slice.state;
       let bottom = Math.min(
         state.totalHeight,
         state.contentTop + state.rect.height
       );
-      const finalPixelGap = hasOnlyFinalPixelGap(state, bottom);
-      const targetHeight = finalPixelGap ? bottom : state.totalHeight;
-      if (finalPixelGap) {
-        console.log(
-          "[任务流程] [BOSS简历长图] 末屏存在滚动条取整误差，按实际截取高度拼接",
-          {
-            totalHeight: state.totalHeight,
-            coveredTo: bottom,
-            remainingHeight: state.totalHeight - bottom,
-            tolerance: FINAL_SLICE_ROUNDING_TOLERANCE,
-            scrollTop: state.scrollTop,
-            scrollHeight: state.scrollHeight,
-            clientHeight: state.clientHeight,
-          }
-        );
-      }
       const strategies = ["compact"];
       while (
         (state.contentTop > covered || bottom <= covered) &&
         bottomAdjustAttempt < strategies.length &&
-        targetHeight > bottom
+        state.totalHeight > bottom
       ) {
         const adjusted = await read({
           action: "makeBottomReachable",
@@ -2360,47 +2331,15 @@ export async function captureBossResumeLongScreenshot(
         });
         if (!adjusted?.viewportAdjustment) break;
         bottomAdjustAttempt++;
-        try {
-          await scrollToContentOffset(
-            Math.max(0, covered - 80),
-            `${phaseLabel} 回退修正`
-          );
-          slice = await captureStableSlice(
-            SLICE_RENDER_TIMEOUT_MS,
-            `${phaseLabel} 回退修正后`
-          );
-        } catch (error) {
-          let latest = null;
-          try {
-            latest = await read({ allowInvalid: true });
-          } catch {
-            // Preserve the original capture error when the detail is no longer readable.
-          }
-          if (slices.length > 0 && isScrollerAtEnd(latest)) {
-            return await finishPartialCapture({
-              reason: "resume-post-compact-unreachable",
-              state: latest,
-              details: {
-                phaseLabel,
-                errorCode: error?.code || null,
-                errorMessage: error?.message || String(error),
-              },
-            });
-          }
-          throw error;
-        }
+        await scrollToContentOffset(Math.max(0, covered - 80), `${phaseLabel} 回退修正`);
+        slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, `${phaseLabel} 回退修正后`);
         state = slice.state;
         bottom = Math.min(
           state.totalHeight,
           state.contentTop + state.rect.height
         );
       }
-      const coveredByFinalPixel =
-        hasOnlyFinalPixelGap(state, bottom) && bottom <= covered;
-      if (
-        state.contentTop > covered ||
-        (bottom <= covered && !coveredByFinalPixel)
-      ) {
+      if (state.contentTop > covered || bottom <= covered) {
         const failureDetails = {
           covered,
           bottom,
@@ -2416,13 +2355,6 @@ export async function captureBossResumeLongScreenshot(
         console.warn("[任务流程] [BOSS简历长图] 分片无法连续覆盖", {
           ...failureDetails,
         });
-        if (slices.length > 0 && failureDetails.atScrollerEnd) {
-          return await finishPartialCapture({
-            reason: "resume-bottom-unreachable",
-            state,
-            details: failureDetails,
-          });
-        }
         throw new Error("简历滚动后存在缺片或未前进，已取消上传不完整截图");
       }
       if (slices.length && state.rect.width !== slices[0].state.rect.width) {
@@ -2437,14 +2369,14 @@ export async function captureBossResumeLongScreenshot(
           from: slices[slices.length - 1].from,
           to: slices[slices.length - 1].to,
           covered,
-          targetHeight,
+          targetHeight: state.totalHeight,
           scrollTop: state.scrollTop,
           scrollHeight: state.scrollHeight,
           clientHeight: state.clientHeight,
           rect: state.rect,
         });
       }
-      if (covered < targetHeight) {
+      if (covered < state.totalHeight) {
         // If the next requested offset is beyond the current scroll range, the
         // next pass would only capture a narrow tail and then repair again.
         // Expand the range before that pass so the final overlap stays stable.
@@ -2485,15 +2417,12 @@ export async function captureBossResumeLongScreenshot(
           }
         }
       }
-      const coveredWithFinalPixelGap =
-        hasOnlyFinalPixelGap(state, covered) && isScrollerAtEnd(state);
-      if (covered >= targetHeight || coveredWithFinalPixelGap) {
+      if (covered === state.totalHeight) {
         await sleep(1000);
         const last = await read();
         if (!last?.ok) throw new Error(last?.code || "RESUME_DETAIL_CLOSED");
-        const lastFinalPixelGap = hasOnlyFinalPixelGap(last, covered);
-        if (last.totalHeight > covered && !lastFinalPixelGap) continue;
-        if (last.totalHeight !== covered && !lastFinalPixelGap) {
+        if (last.totalHeight > covered) continue;
+        if (last.totalHeight !== covered) {
           throw new Error("RESUME_HEIGHT_CHANGED");
         }
         checkStopped();
@@ -2511,14 +2440,7 @@ export async function captureBossResumeLongScreenshot(
         return result;
       }
     }
-    if (!slices.length) {
-      throw new Error("简历分片达到上限但没有任何可拼接内容");
-    }
-    return await finishPartialCapture({
-      reason: "max-resume-slices",
-      state: slices[slices.length - 1].state,
-      details: { maxSlices: MAX_RESUME_SLICES },
-    });
+    throw new Error("简历分片达到上限，未覆盖全文，已取消上传");
   } catch (error) {
     runtimeFailure("search", "screenshot.capture", error, { ...logContext, durationMs: Date.now() - captureStartedAt, coveredHeight: covered, sliceCount: slices.length, errorCode: "RESUME_CAPTURE_FAILED" });
     console.warn("[任务流程] [BOSS简历长图] 截图流程失败 ✗", {
@@ -2610,7 +2532,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
     }
   };
 
-  const readFrameState = async ({ reset = false, recovery = null } = {}) => {
+  const readFrameState = async (inputPoint = null) => {
     checkStopped();
     const response = await automation.evalOnTab({
       tabId,
@@ -2640,6 +2562,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
           failedChecks: []
         };
         let captureRect = null;
+        let scrollbarX = null;
         let innerDocAccessible = false;
         let innerScrollerClass = '';
         let innerScrollTop = 0;
@@ -2668,7 +2591,6 @@ export async function captureBossReplyAttachmentLongScreenshot(
             scroller ??= doc.scrollingElement;
             if (scroller && content && scroller.contains(content) &&
                 (!pages.length || scroller.contains(pages[pages.length - 1]))) {
-              if (${reset}) scroller.scrollTop = 0;
               innerScrollerClass = String(scroller.className || scroller.tagName).slice(0, 120);
               innerScrollTop = scroller.scrollTop;
               innerScrollHeight = scroller.scrollHeight;
@@ -2703,16 +2625,12 @@ export async function captureBossReplyAttachmentLongScreenshot(
               }
               if (!viewport.failedChecks.length) {
                 captureRect = { x, y, width, height: innerClientHeight };
-                const recovery = ${JSON.stringify(recovery)};
-                if (recovery && scroller === preferred &&
-                    innerScrollTop === recovery.from && innerScrollHeight === recovery.height &&
-                    innerClientHeight === recovery.viewport && !isVisible(loading)) {
-                  const hit = doc.elementFromPoint(left + width / 2, top + innerClientHeight / 2);
-                  if (document.elementFromPoint(x + width / 2, y + innerClientHeight / 2) === frame &&
-                      hit && scroller.contains(hit)) {
-                    scroller.scrollTo({ top: recovery.to, behavior: 'instant' });
-                    innerScrollTop = scroller.scrollTop;
-                  }
+                const gutter = isDocument ? frame.clientWidth - width :
+                  box.right - left - width - (parseFloat(doc.defaultView.getComputedStyle(scroller).borderRightWidth) || 0);
+                const trackX = Math.floor(x + width + (gutter > 0 ? gutter / 2 : -2));
+                if (trackX >= rect.left && trackX < rect.right && trackX >= 0 && trackX < innerWidth &&
+                    document.elementFromPoint(trackX, y + innerClientHeight / 2) === frame) {
+                  scrollbarX = trackX;
                 }
               }
               innerContentReady = content.getBoundingClientRect().height > 0 &&
@@ -2720,11 +2638,68 @@ export async function captureBossReplyAttachmentLongScreenshot(
             }
           }
         } catch {}
+        const point = ${JSON.stringify(inputPoint)};
+        let hit;
+        if (point) {
+          const outer = document.elementFromPoint(point.x, point.y);
+          const iframe = outer?.tagName === 'IFRAME';
+          hit = { frameHit: iframe ? (outer === frame ? 'ATTACHMENT' : 'OTHER_IFRAME') :
+            (outer ? 'TOP_DOCUMENT' : 'NONE'), outerTag: outer?.tagName || 'UNKNOWN', innerTag: 'UNKNOWN' };
+          if (point.probeKey) {
+            try {
+              const doc = frame?.contentDocument;
+              const key = point.probeKey;
+              if (doc && point.phase === 'BEFORE') {
+                const probe = { count: 0, tag: 'UNKNOWN', events: [] };
+                const observe = (event) => {
+                  probe.count++;
+                  probe.tag = event.target?.tagName || 'UNKNOWN';
+                  if (probe.events.length < 128) {
+                    const deltaMode = event.deltaMode;
+                    probe.events.push({
+                      event, deltaMode, deltaY: event.deltaY,
+                      hitPdfContainer: Boolean(event.target?.closest?.('.bzl-office-pdf'))
+                    });
+                  }
+                };
+                const dispose = () => {
+                  doc.removeEventListener('wheel', observe, true);
+                  clearTimeout(timer);
+                  delete doc[key];
+                };
+                const timer = setTimeout(dispose, 30000);
+                doc.addEventListener('wheel', observe, { capture: true, passive: true });
+                doc[key] = { probe, dispose };
+              } else if (doc?.[key]) {
+                const { probe, dispose } = doc[key];
+                hit.wheelEventCount = probe.count;
+                // AFTER 在输入分发结束后读取，包含后续监听器对默认行为的取消。
+                hit.wheelEvents = probe.events.map(({ event, ...sample }) => ({
+                  ...sample, defaultPrevented: event.defaultPrevented
+                }));
+                if (probe.count) hit.wheelTargetTag = probe.tag;
+                dispose();
+              }
+            } catch { /* 无法观测时省略计数，避免将未知误报为零。 */ }
+          }
+          if (iframe) {
+            try {
+              const box = outer.getBoundingClientRect();
+              const inner = outer.contentDocument?.elementFromPoint(
+                (point.x - box.left) * outer.offsetWidth / box.width - outer.clientLeft,
+                (point.y - box.top) * outer.offsetHeight / box.height - outer.clientTop
+              );
+              hit.innerTag = inner?.tagName || 'UNKNOWN';
+            } catch { /* 跨域 iframe 只能识别外层命中。 */ }
+          }
+        }
         return {
+          hit,
           ok: Boolean(dialog && frame && isVisible(frame)),
           ready,
           viewport,
           innerDocAccessible,
+          scrollbarX,
           captureRect,
           innerScrollerClass,
           innerScrollTop,
@@ -2744,6 +2719,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
     if (!response?.ok) {
       throw new Error(response?.error?.message || "读取附件 iframe 失败");
     }
+    if (inputPoint) return response.result || {};
     lastState = response.result || {};
     return lastState;
   };
@@ -2851,7 +2827,8 @@ export async function captureBossReplyAttachmentLongScreenshot(
           x,
           y,
           deltaX: 0,
-          deltaY,
+          // Electron 原生滚轮与附件页面 WheelEvent 的纵向符号相反。
+          deltaY: -deltaY,
         });
         if (result?.ok) return;
       } catch {
@@ -2878,64 +2855,95 @@ export async function captureBossReplyAttachmentLongScreenshot(
     }
   };
 
-  const scrollDown = async (state, ratio = ATTACHMENT_SCROLL_STEP_RATIO) => {
-    const rect = normalizeRect(state.captureRect);
-    const beforeMetrics = resolveBossReplyAttachmentScrollMetrics({
-      scrollTop: state.innerScrollTop,
-      scrollHeight: state.innerScrollHeight,
-      clientHeight: state.innerClientHeight,
-    });
-    if (beforeMetrics.atBottom) return state;
-    const delta = Math.max(120, Math.round(rect.height * ratio));
-    await dispatchWheel(
-      Math.round(rect.x + rect.width / 2),
-      Math.round(rect.y + rect.height / 2),
-      delta
-    );
+  const layout = (frame) =>
+    JSON.stringify([
+      frame.captureRect,
+      frame.innerClientHeight,
+      frame.innerScrollerClass,
+      frame.innerScrollHeight,
+      frame.innerPageCount,
+    ]);
+  const waitForMovement = async (before) => {
     const deadline = Date.now() + ATTACHMENT_SCROLL_SETTLE_TIMEOUT_MS;
-    let latest = state;
-    let lastScrollTop = beforeMetrics.scrollTop;
+    let latest = before;
     let stableReads = 0;
     while (Date.now() < deadline) {
       await sleep(SCROLL_SETTLE_POLL_MS);
+      const previous = latest;
       latest = await readFrameState();
-      const currentMetrics = resolveBossReplyAttachmentScrollMetrics({
-        scrollTop: latest.innerScrollTop,
-        scrollHeight: latest.innerScrollHeight,
-        clientHeight: latest.innerClientHeight,
-      });
-      if (currentMetrics.scrollTop > beforeMetrics.scrollTop) {
-        stableReads =
-          Math.abs(currentMetrics.scrollTop - lastScrollTop) <= 1
-            ? stableReads + 1
-            : 0;
-        lastScrollTop = currentMetrics.scrollTop;
-        if (stableReads >= ATTACHMENT_SCROLL_SETTLE_STABLE_READS) {
-          return latest;
-        }
+      verifyState(latest);
+      if (layout(latest) !== layout(before)) {
+        throw attachmentError("ATTACHMENT_LAYOUT_CHANGED", "滚动期间附件布局发生变化");
+      }
+      if (latest.innerScrollTop !== before.innerScrollTop) {
+        stableReads = latest.innerScrollTop === previous.innerScrollTop ? stableReads + 1 : 0;
+        if (stableReads >= ATTACHMENT_SCROLL_SETTLE_STABLE_READS) break;
       }
     }
-    latest = await readFrameState();
-    if (latest.innerScrollTop > beforeMetrics.scrollTop) return latest;
-    // 阅读器可能回弹到上一个分片之前；从实际位置恢复到原计划的目标。
-    const target = Math.min(beforeMetrics.maxScrollTop, beforeMetrics.scrollTop + delta);
-    const recovered = await readFrameState({
-      recovery: {
-        from: latest.innerScrollTop,
-        to: target,
-        height: beforeMetrics.scrollHeight,
-        viewport: beforeMetrics.clientHeight,
-      },
-    });
-    console.info("[任务流程] [BOSS附件截图] 滚轮未推进，正文滚动恢复结果", {
-      tabId,
-      beforeScrollTop: beforeMetrics.scrollTop,
-      observedScrollTop: latest.innerScrollTop,
-      targetScrollTop: target,
-      actualScrollTop: recovered.innerScrollTop,
-      scroller: recovered.innerScrollerClass,
-    });
-    return recovered;
+    return latest;
+  };
+
+  const logScrollPoint = async (step, phase, x, y, probeKey, requestedDeltaY) => {
+    let fields = {};
+    try {
+      const sample = await readFrameState({ x, y, probeKey, phase });
+      fields = { ...sample.hit };
+      if (sample.innerScrollerClass) fields.lastScrollTop = Math.round(sample.innerScrollTop);
+    } catch { /* 诊断读取失败仍保留操作阶段。 */ }
+    if (requestedDeltaY !== undefined) fields.requestedDeltaY = requestedDeltaY;
+    runtimeEvent("reply", step, phase, { ...logContext, ...fields });
+  };
+
+  const moveAttachment = async (state, target) => {
+    if (target === state.innerScrollTop) return state;
+    const rect = state.captureRect;
+    const range = state.innerScrollHeight - state.innerClientHeight;
+    const thumb = Math.min(rect.height, Math.max(32, rect.height * rect.height / state.innerScrollHeight));
+    const thumbY = (offset) => Math.round(rect.y + thumb / 2 + (rect.height - thumb) * offset / range);
+    const startY = thumbY(state.innerScrollTop);
+    const endY = thumbY(target);
+    if (automation.sendCdp && Number.isFinite(state.scrollbarX) && startY !== endY) {
+      const before = state;
+      await logScrollPoint("attachment.drag", "BEFORE", state.scrollbarX, startY);
+      try {
+        try {
+          await dispatchScrollbarDrag(automation, tabId, checkStopped, {
+            x: state.scrollbarX, startY, endY,
+            fromScrollTop: state.innerScrollTop, toScrollTop: target,
+            reason: target === 0 ? "attachment-top" : "attachment-slice",
+          });
+        } catch (error) {
+          checkStopped();
+          console.warn("[任务流程] [BOSS附件截图] 拖动失败，核对位置后回退滚轮", error.message);
+        }
+        state = await waitForMovement(before);
+      } finally {
+        await logScrollPoint("attachment.drag", "AFTER", before.scrollbarX, endY);
+      }
+      if (target === 0 ? state.innerScrollTop === 0 : state.innerScrollTop > before.innerScrollTop) {
+        return state;
+      }
+    }
+    // 长附件回顶时分段发送滚轮，按每次实际位移计算剩余距离。
+    const deadline = Date.now() + INITIAL_RENDER_TIMEOUT_MS;
+    do {
+      const before = state;
+      const remaining = target - state.innerScrollTop;
+      const x = Math.round(rect.x + rect.width / 2);
+      const y = Math.round(rect.y + rect.height / 2);
+      const requestedDeltaY = Math.max(-10000, Math.min(10000, remaining));
+      const probeKey = "ihire.attachment.wheel." + Math.random().toString(36).slice(2);
+      await logScrollPoint("attachment.wheel", "BEFORE", x, y, probeKey, requestedDeltaY);
+      try {
+        checkStopped();
+        await dispatchWheel(x, y, requestedDeltaY);
+        state = await waitForMovement(before);
+      } finally {
+        await logScrollPoint("attachment.wheel", "AFTER", x, y, probeKey, requestedDeltaY);
+      }
+      if (target !== 0 || state.innerScrollTop >= before.innerScrollTop) break;
+    } while (state.innerScrollTop > 0 && Date.now() < deadline);
+    return state;
   };
 
   function attachmentError(code, message) {
@@ -2983,22 +2991,16 @@ export async function captureBossReplyAttachmentLongScreenshot(
   };
   try {
     await waitForFrame();
-    // Wait for the PDF itself before resetting its actual scroll container.
-    verifyState(await waitForStableFrameContent());
-    await readFrameState({ reset: true });
     let state = await waitForStableFrameContent();
     verifyState(state);
     if (state.innerScrollTop !== 0) {
-      throw attachmentError("ATTACHMENT_TOP_UNVERIFIED", "附件未回到顶部");
+      await moveAttachment(state, 0);
+      state = await waitForStableFrameContent();
+      verifyState(state);
+      if (state.innerScrollTop !== 0) {
+        throw attachmentError("ATTACHMENT_TOP_UNVERIFIED", "附件未回到顶部");
+      }
     }
-    const layout = (frame) =>
-      JSON.stringify([
-        frame.captureRect,
-        frame.innerClientHeight,
-        frame.innerScrollerClass,
-        frame.innerScrollHeight,
-        frame.innerPageCount,
-      ]);
     const initialLayout = layout(state);
     while (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
       verifyState(state);
@@ -3066,10 +3068,11 @@ export async function captureBossReplyAttachmentLongScreenshot(
         covered,
         totalHeight: state.innerScrollHeight,
       });
-      if (covered === state.innerScrollHeight) {
+      if (isReplyAttachmentBottomCovered(after, covered)) {
         const final = await waitForStableFrameContent(after);
         verifyState(final);
-        if (layout(final) !== initialLayout || final.innerScrollTop !== top) {
+        if (layout(final) !== initialLayout || final.innerScrollTop !== top ||
+            !isReplyAttachmentBottomCovered(final, covered)) {
           throw attachmentError(
             "ATTACHMENT_BOTTOM_UNVERIFIED",
             "附件底部未稳定"
@@ -3092,8 +3095,11 @@ export async function captureBossReplyAttachmentLongScreenshot(
           captureMode: "attachment-iframe-scroll-stitch",
         };
       }
-      if (slices.length < MAX_ATTACHMENT_SCREENSHOTS)
-        state = await scrollDown(after);
+      if (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
+        const maxTop = after.innerScrollHeight - after.innerClientHeight;
+        const step = Math.max(120, Math.round(rect.height * ATTACHMENT_SCROLL_STEP_RATIO));
+        state = await moveAttachment(after, Math.min(maxTop, top + step));
+      }
     }
     throw attachmentError(
       "ATTACHMENT_SCROLL_LIMIT_REACHED",
@@ -3106,13 +3112,5 @@ export async function captureBossReplyAttachmentLongScreenshot(
       ...error.captureDiagnostics,
     });
     throw error;
-  } finally {
-    if (lastState?.innerDocAccessible && !shouldAbort?.()) {
-      try {
-        await readFrameState({ reset: true });
-      } catch {
-        /* caller closes the preview */
-      }
-    }
   }
 }
