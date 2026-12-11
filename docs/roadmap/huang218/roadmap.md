@@ -1,6 +1,6 @@
 # irecruiting360-web-static：路线图
 
-最后更新：2026-12-10
+最后更新：2026-12-11
 
 - 已实现回复附件截图拖动优先，待在真实 BOSS 客户端复测系统悬浮滚动条。
 
@@ -23,6 +23,8 @@
 - 已完成回复任务在线简历滚动与求简历动作修复：真实 DOM 确认 iframe 使用完整内容高度、实际滚动容器为外层 `.resume-detail-wrap`；滚轮改为外层视口命中，并要求原生/CDP/DOM 至少产生一次真实 `scrollTop` 位移。固定文案后的“求简历”增加独立 6 秒工具栏刷新等待，其他动作保持快速探测；用户停止时保持 BOSS 页面现状。定向 37 个、全量 283 个 Node 测试、目标 ESLint、根 lint、Web build 和差异检查通过；真实 Electron/BOSS 滚动、求简历确认气泡与停止保持待复测。见 [052](../../requirements/huang218/052-boss-reply-online-resume-scroll-and-resume-action.md)。
 
 ## 已完成
+
+- 搜索末页 10px 容差与单份采集失败跳过，待 QA2 复测。
 
 - 已完成 AI 寻聘 BOSS 简历详情离屏恢复：日计划连续处理候选人时，第二份详情已渲染 canvas 但 `resume-detail-wrap` 可见交集为 0；截图等待现在区分布局就绪与视口就绪，布局完成后主动把简历、详情滚动器和 iframe 链滚入视口，再回简历顶部继续长图。详情打开不因离屏提前失败，恢复后仍不可见才由页面层关闭重开一次。定向 7 个、全量 280 个 Node 测试、目标 ESLint、根 lint、Web build 和差异检查通过；真实 Electron 连续候选人截图、上传、`/detail` 和评分待复测。见 [051](../../requirements/huang218/051-boss-resume-detail-offscreen-recovery.md)。
 

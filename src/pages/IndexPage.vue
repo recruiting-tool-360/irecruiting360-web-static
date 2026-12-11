@@ -210,7 +210,7 @@
 </template>
 
 <script setup>
-import { captureRuntimeTask, runtimeEvent } from "src/util/runtimeLog";
+import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "src/util/runtimeLog";
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useStore } from "vuex";
 import JobSearchFilter from "src/pages/search/JobSearchFilter.vue";
@@ -1310,6 +1310,13 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
       detailSource: "recommend-screenshot"
     };
   } catch (error) {
+    if (error instanceof Error) {
+      error.collectionCode = {
+        "open-detail": "RESUME_OPEN_FAILED",
+        "capture-screenshot": "RESUME_CAPTURE_FAILED",
+        "upload-resume": "RESUME_UPLOAD_FAILED"
+      }[phase];
+    }
     console.warn("[任务流程] [IndexPage] 候选人简历采集失败", {
       localId: maskLogIdentifier(localId),
       geekId: maskLogIdentifier(geekId),
@@ -1884,6 +1891,8 @@ async function doFetchRecommend(args) {
   // 同一个 geek 可能对应多个 ID 口径，记录 geek → 其 uniqSign，收藏后一并标记。
   const uniqSignsByGeekKey = new Map();
   let scoreBatchNo = 1;
+  let collectionBatches = 0;
+  const skippedCollectionKeys = new Set();
   let pendingPrefilteredGeeks = [];
   const prefilterBatchNoByChannel = new Map();
   const prefilterBatchNoSyncedChannels = new Set();
@@ -2136,7 +2145,7 @@ async function doFetchRecommend(args) {
   };
 
   try {
-    while (scoreBatchNo <= MAX_SCORE_BATCHES) {
+    while (collectionBatches < MAX_SCORE_BATCHES) {
       const latestTaskForBatch = cid
         ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
         : null;
@@ -2589,18 +2598,46 @@ async function doFetchRecommend(args) {
         break;
       }
 
-      const geekList = pendingPrefilteredGeeks.slice(0, batchSize);
-      pendingPrefilteredGeeks = pendingPrefilteredGeeks.slice(batchSize);
-      if (geekList.length === 0) {
-        console.log(
-          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 没有可开批的候选人，结束`
-        );
+      const candidates = pendingPrefilteredGeeks.splice(0, batchSize);
+      const uploads = new Map();
+      collectionBatches++;
+      for (const [index, geek] of candidates.entries()) {
+        if (isUserStopped()) break;
+        const key = geekIdentityKey(geek);
+        if (key && skippedCollectionKeys.has(key)) continue;
+        try {
+          const uploaded = await buildAndUploadBossRecommendResume(
+            geek, key || String(index + 1), res.tabId, isUserStopped
+          );
+          uploads.set(geek, uploaded);
+        } catch (error) {
+          if (error?.code === "TASK_STOPPED" || isUserStopped()) throw error;
+          if (error?.code === "BOSS_ENTITLEMENT_REQUIRED") {
+            hardFailed = true;
+            hardFailure = { code: error.code, message: "BOSS直聘查看权益不足，推荐任务已停止" };
+            store.commit("SearchTasks/setRecommendClientOutcome", { taskId: _taskIdForPhase, outcome: hardFailure });
+            notify.warning(hardFailure.message);
+            break;
+          }
+          // 缺少桌面能力或任务上下文时，换候选人也无法恢复。
+          if (!error?.collectionCode) throw error;
+          if (key) skippedCollectionKeys.add(key);
+          runtimeFailure("search", "candidate.collection", error, {
+            taskId: _taskIdForPhase, taskChannelId: recommendTaskChannelId,
+            batchNo: scoreBatchNo, candidateIndex: index,
+            errorCode: error.collectionCode
+          });
+        }
+      }
+      if (isUserStopped()) {
+        hardFailed = true;
         break;
       }
-      if (geekList.length < batchSize) {
-        console.log(
-          `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 列表已无更多候选人，使用 ${geekList.length} 名剩余通过候选人开尾批`
-        );
+      // 开批后服务端会等待每条任务简历的评分，仅注册已经拿到文件的候选人。
+      const geekList = [...uploads.keys()];
+      if (!geekList.length) {
+        if (hardFailed || mustStopAfterBatch || (!canFetchMoreCandidates && !pendingPrefilteredGeeks.length)) break;
+        continue;
       }
 
       const cumulativeKeys = new Set(
@@ -2834,10 +2871,8 @@ async function doFetchRecommend(args) {
         console.warn("[任务流程] [IndexPage] recommendScoreUpdater 启动失败:", e?.message || e);
       }
 
-      // ===== 4) 逐条：打开 BOSS 详情 → 截图 → upload(fileId) → /detail =====
+      // ===== 4) 逐条提交已采集的详情 =====
       const { postTaskResumeDetail } = await import("src/api/searchTaskApi");
-      let uploadOk = 0;
-      let uploadFail = 0;
       let detailOk = 0;
       let detailFail = 0;
       const expectedDetailTaskResumeIds = new Set(
@@ -2893,65 +2928,29 @@ async function doFetchRecommend(args) {
             ? String(encryptGeekId)
             : "");
 
-        let uploaded;
+        const uploaded = uploads.get(geek);
+        // 结果卡片后续的分配职位 / 加入人才库直接使用上传得到的 fileId。
+        // /search/task/results/query 不保证返回 fileId，因此同时回写当前列表和会话缓存。
+        store.commit("patchBossRecommendGeek", {
+          jobId,
+          encryptGeekId,
+          resumeBlindId,
+          patch: { fileId: uploaded.fileId }
+        });
         try {
-          console.log(
-            "[任务流程]", `[IndexPage] 上传简历 ${i + 1}/${batchTaskResumePairs.length} ` +
-              `rowIndex=${rowIndex} geekIndex=${geekIndex} taskResumeId=${taskResumeId} ` +
-              `blindId=${resumeBlindId} securityId=${card?.securityId ? "yes" : "no"} ` +
-              `encryptGeekId=${encryptGeekId || "(empty)"}`
+          const { rememberFileIds } = await import(
+            "src/util/automation/recommendFileIdMap"
           );
-          uploaded = await buildAndUploadBossRecommendResume(
-            geek,
-            resumeBlindId,
-            res?.tabId,
-            isUserStopped
-          );
-          uploadOk++;
-
-          // 结果卡片后续的分配职位 / 加入人才库直接使用上传得到的 fileId。
-          // /search/task/results/query 不保证返回 fileId，因此同时回写当前列表和会话缓存。
-          store.commit("patchBossRecommendGeek", {
-            jobId,
-            encryptGeekId,
-            resumeBlindId,
-            patch: { fileId: uploaded.fileId }
-          });
-          try {
-            const { rememberFileIds } = await import(
-              "src/util/automation/recommendFileIdMap"
-            );
-            rememberFileIds([
-              { localId: resumeBlindId, fileId: uploaded.fileId },
-              { localId: taskResumeId, fileId: uploaded.fileId },
-              { localId: adaptedResume?.uniqSign, fileId: uploaded.fileId }
-            ]);
-          } catch (e) {
-            console.warn(
-              "[任务流程] [IndexPage] 写入 recommendFileIdMap 失败（忽略）:",
-              e?.message || e
-            );
-          }
+          rememberFileIds([
+            { localId: resumeBlindId, fileId: uploaded.fileId },
+            { localId: taskResumeId, fileId: uploaded.fileId },
+            { localId: adaptedResume?.uniqSign, fileId: uploaded.fileId }
+          ]);
         } catch (e) {
-          uploadFail++;
           console.warn(
-            `[任务流程] [IndexPage] 推荐简历上传失败 batch=${scoreBatchNo} taskResumeId=${taskResumeId} blindId=${resumeBlindId}:`,
+            "[任务流程] [IndexPage] 写入 recommendFileIdMap 失败（忽略）:",
             e?.message || e
           );
-          if (e?.code === "BOSS_ENTITLEMENT_REQUIRED") {
-            hardFailed = true;
-            store.commit("SearchTasks/setRecommendClientOutcome", {
-              taskId: _taskIdForPhase,
-              outcome: {
-                code: "BOSS_ENTITLEMENT_REQUIRED",
-                message: "BOSS直聘查看权益不足，推荐任务已停止"
-              }
-            });
-            notify.warning("BOSS直聘查看权益不足，推荐任务已停止");
-            break;
-          }
-          if (e?.code === "TASK_STOPPED") break;
-          continue;
         }
 
         if (isUserStopped()) break;
@@ -3024,7 +3023,7 @@ async function doFetchRecommend(args) {
         (taskResumeId) => !detailSucceededTaskResumeIds.has(taskResumeId)
       );
       console.log(
-        "[任务流程]", `[IndexPage] 推荐批次 ${scoreBatchNo} 简历处理完成 uploadOk=${uploadOk} uploadFail=${uploadFail}` +
+        "[任务流程]", `[IndexPage] 推荐批次 ${scoreBatchNo} 简历处理完成 uploadOk=${uploads.size}` +
           ` detailOk=${detailOk} detailFail=${detailFail} jobList=${jobList.length}` +
           ` expectedDetail=${expectedDetailTaskResumeIds.size}` +
           ` uniqueDetailOk=${detailSucceededTaskResumeIds.size}` +
@@ -3504,7 +3503,7 @@ async function doFetchRecommend(args) {
       scoreBatchNo++;
     }
 
-    if (scoreBatchNo > MAX_SCORE_BATCHES) {
+    if (collectionBatches >= MAX_SCORE_BATCHES) {
       console.warn(
         `[任务流程] [IndexPage] 推荐批次达到护栏上限 ${MAX_SCORE_BATCHES}，停止继续抓取`
       );

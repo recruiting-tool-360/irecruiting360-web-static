@@ -11,6 +11,7 @@ import {
 import {
   isBossResumeScrollerRetryableError,
   isReplyAttachmentBottomCovered,
+  isSearchTailStalled,
   recoverSearchFirstSlice,
   resolveBossReplyAttachmentScrollMetrics,
   resolveBossReplyAttachmentStitchRatio,
@@ -276,4 +277,14 @@ test("搜索首片小幅缺口只重截一次，使用补齐顶部的实际图�
     const original = at(offset);
     assert.equal(await recoverSearchFirstSlice(original, () => assert.fail()), original);
   }
+});
+
+test("搜索末页仅在连续覆盖后停滞且尾差最多 10px 时允许拼接", () => {
+  const state = { totalHeight: 3500, scrollHeight: 3500, clientHeight: 740, scrollTop: 2754, contentTop: 2754 };
+  assert.equal(isSearchTailStalled(state, 3495, 3494), true);
+  assert.equal(isSearchTailStalled(state, 3490, 3490), true);
+  assert.equal(isSearchTailStalled(state, 3489, 3489), false);
+  assert.equal(isSearchTailStalled({ ...state, contentTop: 3496 }, 3495, 3500), false);
+  assert.equal(isSearchTailStalled({ ...state, scrollTop: 2700 }, 3495, 3494), false);
+  assert.equal(isSearchTailStalled(state, 3495, 3496), false);
 });

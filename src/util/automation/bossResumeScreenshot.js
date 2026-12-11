@@ -890,6 +890,14 @@ function isScrollerAtEnd(state) {
   );
 }
 
+export function isSearchTailStalled(state, covered, bottom) {
+  const missing = state.totalHeight - covered;
+  const remainingScroll = state.scrollHeight - state.clientHeight - state.scrollTop;
+  return covered > 0 && missing > 0 && missing <= 10 &&
+    state.contentTop <= covered && bottom <= covered && covered - bottom <= 10 &&
+    remainingScroll >= -1 && remainingScroll <= 10;
+}
+
 export async function recoverSearchFirstSlice(slice, repositionAndCapture) {
   const missingTop = slice.state.contentTop;
   if (missingTop <= 0 || missingTop > SEARCH_FIRST_SLICE_RETRY_PX) return slice;
@@ -2339,7 +2347,10 @@ export async function captureBossResumeLongScreenshot(
           state.contentTop + state.rect.height
         );
       }
-      if (state.contentTop > covered || bottom <= covered) {
+      const acceptTail = slices.length > 0 && state.rect.width === slices[0].state.rect.width &&
+        state.totalHeight === slices[slices.length - 1].state.totalHeight &&
+        isSearchTailStalled(state, covered, bottom);
+      if (!acceptTail && (state.contentTop > covered || bottom <= covered)) {
         const failureDetails = {
           covered,
           bottom,
@@ -2376,7 +2387,7 @@ export async function captureBossResumeLongScreenshot(
           rect: state.rect,
         });
       }
-      if (covered < state.totalHeight) {
+      if (!acceptTail && covered < state.totalHeight) {
         // If the next requested offset is beyond the current scroll range, the
         // next pass would only capture a narrow tail and then repair again.
         // Expand the range before that pass so the final overlap stays stable.
@@ -2417,12 +2428,19 @@ export async function captureBossResumeLongScreenshot(
           }
         }
       }
-      if (covered === state.totalHeight) {
+      if (acceptTail || covered === state.totalHeight) {
         await sleep(1000);
         const last = await read();
         if (!last?.ok) throw new Error(last?.code || "RESUME_DETAIL_CLOSED");
-        if (last.totalHeight > covered) continue;
-        if (last.totalHeight !== covered) {
+        if (acceptTail) {
+          const lastBottom = last.contentTop + last.rect.height;
+          if (last.totalHeight !== state.totalHeight || last.rect.width !== state.rect.width ||
+              !isSearchTailStalled(last, covered, Math.min(last.totalHeight, lastBottom))) continue;
+          console.info("[任务流程] [BOSS简历长图] 末页滚动停滞，按实际覆盖高度拼接", {
+            covered, missingPixels: last.totalHeight - covered
+          });
+        } else if (last.totalHeight > covered) continue;
+        if (!acceptTail && last.totalHeight !== covered) {
           throw new Error("RESUME_HEIGHT_CHANGED");
         }
         checkStopped();
