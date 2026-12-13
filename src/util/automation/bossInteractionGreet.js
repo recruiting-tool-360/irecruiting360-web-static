@@ -25,6 +25,12 @@ import {
   detectBossEntitlementDialog,
 } from "src/util/automation/bossEntitlementDialog";
 
+import {
+  BOSS_NAVIGATION_TARGET,
+  ensureBossMainTab,
+  navigateBossMenuTarget,
+} from "src/util/automation/bossMenuNavigation";
+
 const INTERACTION_URL = "https://www.zhipin.com/web/chat/interaction";
 const TARGET_ATTRIBUTE = "data-ikz-interaction-target";
 
@@ -461,8 +467,16 @@ async function resetInteractionListScroll(tabId) {
  * 打开 BOSS 互动页并准备好“收藏牛人”列表，供沟通和取消收藏 RPA 共用。
  * 返回的 tab 保持后台渲染，不会提前把用户从 i 快招切走。
  */
-export async function prepareBossCollectedInteractionTab() {
-  const tabId = await openInteractionTabInBackground();
+async function openInteractionFromChat() {
+  const { tabId } = await ensureBossMainTab();
+  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.CHAT);
+  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.INTERACTION);
+  await waitForInteractionPageReady(tabId);
+  return tabId;
+}
+
+export async function prepareBossCollectedInteractionTab(openTab = openInteractionTabInBackground) {
+  const tabId = await openTab();
   await closeExistingInteractionDialogs(tabId);
   await ensureCollectedTab(tabId);
   await resetInteractionListScroll(tabId);
@@ -1032,7 +1046,7 @@ export async function greetBossInteractionGeek(resume, options = {}) {
 
   let tabId;
   try {
-    tabId = await prepareBossCollectedInteractionTab();
+    tabId = await prepareBossCollectedInteractionTab(openInteractionFromChat);
   } catch (error) {
     return {
       ok: false,

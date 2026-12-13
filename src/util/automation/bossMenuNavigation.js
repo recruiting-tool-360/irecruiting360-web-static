@@ -25,6 +25,7 @@ const NAVIGATION_POLL_INTERVAL_MS = 150;
 export const BOSS_NAVIGATION_TARGET = Object.freeze({
   JOBS: "jobs",
   CHAT: "chat",
+  INTERACTION: "interaction",
   USER_CENTER: "userCenter",
 });
 
@@ -42,6 +43,12 @@ export const BOSS_NAVIGATION_CONFIG = Object.freeze({
       ".chat-message-list,.user-container,.user-list,.conversation-editor",
     ],
     entryErrorCode: "BOSS_CHAT_ENTRY_NOT_READY",
+  }),
+  [BOSS_NAVIGATION_TARGET.INTERACTION]: Object.freeze({
+    path: "/web/chat/interaction",
+    selector: ".aisort-header-tabs > .tab-item.tab-interaction",
+    readySelectors: ["#interactionContent"],
+    entryErrorCode: "BOSS_INTERACTION_TAB_NOT_READY",
   }),
   [BOSS_NAVIGATION_TARGET.USER_CENTER]: Object.freeze({
     path: BOSS_USER_CENTER_PATH,
@@ -143,7 +150,19 @@ export function buildBossMenuProbeScript(target) {
         style.visibility !== 'hidden' &&
         style.opacity !== '0';
     };
-    const target = document.querySelector(${JSON.stringify(config.selector)});
+    let targetSelector = ${JSON.stringify(config.selector)};
+    let target;
+    if (${target === BOSS_NAVIGATION_TARGET.CHAT} && window.location.pathname.replace(/\\/+$/, '') === '/web/chat/interaction') {
+      const selector = '#interactionContent .aisort-header-tabs > .tab-item';
+      const tabs = Array.from(document.querySelectorAll(selector));
+      target = tabs.find(tab => isVisible(tab) && tab.textContent.trim() === '消息');
+      if (target) {
+        const index = Array.from(target.parentElement.children).indexOf(target) + 1;
+        targetSelector = selector + ':nth-child(' + index + ')';
+      }
+    } else {
+      target = document.querySelector(targetSelector);
+    }
     const trigger = ${JSON.stringify(config.triggerSelector || "")}
       ? document.querySelector(${JSON.stringify(config.triggerSelector || "")})
       : null;
@@ -154,6 +173,7 @@ export function buildBossMenuProbeScript(target) {
       href: String(window.location && window.location.href || ''),
       readyState: String(document.readyState || ''),
       hasBody: Boolean(document.body),
+      targetSelector,
       targetFound: Boolean(target),
       targetVisible: isVisible(target),
       triggerFound: ${config.triggerSelector ? "Boolean(trigger)" : "true"},
@@ -307,7 +327,7 @@ async function openBossMenuTarget(
       lastError = error;
     }
     if (probe?.targetVisible === true) {
-      await clickOnTab(tabId, config.selector, {
+      await clickOnTab(tabId, probe.targetSelector, {
         pressHoldMs: 55,
       });
       return;
@@ -324,7 +344,7 @@ async function openBossMenuTarget(
   }
 
   if (probe?.targetVisible === true) {
-    await clickOnTab(tabId, config.selector, {
+    await clickOnTab(tabId, probe.targetSelector, {
       pressHoldMs: 55,
     });
     return;
@@ -363,9 +383,10 @@ async function openBossMenuTarget(
 export async function waitForBossMenuNavigation(
   tabId,
   target,
-  { timeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS, signal } = {}
+  { timeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS, signal, retryClickAfterMs } = {}
 ) {
   const startedAt = Date.now();
+  let retried = false;
   let lastTab = null;
   let lastProbe = null;
   let lastError = null;
@@ -391,6 +412,15 @@ export async function waitForBossMenuNavigation(
           durationMs: Date.now() - startedAt,
         };
       }
+      if (
+        retryClickAfterMs && !retried && Date.now() - startedAt >= retryClickAfterMs &&
+        !state.targetUrlMatched && !state.documentUrlMatched && !state.loading &&
+        state.readyStateMatched && state.targetVisible && lastTab.url === lastProbe.href
+      ) {
+        throwIfAborted(signal);
+        retried = true;
+        await clickOnTab(tabId, lastProbe.targetSelector, { pressHoldMs: 55 });
+      }
     } catch (error) {
       lastError = error;
     }
@@ -411,10 +441,10 @@ export async function waitForBossMenuNavigation(
 async function clickAndWaitForBossMenuTarget(
   tabId,
   target,
-  { timeoutMs, signal } = {}
+  { timeoutMs, signal, retryClickAfterMs } = {}
 ) {
   await openBossMenuTarget(tabId, target, { timeoutMs, signal });
-  return waitForBossMenuNavigation(tabId, target, { timeoutMs, signal });
+  return waitForBossMenuNavigation(tabId, target, { timeoutMs, signal, retryClickAfterMs });
 }
 
 /**
@@ -426,7 +456,7 @@ async function clickAndWaitForBossMenuTarget(
 export async function navigateBossMenuTarget(
   tabId,
   target,
-  { force = false, timeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS, signal } = {}
+  { force = false, timeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS, signal, retryClickAfterMs } = {}
 ) {
   throwIfAborted(signal);
   const config = getNavigationConfig(target);
@@ -456,6 +486,7 @@ export async function navigateBossMenuTarget(
 
   return clickAndWaitForBossMenuTarget(tabId, target, {
     timeoutMs,
+    retryClickAfterMs,
     signal,
   });
 }

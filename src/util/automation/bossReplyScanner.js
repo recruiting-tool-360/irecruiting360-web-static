@@ -1623,6 +1623,7 @@ export async function ensureBossReplyChatJob({ jobName, logContext = {} }) {
   });
   await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.CHAT, {
     timeoutMs: 25_000,
+    retryClickAfterMs: 5_000,
   });
   logReplyStep("chat.job", "NAVIGATED", taskLogContext, {
     tabId,
