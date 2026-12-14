@@ -23,7 +23,7 @@ V2.1 技术方案要求桌面端采集账号、公司、完整职位列表、账
 ## 目标
 
 - 在 Electron 客户端中采集 BOSS 当前账号、公司、品牌、完整职位列表、账号权益和购买职位权益。
-- 当前通过 `AUTO_BOSS_COLLECTION_ENABLED = false` 临时关闭 BOSS 登录后的自动采集，不删除自动采集实现。
+- 桌面端首次检测到 BOSS 已登录且渠道启用时自动采集，本登录周期仅自动触发一次。
 - AI 寻聘客户端会话可用后，BOSS 退出登录即时上报退出态；BOSS 登录成功只在当前登录周期完整快照可用后上报，不发送空身份登录态。
 - 所有 BOSS 业务接口均先建立 `siteNetwork.waitForResponse` 监听，再由页面导航或点击触发。
 - 将白名单字段归一化后写入 `BossData`，持久化到本地 `localStorage`，为后续后端接口接入提供稳定数据源。
@@ -128,7 +128,7 @@ V2.1 技术方案要求桌面端采集账号、公司、完整职位列表、账
 - `bossSnapshotNormalizer.js` 负责纯函数解析、白名单提取、枚举映射和分页合并。
 - `bossSnapshotCollector.js` 负责前置条件、监听顺序、页面操作、超时、分阶段状态和单飞去重。
 - `MainLayout` 启动 BOSS 常驻登录态监视和 `startAiRecruitChannelSync`。
-- `aiRecruitChannelSync.js` 保留自动采集调用实现，但当前由 `AUTO_BOSS_COLLECTION_ENABLED = false` 拦截，不执行 `ensureBossSnapshot`；恢复时把常量改为 `true`。
+- `aiRecruitChannelSync.js` 保留自动采集调用实现，但当前 `AUTO_BOSS_COLLECTION_ENABLED = true`，首次登录检测调用 `ensureBossSnapshot`。
 - `bossSnapshotCollector.js` 复用 BOSS 常驻主签，通过菜单点击进入用户中心、职位管理和消息页；任务内部不使用 `openChannelUrl`、`openOrActivate` 或 `tabs.loadUrl` 直达业务页，结束时输出 `[BOSS采集]` 详情日志。
 - `SettingsModal` 在 Electron 客户端展示 BOSS 手动采集卡片，读取 `BossData.collecting/snapshotStatus/lastCollectedAt` 展示状态，并调用 `ensureBossSnapshot` 强制刷新。
 
@@ -144,9 +144,9 @@ V2.1 技术方案要求桌面端采集账号、公司、完整职位列表、账
 - `bossSnapshotNormalizer.js` 已实现账号白名单、职位状态/权益来源映射、`ba.uid` 校验、分页合并、账号权益和购买职位权益归一化。
 - `bossSnapshotCollector.js` 已实现自动采集、单飞、阶段状态、总超时取消、完整性校验和敏感字段排除。
 - `BossData` 已保存本地快照并持久化白名单字段；旧 `getBossJobList` 继续兼容职位下拉。
-- 调试阶段曾关闭自动采集并增加设置页手动按钮；后续恢复登录后自动采集并移除手动触发 UI。当前按最新要求通过代码开关临时关闭自动采集。
+- 调试阶段曾关闭自动采集并增加设置页手动按钮；后续恢复登录后自动采集并移除手动触发 UI。目前自动采集和设置页手动入口均已启用。
 - `MainLayout` 启动 BOSS 常驻登录态监视和 AI 寻聘渠道同步；登录恢复由同步流程自动触发快照采集。
-- 自动采集开关开启时，重新打开客户端或 BOSS 登录状态首次回填会按新的登录周期强制采集一次；当前开关关闭，因此只输出 `skipped=auto_collection_disabled`，不执行采集。
+- 自动采集开关开启时，重新打开客户端或 BOSS 登录状态首次回填会按新的登录周期强制采集一次。
 - 2026-11-23 曾移除 BOSS 手动采集按钮、测试状态和 `settings_manual_collection` 调用；2026-11-25 已恢复为正式手动入口。
 - BOSS 采集器启动、阶段失败、分页、完成、异常、跳过和完整快照详情日志，统一使用 `[BOSS采集]` 标记。
 
@@ -155,7 +155,7 @@ V2.1 技术方案要求桌面端采集账号、公司、完整职位列表、账
 - `SettingsModal.vue` 在 `desktopClient` 为真时展示“BOSS 权益采集”区块；按钮根据 BOSS 登录态、运行中任务、采集任务状态和设置加载状态控制可用性。
 - 手动触发复用现有 `ensureBossSnapshot` 单飞采集和 `settings_manual_collection` 原因标记，不新增 BOSS 主动请求链路，也不修改 Electron IPC。
 - 采集过程中显示“采集中”并禁用重复触发和配置保存；完成后按 `SUCCESS/PARTIAL/skipped/FAILED` 分别提示，并继续由现有渠道同步监听处理可上报的新鲜完整快照。
-- 自动采集开关 `AUTO_BOSS_COLLECTION_ENABLED` 仍为 `false`，本次只恢复用户显式操作，不恢复桌面端启动自动采集。
+- 此阶段仅恢复了手动采集；2026-12-14 已重新启用桌面端首次登录检测自动采集。
 
 2026-11-25 修复未采集时的渠道状态请求：
 
@@ -384,3 +384,7 @@ V2.1 技术方案要求桌面端采集账号、公司、完整职位列表、账
 - 设置页手动采集在真实 Electron 客户端中的登录态、后台 BOSS 页签、蒙层和结果提示仍需真机复测。
 - 用户本次弱网环境尚未在重启客户端后复测：需要确认页面加载与接口响应分别计时后能正常返回 `SUCCESS`，以及在仍失败时不再展示上一轮权益为目标快照。
 - 恢复自动采集后需要真机验证主签在后台打开且 active 页签不变化、蒙层只在 BOSS 渠道显示、所有 RPA 操作只作用于 BOSS 页签，并在账号切换后清空旧快照。
+
+## 2026-12-14 · 安全验证中断采集
+
+BOSS 权益采集遇到安全验证时结束本轮采集，释放蒙层并保留验证页。完成验证后，从「设置功能 → BOSS 权益采集 → 手动采集 BOSS 权益」重试。

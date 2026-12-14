@@ -327,3 +327,11 @@ test("runtime uses the resident BOSS login state before channel snapshot state",
   });
   assert.equal(channelFallback.bossLabel, "BOSS 已登录");
 });
+
+test("部分附件评分后保留不完整标记，再次完整采集可清除标记", () => {
+  const partial = mergeReplyCandidate(null, { attachment: { fileName: "boss-reply-简历采集不完整-example.png" } });
+  const scored = mergeReplyCandidate(partial, { attachment: { status: "SCORED", score: 72 } });
+  assert.equal(scored.attachment.incomplete, true);
+  assert.equal(scored.attachment.score, 72);
+  assert.equal(mergeReplyCandidate(scored, { attachment: { incomplete: false } }).attachment.incomplete, false);
+});

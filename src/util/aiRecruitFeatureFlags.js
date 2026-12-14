@@ -19,20 +19,22 @@ function normalizeEnvironmentName(value) {
   return String(value || "").trim().toLowerCase();
 }
 
+export function isAiRecruitTestEnvironment(nodeEnv, appEnv) {
+  return normalizeEnvironmentName(nodeEnv) !== "production" ||
+    TEST_ENVIRONMENT_NAMES.has(normalizeEnvironmentName(appEnv));
+}
+
+export const AI_RECRUIT_RUNTIME_DETAILS_VISIBLE = isAiRecruitTestEnvironment(
+  process.env.NODE_ENV, process.env.VUE_APP_ENV
+);
+
 /** 手动回复只作为开发/测试入口，正式包默认隐藏。 */
 export function resolveAiRecruitManualReplyTriggerVisible({
   nodeEnv,
   appEnv,
   configuredFlag
 } = {}) {
-  const isDevelopment = normalizeEnvironmentName(nodeEnv) !== "production";
-  const isTestDeployment = TEST_ENVIRONMENT_NAMES.has(
-    normalizeEnvironmentName(appEnv)
-  );
-  return parseAiRecruitBooleanFlag(
-    configuredFlag,
-    isDevelopment || isTestDeployment
-  );
+  return parseAiRecruitBooleanFlag(configuredFlag, isAiRecruitTestEnvironment(nodeEnv, appEnv));
 }
 
 /** V2.1 迁移完成后，旧 i快招配置入口默认隐藏，仅回滚时恢复。 */

@@ -226,6 +226,7 @@ export function normalizeReplyCandidate(candidate = {}, context = {}) {
           candidate.attachmentStatus ||
           (candidate.hasAttachment ? "DETECTED" : "NOT_RECEIVED")
       ).toUpperCase(),
+      incomplete: Boolean(attachment.incomplete ?? (attachment.fileName || candidate.fileName || "").includes("boss-reply-简历采集不完整-")),
       fileName: text(attachment.fileName || candidate.fileName),
       score: attachment.score ?? candidate.score ?? null,
       scoreLine: attachment.scoreLine ?? candidate.scoreLine ?? null,

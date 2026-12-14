@@ -49,7 +49,6 @@
 
           <!-- 主体 -->
           <div class="sm-body">
-            <RuntimeLogExport />
             <!-- 加载中 -->
             <div v-if="loading" class="sm-loading">
               <q-spinner color="primary" size="2em" />
@@ -133,10 +132,10 @@
                       :class="[
                         'sm-channel-card',
                         channel.enableConfig ? 'is-selected' : '',
-                        hasActiveTask ? 'is-disabled' : '',
+                        !canChangeChannels ? 'is-disabled' : '',
                         isChannelSelectionLocked(channel) ? 'is-locked' : ''
                       ]"
-                      :disabled="hasActiveTask || isChannelSelectionLocked(channel)"
+                      :disabled="!canChangeChannels || isChannelSelectionLocked(channel)"
                       :title="
                         isChannelSelectionLocked(channel) ? '至少需要启用一个招聘渠道' : ''
                       "
@@ -170,7 +169,7 @@
                   </div>
 
                   <p class="sm-foot-hint">
-                    至少需要启用一个招聘渠道。保存后，登录监视及后续任务会按新的状态执行。
+                    至少需要启用一个招聘渠道。渠道切换后立即生效。
                   </p>
                 </div>
               </div>
@@ -233,6 +232,7 @@
                       type="button"
                       class="sm-boss-collection-btn"
                       :disabled="!canTriggerBossCollection"
+                      ref="bossCollectionButton"
                       @click="handleTriggerBossSnapshotCollection"
                     >
                       <q-spinner v-if="bossCollectionBusy" size="14px" />
@@ -337,6 +337,7 @@
               </div>
 
             </template>
+            <RuntimeLogExport class="sm-section" />
           </div>
 
           <!-- 底部按钮 -->
@@ -344,22 +345,9 @@
             <button
               type="button"
               class="sm-btn sm-btn-cancel"
-              :disabled="saving"
               @click="handleClose"
             >
-              取消
-            </button>
-            <button
-              type="button"
-              :class="[
-                'sm-btn sm-btn-primary',
-                !canSave ? 'is-disabled' : ''
-              ]"
-              :disabled="!canSave || saving"
-              @click="handleSave"
-            >
-              <q-spinner v-if="saving" size="14px" class="sm-btn-spinner" />
-              <span>{{ saving ? '保存中…' : '保存配置' }}</span>
+              关闭
             </button>
           </div>
         </div>
@@ -369,6 +357,7 @@
 </template>
 
 <script setup>
+import { BOSS_VERIFICATION_REQUIRED } from "src/util/automation/bossVerificationPage";
 import RuntimeLogExport from "../settings/RuntimeLogExport.vue";
 /**
  * 聚合搜索设置弹框（iHR / 客户端模式底部「设置功能」按钮触发）
@@ -410,7 +399,12 @@ const $q = useQuasar();
 const store = useStore();
 
 const loading = ref(false);
-const saving = ref(false);
+const bossCollectionButton = ref(null);
+function focusBossCollection() {
+  bossCollectionButton.value?.scrollIntoView({ block: "center" });
+  bossCollectionButton.value?.focus({ preventScroll: true });
+}
+defineExpose({ focusBossCollection });
 const triggeringReplyTask = ref(false);
 const triggeringBossCollection = ref(false);
 const loadError = ref("");
@@ -459,6 +453,7 @@ const canTriggerBossCollection = computed(
 
 const bossCollectionStatusText = computed(() => {
   if (bossCollectionBusy.value) return "采集中";
+  if (bossData.value.lastError?.code === BOSS_VERIFICATION_REQUIRED) return "需要安全验证";
   if (!bossChannelEnabled.value) return "BOSS 未启用";
   if (!bossLoggedIn.value) return "BOSS 未登录";
   if (hasActiveTask.value) return "任务执行中";
@@ -483,6 +478,7 @@ const bossCollectionStatusClass = computed(() => ({
 }));
 
 const bossCollectionUpdatedText = computed(() => {
+  if (bossData.value.lastError?.code === BOSS_VERIFICATION_REQUIRED) return "请先完成 BOSS 安全验证，再点击右侧按钮重新采集";
   const collectedAt = Number(bossData.value.lastCollectedAt || 0);
   if (!collectedAt) return "本地暂无完整采集结果";
   const time = new Date(collectedAt);
@@ -544,7 +540,7 @@ const replyTaskNextText = computed(() => {
   return `计划执行 ${time.toLocaleString("zh-CN", { hour12: false })}`;
 });
 
-const canSave = computed(
+const canChangeChannels = computed(
   () =>
     !loading.value &&
     !loadError.value &&
@@ -574,59 +570,23 @@ function loadChannelConfig() {
 }
 
 function toggleChannel(channel) {
-  if (hasActiveTask.value || !channel) return;
-  if (isChannelSelectionLocked(channel)) return;
-  channel.enableConfig = !channel.enableConfig;
+  if (!canChangeChannels.value || !channel || isChannelSelectionLocked(channel)) return;
+  const channels = channelConfig.value.map((item) =>
+    item.key === channel.key ? { ...item, enableConfig: !item.enableConfig } : item
+  );
+  try {
+    applyChannelEnableConfig(store, channels);
+    channelConfig.value = channels;
+    emit("saved", { channels });
+  } catch (error) {
+    loadChannelConfig();
+    $q.notify({ type: "negative", message: error?.message || "渠道设置更新失败，请重试" });
+  }
 }
 
 function isChannelSelectionLocked(channel) {
   if (!channel?.enableConfig) return false;
   return visibleChannelConfig.value.filter((item) => item.enableConfig).length <= 1;
-}
-
-async function handleSave() {
-  if (!canSave.value) return;
-  if (hasActiveTask.value) {
-    $q.notify({
-      type: "warning",
-      message: "当前有正在执行的任务，请等待任务结束后再修改",
-      position: "top"
-    });
-    return;
-  }
-
-  saving.value = true;
-  try {
-    applyChannelEnableConfig(
-      store,
-      channelConfig.value.map((channel) => ({
-        key: channel.key,
-        name: channel.name,
-        enableConfig: channel.enableConfig !== false
-      }))
-    );
-    $q.notify({
-      type: "positive",
-      message: "配置已保存",
-      position: "top",
-      timeout: 1500
-    });
-    emit("saved", {
-      channels: channelConfig.value.map((channel) => ({
-        key: channel.key,
-        name: channel.name,
-        enableConfig: channel.enableConfig !== false
-      }))
-    });
-    visible.value = false;
-  } catch (e) {
-    console.error("[SettingsModal] save failed:", e);
-    const msg =
-      e?.response?.data?.message || e?.message || "保存失败，请稍后重试";
-    $q.notify({ type: "negative", message: msg, position: "top", timeout: 3000 });
-  } finally {
-    saving.value = false;
-  }
 }
 
 async function handleTriggerReplyTask() {
@@ -668,6 +628,7 @@ async function handleTriggerBossSnapshotCollection() {
       force: true,
       reason: "settings_manual_collection"
     });
+    if (result?.error?.code === BOSS_VERIFICATION_REQUIRED) return;
     if (result?.status === "SUCCESS") {
       $q.notify({
         type: "positive",
@@ -721,7 +682,6 @@ async function handleTriggerBossSnapshotCollection() {
 }
 
 function handleClose() {
-  if (saving.value) return;
   visible.value = false;
 }
 
@@ -1231,26 +1191,6 @@ function handleBackdropClick() {
     background: #f5f5f5;
   }
 }
-.sm-btn-primary {
-  background: #15b8a6;
-  color: #ffffff;
-  font-weight: 700;
-  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-
-  &:hover:not(.is-disabled):not(:disabled) {
-    background: #0d9488;
-  }
-  &.is-disabled {
-    background: #e5e5e5;
-    color: #a3a3a3;
-    box-shadow: none;
-    cursor: not-allowed;
-  }
-}
-.sm-btn-spinner {
-  margin-right: 4px;
-}
-
 // ===== 进入 / 离开过渡 =====
 .settings-modal-enter-active,
 .settings-modal-leave-active {

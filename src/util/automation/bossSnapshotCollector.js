@@ -29,6 +29,13 @@ import {
   navigateBossMenuTarget,
 } from "./bossMenuNavigation.js";
 import { closeBossRightsDrawer } from "./bossRightsDrawer.js";
+import {
+  BOSS_VERIFICATION_REQUIRED,
+  BOSS_VERIFICATION_MESSAGE,
+  isBossVerificationDocument,
+  monitorBossVerification,
+} from "./bossVerificationPage.js";
+
 export const BOSS_COLLECTION_LOG_PREFIX = "[BOSS采集]";
 
 const BOSS_SITE_KEY = "boss";
@@ -3072,6 +3079,7 @@ async function runBossSnapshotCollection(store, opts) {
   }
   const startedAt = Date.now();
   let tabId = "";
+  let verificationMonitor;
   let snapshotOverlayShown = false;
   let collectionStatus = "FAILED";
   try {
@@ -3084,10 +3092,6 @@ async function runBossSnapshotCollection(store, opts) {
         apiTimeoutMs,
         pageReadyTimeoutMs,
       }
-    );
-    snapshotOverlayShown = await runBossCollectionStep(
-      "collection.show_overlay",
-      showBossSnapshotOverlay
     );
     const accountSinceTs = Date.now();
     const opened = await runBossCollectionStep(
@@ -3109,6 +3113,22 @@ async function runBossSnapshotCollection(store, opts) {
     if (!bossTab) {
       fail("BOSS_TAB_NOT_FOUND", `BOSS tab is not listed: ${tabId}`);
     }
+    verificationMonitor = monitorBossVerification(async () => {
+      const result = await getAutomationBridge().evalOnTab({
+        tabId,
+        code: `(${isBossVerificationDocument.toString()})()`,
+      });
+      return result?.ok && result.result === true;
+    }, () => opts.controller.abort(new BossSnapshotParseError(
+      BOSS_VERIFICATION_REQUIRED, BOSS_VERIFICATION_MESSAGE
+    )));
+    await verificationMonitor.start();
+    throwIfAborted(ctx.signal);
+    snapshotOverlayShown = await runBossCollectionStep(
+      "collection.show_overlay",
+      showBossSnapshotOverlay
+    );
+    throwIfAborted(ctx.signal);
     const activeTabId = tabs.find((tab) => tab.active === true)?.id || "none";
     console.info(
       `${BOSS_COLLECTION_LOG_PREFIX} BOSS tab opened in background tabId=${tabId} activeTabId=${activeTabId}`
@@ -3376,6 +3396,12 @@ async function runBossSnapshotCollection(store, opts) {
   } catch (error) {
     collectionStatus = "FAILED";
     const info = toErrorInfo(error);
+    if (ctx.signal?.reason?.code === BOSS_VERIFICATION_REQUIRED) {
+      const error = toErrorInfo(ctx.signal.reason);
+      store.commit("failBossSnapshotCollection", error);
+      logBossCollectionStep("collection.complete", "FAILED", { error });
+      return { ok: false, status: "FAILED", error };
+    }
     if (ctx.signal?.aborted) {
       return {
         ok: false,
@@ -3393,14 +3419,17 @@ async function runBossSnapshotCollection(store, opts) {
     console.warn(`${BOSS_COLLECTION_LOG_PREFIX} fatal`, info);
     return { ok: false, status: "FAILED", error: info, errors: ctx.errors };
   } finally {
-    await runBossCollectionStep(
-      "collection.restore_job_list",
-      async () =>
-        restoreBossJobListPage(tabId, {
-          force: collectionStatus !== "SUCCESS",
-        }),
-      { tabId, force: collectionStatus !== "SUCCESS" }
-    );
+    verificationMonitor?.stop();
+    if (ctx.signal?.reason?.code !== BOSS_VERIFICATION_REQUIRED) {
+      await runBossCollectionStep(
+        "collection.restore_job_list",
+        async () =>
+          restoreBossJobListPage(tabId, {
+            force: collectionStatus !== "SUCCESS",
+          }),
+        { tabId, force: collectionStatus !== "SUCCESS" }
+      );
+    }
     if (snapshotOverlayShown) {
       await runBossCollectionStep(
         "collection.hide_overlay",
@@ -3438,6 +3467,12 @@ export async function ensureBossSnapshot(store, opts = {}) {
     return { ok: false, skipped: "boss_not_logged_in" };
   }
 
+  const previousError = store.state.BossData?.lastError;
+  if (previousError?.code === BOSS_VERIFICATION_REQUIRED &&
+      opts.reason !== "settings_manual_collection") {
+    return { ok: false, status: "FAILED", error: previousError };
+  }
+
   const staleMs =
     opts.staleMs == null ? DEFAULT_STALE_MS : Math.max(0, Number(opts.staleMs));
   if (!opts.force && isFreshSnapshot(store, staleMs)) {
@@ -3470,6 +3505,7 @@ export async function ensureBossSnapshot(store, opts = {}) {
   const collectionTask = runBossSnapshotCollection(store, {
     ...opts,
     ...timeouts,
+    controller,
     signal: controller.signal,
   });
   inflight = collectionTask.finally(() => {

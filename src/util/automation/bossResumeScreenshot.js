@@ -2755,11 +2755,12 @@ export async function captureBossReplyAttachmentLongScreenshot(
     throw error;
   };
 
-  const waitForStableFrameContent = async (initialState) => {
+  const waitForStableFrameContent = async (initialState, checkActive = checkStopped) => {
     let state = initialState;
     let lastSignature = "";
     let stableReads = 0;
     for (let attempt = 0; attempt < 40; attempt += 1) {
+      checkActive();
       state = await readFrameState();
       if (state.ready && state.innerContentReady && state.captureRect) {
         const signature = JSON.stringify([
@@ -2817,9 +2818,10 @@ export async function captureBossReplyAttachmentLongScreenshot(
     return shot;
   };
 
-  const captureStableSlice = async (rect, phaseLabel) => {
+  const captureStableSlice = async (rect, phaseLabel, checkActive) => {
     checkStopped();
     await sleep(ATTACHMENT_SCREENSHOT_RENDER_SETTLE_MS);
+    checkActive();
     let previous = await captureSlice(rect, phaseLabel);
     for (
       let attempt = 0;
@@ -2827,6 +2829,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       attempt += 1
     ) {
       await sleep(ATTACHMENT_SCREENSHOT_STABLE_POLL_MS);
+      checkActive();
       const current = await captureSlice(rect, phaseLabel);
       if (await imagesAreVisuallyEqual(previous.base64, current.base64)) {
         return current;
@@ -2970,6 +2973,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
 
   const slices = [];
   const positions = [];
+  let documentHeight;
   let lastState;
   let covered = 0;
   const diagnostics = (endReason) => ({
@@ -3019,8 +3023,9 @@ export async function captureBossReplyAttachmentLongScreenshot(
         throw attachmentError("ATTACHMENT_TOP_UNVERIFIED", "附件未回到顶部");
       }
     }
+    documentHeight = state.innerScrollHeight;
     const initialLayout = layout(state);
-    while (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
+    const captureCurrentSlice = async (state, checkActive = checkStopped) => {
       verifyState(state);
       if (layout(state) !== initialLayout) {
         throw attachmentError(
@@ -3028,6 +3033,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
           "附件布局变化，无法确认已有分片的覆盖范围"
         );
       }
+      if (!slices.length && state.innerScrollTop !== 0) throw attachmentError("ATTACHMENT_TOP_UNVERIFIED", "首片未覆盖顶部");
       const rect = normalizeRect(state.captureRect);
       const top = state.innerScrollTop;
       const end = Math.min(state.innerScrollHeight, top + rect.height);
@@ -3048,8 +3054,10 @@ export async function captureBossReplyAttachmentLongScreenshot(
       }
       const shot = await captureStableSlice(
         rect,
-        `附件分片 ${slices.length + 1}`
+        `附件分片 ${slices.length + 1}`,
+        checkActive
       );
+      checkActive();
       const after = await readFrameState();
       verifyState(after);
       if (after.innerScrollTop !== top || layout(after) !== initialLayout) {
@@ -3070,6 +3078,40 @@ export async function captureBossReplyAttachmentLongScreenshot(
           "附件已滚动但分片画面未更新"
         );
       }
+      return { rect, top, end, shot, after };
+    };
+    while (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
+      let captured;
+      try {
+        captured = await captureCurrentSlice(state);
+      } catch (firstError) {
+        checkStopped();
+        runtimeEvent("reply", "attachment.slice", "RETRY", { ...logContext, errorCode: firstError.code || "ATTACHMENT_CAPTURE_FAILED", coveredHeight: covered });
+        let timer;
+        let expired = false;
+        try {
+          captured = await Promise.race([
+            (async () => {
+              const checkRetry = () => {
+                checkStopped();
+                if (expired) throw attachmentError("ATTACHMENT_RETRY_TIMEOUT", "附件重截超时");
+              };
+              const settled = await waitForStableFrameContent(undefined, checkRetry);
+              checkRetry();
+              return captureCurrentSlice(settled, checkRetry);
+            })(),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                expired = true;
+                reject(attachmentError("ATTACHMENT_RETRY_TIMEOUT", "附件重截超时"));
+              }, 10000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      const { rect, top, end, shot, after } = captured;
       slices.push({
         base64: shot.base64,
         state: { rect, contentTop: top },
@@ -3129,6 +3171,13 @@ export async function captureBossReplyAttachmentLongScreenshot(
       tabId,
       ...error.captureDiagnostics,
     });
+    checkStopped();
+    if (slices.length && positions[0] === 0 && covered > 0 && covered <= documentHeight) {
+      const result = await stitchResumeSlices(slices, covered);
+      checkStopped();
+      return { ...result, ...error.captureDiagnostics, scrollHeight: documentHeight,
+        complete: false, partial: true, captureMode: "attachment-iframe-scroll-stitch" };
+    }
     throw error;
   }
 }

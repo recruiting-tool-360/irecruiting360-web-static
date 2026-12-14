@@ -526,7 +526,8 @@ async function executeCandidateAction({
 }
 
 async function uploadReplyAttachment({ screenshot }) {
-  const fileName = `boss-reply-${stableReplyHash(screenshot.base64).slice(
+  const prefix = screenshot.partial ? "boss-reply-简历采集不完整" : "boss-reply";
+  const fileName = `${prefix}-${stableReplyHash(screenshot.base64).slice(
     0,
     12
   )}.png`;
@@ -692,7 +693,8 @@ async function processReplyAttachment({
     identity,
     selector: inspected.selector,
   });
-  if (!screenshot?.complete) {
+  assertLease(store, identity);
+  if (!screenshot?.base64 || !(screenshot.complete || (screenshot.partial && screenshot.coveredHeight > 0))) {
     const error = new Error("附件截图未确认覆盖全文，已停止上传");
     error.code = "ATTACHMENT_COVERAGE_UNVERIFIED";
     throw error;
@@ -708,7 +710,7 @@ async function processReplyAttachment({
     height: Number(screenshot?.height || 0),
     bytes: Number(screenshot?.bytes || 0),
   });
-  const screenshotKey = `screenshot:${stableReplyHash(screenshot.base64)}`;
+  const screenshotKey = `${screenshot.partial ? "partial-screenshot" : "screenshot"}:${stableReplyHash(screenshot.base64)}`;
   const attachmentRef = buildReplyAttachmentRef({
     conversationId: internalConversation.conversationId,
     externalMessageId: screenshotKey,
@@ -720,6 +722,7 @@ async function processReplyAttachment({
   if (attachmentRef === readExistingAttachmentRef(backendConversation)) {
     patchRuntimeCandidate(store, identity, jobName, internalConversation, {
       attachmentStatus: "UPLOADED",
+      attachment: { status: "UPLOADED", incomplete: Boolean(screenshot.partial) },
     });
     return { handled: false, reason: "ATTACHMENT_ALREADY_PROCESSED" };
   }
@@ -728,6 +731,7 @@ async function processReplyAttachment({
     attachmentStatus: "UPLOADING",
     attachment: {
       status: "UPLOADING",
+      incomplete: Boolean(screenshot.partial),
       width: screenshot.width,
       height: screenshot.height,
     },

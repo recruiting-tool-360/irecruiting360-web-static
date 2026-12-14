@@ -396,7 +396,7 @@
     </div>
 
     <!-- 设置功能弹框（渠道启停、权益采集和回复任务） -->
-    <SettingsModal v-model="settingsVisible" />
+    <SettingsModal ref="settingsModal" v-model="settingsVisible" />
 
     <!--
       自动更新弹框（Electron 客户端唯一更新 UI 入口）
@@ -1160,6 +1160,13 @@ const loadChatList = async (opts = {}) => {
  *   - AI 寻聘执行窗口由任务筛选模式固定，不再提供旧运行时段配置
  *   - 旧 /ai/runtimePolicy/config 接口仅为历史非 AI 任务保留
  */
+const settingsModal = ref(null);
+async function openBossCollectionSettings() {
+  handleOpenSettings();
+  await nextTick();
+  settingsModal.value?.focusBossCollection();
+}
+defineExpose({ openBossCollectionSettings });
 const settingsVisible = ref(false);
 const handleOpenSettings = () => {
   settingsVisible.value = true;

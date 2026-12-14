@@ -125,3 +125,9 @@
 - [2026-12-14 BOSS 每日权益上限弹窗](../../ai_log/huang218/2026-12-14-001-boss-quota-dialog.md)
 
 - [立即沟通互动入口](../../ai_log/huang218/2026-12-14-002-interaction-greet-navigation.md)
+
+- [BOSS 权益采集安全验证](../../ai_log/huang218/2026-12-14-003-boss-verification.md)
+
+- 2026-12-14：立即沟通支持连续查找多页收藏牛人，区分查完未找到和加载超时。[验证记录](../../ai_log/huang218/2026-12-14-004-interaction-list-lookup.md)
+
+- 2026-12-14：回复任务支持原位重截和连续部分附件打分。[实现记录](../../ai_log/huang218/2026-12-14-005-reply-partial-attachment.md)

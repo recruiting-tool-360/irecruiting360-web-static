@@ -1,26 +1,37 @@
 <template>
   <Teleport to="body">
-    <button
-      v-if="visible"
-      type="button"
-      class="arr-trigger"
-      :class="`arr-tone--${runtimeTone}`"
-      :aria-expanded="panelOpen"
-      aria-controls="ai-recruit-runtime-panel"
-      @click="panelOpen = true"
-    >
+    <div v-if="visible" class="arr-trigger" :class="`arr-tone--${runtimeTone}`">
       <span class="arr-trigger__dot" aria-hidden="true"></span>
       <span class="arr-trigger__copy">
         <span class="arr-trigger__title">AI 寻聘</span>
         <span class="arr-trigger__status">{{ runtime.primaryLabel }}</span>
       </span>
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="m9 18 6-6-6-6" />
-      </svg>
-    </button>
+      <button
+        v-if="replyTaskStoppable"
+        type="button"
+        class="arr-stop-button"
+        :disabled="stoppingReplyTask"
+        :aria-label="stoppingReplyTask ? '正在停止…' : '停止本次回复'"
+        :title="stoppingReplyTask ? '正在停止…' : '停止本次回复'"
+        @click="confirmStopReplyTask"
+      ></button>
+      <button
+        v-if="showDetails"
+        type="button"
+        class="arr-details-button"
+        aria-label="打开运行详情"
+        :aria-expanded="panelOpen"
+        aria-controls="ai-recruit-runtime-panel"
+        @click="panelOpen = true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+      </button>
+    </div>
 
     <div
-      v-if="visible && panelOpen"
+      v-if="visible && showDetails && panelOpen"
       class="arr-layer"
       @click.self="panelOpen = false"
     >
@@ -90,22 +101,6 @@
                 #{{ runtime.currentTaskId }}
               </span>
             </section>
-
-            <div v-if="replyTaskStoppable" class="arr-state-actions">
-              <button
-                type="button"
-                class="arr-stop-button"
-                :disabled="stoppingReplyTask"
-                @click="confirmStopReplyTask"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="7" y="7" width="10" height="10" rx="1" />
-                </svg>
-                <span>{{
-                  stoppingReplyTask ? "正在停止…" : "停止本次回复"
-                }}</span>
-              </button>
-            </div>
 
             <dl class="arr-meta">
               <div>
@@ -333,6 +328,7 @@
                       attachmentStatusLabel(candidate.attachment?.status)
                     }}</strong>
                   </div>
+                  <div v-if="candidate.attachment?.incomplete">简历采集不完整</div>
                   <div v-if="candidate.attachment?.score != null">
                     <span>分数</span>
                     <strong>{{ formatScore(candidate.attachment) }}</strong>
@@ -368,6 +364,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useStore } from "vuex";
 import { useQuasar } from "quasar";
+import { AI_RECRUIT_RUNTIME_DETAILS_VISIBLE as showDetails } from "src/util/aiRecruitFeatureFlags";
 import { isElectronClient } from "src/util/openChannelLoginUrl";
 import { stopAiRecruitReplyTask } from "src/api/aiRecruit/ReplyTaskApi";
 import { stopActiveReplyTask } from "src/util/automation/aiRecruitReplyTaskRunner";
@@ -560,17 +557,19 @@ function responseData(response) {
 function confirmStopReplyTask() {
   if (!replyTaskStoppable.value || stoppingReplyTask.value) return;
   $q.dialog({
-    title: "停止本次回复任务？",
+    cardClass: "reply-stop-confirm",
+    focus: "cancel",
+    title: "停止本轮回复？",
     message:
-      "本轮任务将立即结束，并在 30-120 分钟后重新开始下一轮。AI 自动回复不会关闭。",
+      "停止后，本轮回复将立即结束。若今天还有下一轮，系统将在 30–120 分钟后自动开始。",
     persistent: true,
     cancel: {
-      label: "继续执行",
+      label: "继续回复",
       flat: true,
       color: "grey-8",
     },
     ok: {
-      label: "停止本次回复",
+      label: "停止本轮",
       color: "negative",
       unelevated: true,
     },
@@ -657,19 +656,27 @@ $amber-700: #b45309;
   background: #fff;
   color: $neutral-800;
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
-  cursor: pointer;
   text-align: left;
 }
 
-.arr-trigger:hover {
-  border-color: $teal-100;
-  box-shadow: 0 10px 28px rgba(13, 148, 136, 0.16);
+.arr-details-button {
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  height: 32px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
 }
 
-.arr-trigger > svg {
+.arr-details-button:hover { background: $teal-100; }
+
+.arr-details-button svg {
   width: 14px;
   height: 14px;
-  margin-left: auto;
   fill: none;
   stroke: $neutral-400;
   stroke-width: 2;
@@ -892,40 +899,30 @@ $amber-700: #b45309;
   font-variant-numeric: tabular-nums;
 }
 
-.arr-state-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin: -6px 16px 16px;
-}
 
 .arr-stop-button {
-  display: inline-flex;
-  min-height: 36px;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 0 12px;
-  border: 1px solid $red-200;
-  border-radius: 6px;
-  background: #fff;
-  color: #b91c1c;
-  font-size: 12px;
-  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle, #dc2626 11.5px, transparent 12px);
   cursor: pointer;
 }
 
-.arr-stop-button svg {
-  width: 15px;
-  height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+.arr-stop-button::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: white;
 }
 
-.arr-stop-button:hover {
-  background: $red-50;
+.arr-stop-button:hover:not(:disabled) {
+  background: radial-gradient(circle, #b91c1c 11.5px, transparent 12px);
 }
 
 .arr-stop-button:disabled {
@@ -1365,12 +1362,7 @@ $amber-700: #b45309;
     width: calc(100vw - 16px);
   }
 
-  .arr-state-actions {
-    margin-top: -4px;
-  }
 
-  .arr-stop-button {
-    width: 100%;
-  }
+
 }
 </style>

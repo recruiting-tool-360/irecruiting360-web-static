@@ -41,7 +41,7 @@
       :width="300"
       class="ihr-sidebar"
     >
-      <LeftMenu></LeftMenu>
+      <LeftMenu ref="leftMenu" />
     </q-drawer>
 
     <!--
@@ -64,7 +64,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, provide, getCurrentInstance } from "vue";
+import { h, watch, ref, computed, onMounted, onUnmounted, provide, getCurrentInstance } from "vue";
 import { useRouter } from "vue-router";
 import Header from "layouts/header/Header.vue";
 import SseManager from "components/sse/SseManager.vue";
@@ -90,9 +90,37 @@ import {
   normalizeClientChannelConfig
 } from "src/util/clientChannelAvailability";
 import { summarizeErrorForLog } from "src/util/logRedaction";
+import { BOSS_VERIFICATION_REQUIRED, BOSS_VERIFICATION_PROMPT, BOSS_COLLECTION_ACTION } from "src/util/automation/bossVerificationPage";
 import notify from "src/util/notify";
 const store = useStore();
 const router = useRouter();
+const leftMenu = ref(null);
+let dismissVerificationNotice;
+watch(() => store.state.BossData?.lastError, (error) => {
+  if (error?.code === BOSS_VERIFICATION_REQUIRED) {
+    if (dismissVerificationNotice) return;
+    const message = h("span", [
+      BOSS_VERIFICATION_PROMPT,
+      h("a", {
+        href: "#boss-collection-settings",
+        class: "boss-verification-link",
+        onClick(event) {
+          event.preventDefault();
+          leftMenu.value?.openBossCollectionSettings();
+        },
+      }, BOSS_COLLECTION_ACTION),
+      "。",
+    ]);
+    dismissVerificationNotice = notify.warning(message, {
+      timeout: 0,
+      group: false,
+      multiLine: false,
+      closeBtn: "关闭",
+      onDismiss: () => { dismissVerificationNotice = undefined; },
+      classes: "boss-verification-notice",
+    });
+  }
+});
 
 // BOSS 常驻登录态监视（main 后台可见主签加载职位列表页 → 检测登录失效）的清理函数
 let unbindBossResident = null;
@@ -512,6 +540,7 @@ onMounted(() => {
 
 // 组件卸载时移除滚动监听
 onUnmounted(() => {
+  dismissVerificationNotice?.();
   window.removeEventListener("scroll", handleScroll);
   visibleThirdSwitchPlus.value && window.addEventListener("popstate", handleIframeBack);
   if (unbindBossResident) {

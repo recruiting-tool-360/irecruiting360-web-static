@@ -26,8 +26,8 @@ import {
 } from "src/util/aiRecruitApiError";
 import { ensureAiRecruitClientSession, isInvalidAiRecruitSession } from "src/util/aiRecruitClientSession";
 
-// 临时关闭 BOSS 登录后的自动采集；恢复时改为 true 即可。
-const AUTO_BOSS_COLLECTION_ENABLED = false;
+// 每个 BOSS 登录周期首次检测到已登录时自动采集。
+const AUTO_BOSS_COLLECTION_ENABLED = true;
 
 let nextVersion = 0;
 let sessionRebuildInflight = null;
