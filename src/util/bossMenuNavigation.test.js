@@ -1,4 +1,5 @@
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 
 import {
@@ -122,4 +123,26 @@ test("BOSS user center probe uses the top profile dropdown selectors", () => {
   assert.match(script, /nav-item\.nav-logout/);
   assert.match(script, /menu_dropdown_usecenter/);
   assert.doesNotMatch(script, /tabs\.loadUrl/);
+});
+
+test("互动页先点击左侧消息，重试时按账号布局选择可见入口", () => {
+  const menu = { getBoundingClientRect: () => ({ width: 100, height: 32 }) };
+  const tab = { ...menu, textContent: " 消息 " };
+  tab.parentElement = { children: [tab] };
+  let tabs = [tab];
+  const context = {
+    window: { location: new URL("https://www.zhipin.com/web/chat/interaction") },
+    document: {
+      querySelector: () => menu,
+      querySelectorAll: () => tabs,
+    },
+    getComputedStyle: () => ({}),
+  };
+  const probe = (preferMessageTab) => runInNewContext(
+    buildBossMenuProbeScript(BOSS_NAVIGATION_TARGET.CHAT, { preferMessageTab }), context
+  ).targetSelector;
+  assert.equal(probe(false), 'a[ka="menu-im"]');
+  assert.match(probe(true), /aisort-header-tabs.*:nth-child\(1\)/);
+  tabs = [];
+  assert.equal(probe(true), 'a[ka="menu-im"]');
 });

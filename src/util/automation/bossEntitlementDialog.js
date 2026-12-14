@@ -18,7 +18,14 @@
 
 export const BOSS_ENTITLEMENT_REQUIRED = "BOSS_ENTITLEMENT_REQUIRED";
 
-const DIALOG_SELECTOR = '.dialog-wrap.active[data-type="boss-dialog"]';
+const DIALOG_SELECTOR = [
+  '.dialog-wrap.active[data-type="boss-dialog"]',
+  '[role="dialog"]',
+  '[aria-modal="true"]',
+  ".boss-popup",
+  ".business-block-dialog",
+  ".business-block-content",
+].join(", ");
 const CLOSE_ATTRIBUTE = "data-ai-recruit-entitlement-close";
 
 /** 新皮肤独有结构：标题区 / 新支付区。两边都有的 .business-block-wrap 不当判别条件。 */
@@ -53,6 +60,9 @@ export function classifyBossEntitlementDialog({
 } = {}) {
   const compactTitle = String(title || "").replace(/\s+/g, "");
   const compactText = String(text || "").replace(/\s+/g, "");
+  if (/今日查看人数已达上限[，,。]?需付费购买/.test(compactText)) return "view-limit";
+  if (/该职位今日沟通数已达上限[，,。]?付费解锁上限/.test(compactText)) return "chat-limit";
+
   const hasCurrentCopy =
     compactTitle.includes("权益不足") || compactText.includes("权益不足");
   if (currentLayout && hasCurrentCopy) return "current";
@@ -129,8 +139,7 @@ function buildDetectBossEntitlementDialogScript() {
 
       var titleEl = dialog.querySelector(${JSON.stringify(TITLE_SELECTOR)});
       var title = normalize(titleEl && titleEl.textContent);
-      var compactText = normalize(dialog.textContent);
-      var rawText = String(dialog.textContent || '').replace(/\\s+/g, ' ').trim();
+      var rawText = String(dialog.innerText || '').replace(/\\s+/g, ' ').trim();
       var variant = classifyBossEntitlementDialog({
         currentLayout: !!dialog.querySelector(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)}),
         legacyLayout: !!dialog.querySelector(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)}),

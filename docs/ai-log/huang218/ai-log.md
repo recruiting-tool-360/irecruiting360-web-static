@@ -121,3 +121,5 @@
 附件末屏取整及搜索首片重截见[详细记录](../../ai_log/huang218/2026-12-10-003-reply-attachment-scrollbar.md)。
 
 附件滚动前后命中采样见 [回复附件滚动记录](../../ai_log/huang218/2026-12-10-003-reply-attachment-scrollbar.md)。
+
+- [2026-12-14 BOSS 每日权益上限弹窗](../../ai_log/huang218/2026-12-14-001-boss-quota-dialog.md)

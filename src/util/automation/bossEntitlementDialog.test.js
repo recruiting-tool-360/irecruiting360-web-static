@@ -46,3 +46,15 @@ test("does not classify ordinary attachment or publish dialogs as entitlement", 
   );
   assert.equal(BOSS_ENTITLEMENT_REQUIRED, "BOSS_ENTITLEMENT_REQUIRED");
 });
+
+test("识别查看人数和职位沟通数的付费上限提示", () => {
+  assert.equal(classifyBossEntitlementDialog({
+    text: "今日查看人数已达上限， 需付费购买 聊天加油包"
+  }), "view-limit");
+  assert.equal(classifyBossEntitlementDialog({
+    text: "选择购买 该职位今日沟通数已达上限，付费解锁上限"
+  }), "chat-limit");
+  assert.equal(classifyBossEntitlementDialog({
+    text: "选择购买 聊天加油包 商品需付"
+  }), "");
+});

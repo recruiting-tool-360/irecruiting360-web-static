@@ -138,7 +138,7 @@ export function resolveBossNavigationFallback(target) {
   return null;
 }
 
-export function buildBossMenuProbeScript(target) {
+export function buildBossMenuProbeScript(target, { preferMessageTab = false } = {}) {
   const config = getNavigationConfig(target);
   return `(() => {
     const isVisible = (element) => {
@@ -151,17 +151,16 @@ export function buildBossMenuProbeScript(target) {
         style.opacity !== '0';
     };
     let targetSelector = ${JSON.stringify(config.selector)};
-    let target;
-    if (${target === BOSS_NAVIGATION_TARGET.CHAT} && window.location.pathname.replace(/\\/+$/, '') === '/web/chat/interaction') {
+    let target = document.querySelector(targetSelector);
+    if (${preferMessageTab && target === BOSS_NAVIGATION_TARGET.CHAT} && window.location.pathname.replace(/\\/+$/, '') === '/web/chat/interaction') {
       const selector = '#interactionContent .aisort-header-tabs > .tab-item';
       const tabs = Array.from(document.querySelectorAll(selector));
-      target = tabs.find(tab => isVisible(tab) && tab.textContent.trim() === '消息');
-      if (target) {
+      const messageTab = tabs.find(tab => isVisible(tab) && tab.textContent.trim() === '消息');
+      if (messageTab) {
+        target = messageTab;
         const index = Array.from(target.parentElement.children).indexOf(target) + 1;
         targetSelector = selector + ':nth-child(' + index + ')';
       }
-    } else {
-      target = document.querySelector(targetSelector);
     }
     const trigger = ${JSON.stringify(config.triggerSelector || "")}
       ? document.querySelector(${JSON.stringify(config.triggerSelector || "")})
@@ -395,7 +394,7 @@ export async function waitForBossMenuNavigation(
     throwIfAborted(signal);
     try {
       lastTab = await readTabState(tabId);
-      lastProbe = await evalOnTab(tabId, buildBossMenuProbeScript(target));
+      lastProbe = await evalOnTab(tabId, buildBossMenuProbeScript(target, { preferMessageTab: true }));
       lastError = null;
       const state = inspectBossMenuNavigationState({
         tabUrl: lastTab?.url,
@@ -412,8 +411,11 @@ export async function waitForBossMenuNavigation(
           durationMs: Date.now() - startedAt,
         };
       }
+      const hasMessageTab = target === BOSS_NAVIGATION_TARGET.CHAT &&
+        lastProbe.targetSelector !== BOSS_CHAT_MENU_SELECTOR;
+      const retryDelay = retryClickAfterMs ?? (hasMessageTab ? 5_000 : 0);
       if (
-        retryClickAfterMs && !retried && Date.now() - startedAt >= retryClickAfterMs &&
+        retryDelay && !retried && Date.now() - startedAt >= retryDelay &&
         !state.targetUrlMatched && !state.documentUrlMatched && !state.loading &&
         state.readyStateMatched && state.targetVisible && lastTab.url === lastProbe.href
       ) {
