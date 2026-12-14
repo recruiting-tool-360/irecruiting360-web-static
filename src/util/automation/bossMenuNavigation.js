@@ -183,6 +183,36 @@ export function buildBossMenuProbeScript(target, { preferMessageTab = false } = 
   })()`;
 }
 
+/** 结果页沟通复用 BOSS 主签；灰度账号可能有独立的侧栏互动入口。 */
+export async function enterBossInteraction(tabId) {
+  const tab = await readTabState(tabId);
+  if (isBossNavigationTargetUrl(tab.url, BOSS_NAVIGATION_TARGET.INTERACTION)) return;
+
+  const selector = await evalOnTab(tabId, `(() => {
+    const marker = 'data-ikz-interaction-menu';
+    const links = Array.from(document.querySelectorAll('.menu-list a'));
+    const entry = links.find(link => {
+      const rect = link.getBoundingClientRect();
+      const style = getComputedStyle(link);
+      const label = link.querySelector('.menu-item-content span');
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' &&
+        style.opacity !== '0' && (link.pathname === '/web/chat/interaction' ||
+          (label || link).textContent.trim() === '互动');
+    });
+    if (!entry) return null;
+    for (const link of links) link.removeAttribute(marker);
+    entry.setAttribute(marker, '1');
+    return '[' + marker + '="1"]';
+  })()`);
+  if (selector) {
+    await clickOnTab(tabId, selector, { pressHoldMs: 55 });
+    return;
+  }
+
+  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.CHAT);
+  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.INTERACTION);
+}
+
 export function inspectBossMenuNavigationState({
   tabUrl = "",
   tabLoading = false,

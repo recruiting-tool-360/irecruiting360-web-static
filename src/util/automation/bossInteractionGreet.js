@@ -26,9 +26,8 @@ import {
 } from "src/util/automation/bossEntitlementDialog";
 
 import {
-  BOSS_NAVIGATION_TARGET,
+  enterBossInteraction,
   ensureBossMainTab,
-  navigateBossMenuTarget,
 } from "src/util/automation/bossMenuNavigation";
 
 const INTERACTION_URL = "https://www.zhipin.com/web/chat/interaction";
@@ -402,6 +401,7 @@ function buildCollectedTabStateScript(marker) {
     found: true,
     current: tab.classList.contains('curr'),
     visible: true,
+    listReady: !!tab.ownerDocument.querySelector('.page-interaction #recommend-list'),
     selector: '[' + markerAttr + '="' + marker + '"]',
     foundIn: foundIn
   };
@@ -411,6 +411,7 @@ function buildCollectedTabStateScript(marker) {
 
 /** 确保当前位于互动页「收藏牛人」列表。 */
 async function ensureCollectedTab(tabId) {
+  let clicked = false;
   const startedAt = Date.now();
   while (Date.now() - startedAt < PAGE_READY_TIMEOUT_MS) {
     const marker = createMarker("collected-tab");
@@ -418,11 +419,10 @@ async function ensureCollectedTab(tabId) {
       tabId,
       buildCollectedTabStateScript(marker)
     );
-    if (state?.found && state.current) return true;
-    if (state?.found && state.visible && state.selector) {
+    if (state?.visible && state.current && state.listReady) return true;
+    if (!clicked && state?.visible && !state.current && state.selector) {
       await clickOnTab(tabId, state.selector);
-      await sleep(700);
-      return true;
+      clicked = true;
     }
     await sleep(400);
   }
@@ -467,10 +467,9 @@ async function resetInteractionListScroll(tabId) {
  * 打开 BOSS 互动页并准备好“收藏牛人”列表，供沟通和取消收藏 RPA 共用。
  * 返回的 tab 保持后台渲染，不会提前把用户从 i 快招切走。
  */
-async function openInteractionFromChat() {
+async function openInteractionForGreeting() {
   const { tabId } = await ensureBossMainTab();
-  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.CHAT);
-  await navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.INTERACTION);
+  await enterBossInteraction(tabId);
   await waitForInteractionPageReady(tabId);
   return tabId;
 }
@@ -1046,7 +1045,7 @@ export async function greetBossInteractionGeek(resume, options = {}) {
 
   let tabId;
   try {
-    tabId = await prepareBossCollectedInteractionTab(openInteractionFromChat);
+    tabId = await prepareBossCollectedInteractionTab(openInteractionForGreeting);
   } catch (error) {
     return {
       ok: false,

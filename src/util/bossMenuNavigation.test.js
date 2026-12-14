@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   BOSS_NAVIGATION_TARGET,
   buildBossMenuProbeScript,
+  enterBossInteraction,
   findBossMainTab,
   inspectBossMenuNavigationState,
   isBossNavigationTargetUrl,
@@ -145,4 +146,49 @@ test("互动页先点击左侧消息，重试时按账号布局选择可见入�
   assert.match(probe(true), /aisort-header-tabs.*:nth-child\(1\)/);
   tabs = [];
   assert.equal(probe(true), 'a[ka="menu-im"]');
+});
+
+test("立即沟通复用互动页，优先侧栏，否则经消息页切顶部互动标签", async () => {
+  for (const [start, standalone, expected] of [
+    ["interaction", true, []],
+    ["recommend", true, ['[data-ikz-interaction-menu="1"]']],
+    ["recommend", false, ['a[ka="menu-im"]', ".aisort-header-tabs > .tab-item.tab-interaction"]],
+  ]) {
+    let location = new URL("https://www.zhipin.com/web/chat/" + start);
+    const clicks = [];
+    const element = {
+      getBoundingClientRect: () => ({ width: 80, height: 30 }),
+      querySelector: () => ({ textContent: "互动" }),
+      setAttribute() {},
+      removeAttribute() {},
+    };
+    const document = {
+      body: {}, readyState: "complete",
+      querySelector: () => element,
+      querySelectorAll: () => standalone ? [element] : [],
+    };
+    const previous = globalThis.window;
+    globalThis.window = { api: {
+      tabs: { list: async () => [{ id: "boss", url: location.href, loading: false }] },
+      automation: {
+        evalOnTab: async ({ code }) => ({
+          ok: true, result: runInNewContext(code, {
+            document, window: { location }, getComputedStyle: () => ({}),
+          }),
+        }),
+        clickOnTab: async ({ selector }) => {
+          clicks.push(selector);
+          location = new URL(selector.includes("menu-im") ? "index" : "interaction", location);
+          return { ok: true };
+        },
+      },
+    } };
+    try {
+      await enterBossInteraction("boss");
+      assert.deepEqual(clicks, expected);
+    } finally {
+      if (previous === undefined) delete globalThis.window;
+      else globalThis.window = previous;
+    }
+  }
 });

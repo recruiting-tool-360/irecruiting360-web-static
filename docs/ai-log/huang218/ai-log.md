@@ -123,3 +123,5 @@
 附件滚动前后命中采样见 [回复附件滚动记录](../../ai_log/huang218/2026-12-10-003-reply-attachment-scrollbar.md)。
 
 - [2026-12-14 BOSS 每日权益上限弹窗](../../ai_log/huang218/2026-12-14-001-boss-quota-dialog.md)
+
+- [立即沟通互动入口](../../ai_log/huang218/2026-12-14-002-interaction-greet-navigation.md)
