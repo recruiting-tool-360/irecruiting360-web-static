@@ -736,6 +736,11 @@ export function buildReplyTaskIdentity(context, session) {
   };
 }
 
+// suspendTasks 在进入休眠时将代次加一。迟到的清理只能停止前一代已经接收的租约。
+export function isReplyLeaseInterruptedBySuspend(identity, suspendGeneration) {
+  return isReplyTaskIdentityValid(identity) && identity.powerGeneration + 1 === suspendGeneration;
+}
+
 export function isReplyTaskIdentityValid(identity) {
   return Boolean(
     Number.isFinite(identity?.taskId) &&

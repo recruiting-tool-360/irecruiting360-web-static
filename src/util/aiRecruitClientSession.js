@@ -411,6 +411,7 @@ function uniqueTaskIds(...values) {
 }
 
 async function stopLocalRpa(store, taskIds, taskLeaseEpoch, errorCode, errorMessage) {
+  const suspendGeneration = errorCode === "SYSTEM_SUSPEND" ? powerGeneration() : null;
   const activeTaskIds = uniqueTaskIds(taskIds);
   const searchState = store?.state?.SearchTasks || {};
   const searchTaskIds = uniqueTaskIds(searchState.runningTaskId, activeTaskIds);
@@ -461,8 +462,12 @@ async function stopLocalRpa(store, taskIds, taskLeaseEpoch, errorCode, errorMess
   try {
     const replyRunner = await import("src/util/automation/aiRecruitReplyTaskRunner");
     const runner = replyRunner.default || replyRunner;
-    for (const taskId of activeTaskIds) {
-      runner.stopActiveReplyTask?.(taskId, taskLeaseEpoch, errorCode);
+    if (suspendGeneration !== null) {
+      runner.stopReplyExecutionForSuspend(suspendGeneration);
+    } else {
+      for (const taskId of activeTaskIds) {
+        runner.stopActiveReplyTask?.(taskId, taskLeaseEpoch, errorCode);
+      }
     }
   } catch (error) {
     console.warn("[AI寻聘会话] 标记回复任务停止失败:", error?.message || error);
