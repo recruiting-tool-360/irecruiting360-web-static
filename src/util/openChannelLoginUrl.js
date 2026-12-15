@@ -55,6 +55,8 @@ export function pickChannelByUrl(url) {
  *   但 BOSS SPA 不会自动刷新，必须 reload。
  * @param {'main'|'detail'} [opts.bossMode]
  *   BOSS 主业务页复用固定主签；候选人详情用独立可关闭页签。
+ * @param {boolean} [opts.background=false]
+ *   招聘站页签保持可见和真实渲染，但不抢当前 active 页签。
  * @returns {Promise<{success:boolean, message?:string, tabId?:string}|Window|null>}
  */
 export async function openChannelUrl(channel, url, opts = {}) {
@@ -67,7 +69,8 @@ export async function openChannelUrl(channel, url, opts = {}) {
     const recruitBridge = window.api && window.api.recruitBridge;
     if (recruitBridge && typeof recruitBridge.openSiteWindow === 'function') {
       const result = await recruitBridge.openSiteWindow(channel, url, {
-        bossMode: opts && opts.bossMode
+        bossMode: opts && opts.bossMode,
+        background: opts && opts.background === true
       });
       // forceReload 选项：拿到 tabId 之后调一次 tabs.loadUrl，触发完整 navigation，
       // SPA 重新启动 → 自动拉最新数据。

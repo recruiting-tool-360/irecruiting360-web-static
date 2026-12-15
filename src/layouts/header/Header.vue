@@ -92,6 +92,7 @@ import notify from "src/util/notify";
 import PluginDownloadDialog from "src/components/plugins/PluginDownloadDialog.vue";
 import { isElectronClient } from "src/util/openChannelLoginUrl";
 import { redirectToLogin } from "src/util/redirectToLogin";
+import { teardownAiRecruitClientForLogout } from "src/util/aiRecruitLogoutCleanup";
 
 // 是否在 Electron 客户端模式下：用于隐藏插件相关入口
 const isClient = isElectronClient();
@@ -140,9 +141,11 @@ const resetThemeColor = () => {
 
 const logout = async () => {
   try {
+    await teardownAiRecruitClientForLogout("USER_LOGOUT_HEADER");
     await userlogout();
     Cookies.remove("satoken", { path: "/" });
     store.commit("changeUserInfo", null);
+    store.commit("clearAiRecruitClientSession");
     // store.commit('clearSearchConditionId');
     notify.success("退出登录成功");
     // 客户端模式拦截跳转 → 弹 IhrAuthModal；浏览器模式照旧跳 /login

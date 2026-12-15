@@ -128,6 +128,15 @@ export const queryEvaluationReport = (data) => {
     });
 }
 
+// 查询回复任务附件简历的评估报告（回复候选人维度）
+export const queryReplyAttachmentEvaluationReport = (data) => {
+    return request({
+        method: 'POST',
+        url: '/resume/queryReplyAttachmentEvaluationReport',
+        data: data
+    });
+}
+
 
 export const getResumeBlindList = (data) => {
     return request({

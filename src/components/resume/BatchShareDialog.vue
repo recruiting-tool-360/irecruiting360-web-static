@@ -64,6 +64,7 @@ import { getChannelUrl } from 'src/pluginSrc/util/ChannelUrlUtil';
 import { openExternalSiteUrl } from 'src/util/openChannelLoginUrl';
 import { useQuasar } from 'quasar';
 import { formatChannelDisplayName } from 'src/util/channelDisplayName';
+import { summarizeErrorForLog } from 'src/util/logRedaction';
 
 const $q = useQuasar();
 const exporting = ref(false);
@@ -101,7 +102,7 @@ function getUrlSafely(resume) {
   try {
     return getChannelUrl(resume);
   } catch (error) {
-    console.error('获取简历URL失败:', error, resume);
+    console.error('获取简历URL失败:', summarizeErrorForLog(error));
     return '#';
   }
 }

@@ -4,6 +4,11 @@
  * 支持异步消息通信，可以等待接收方返回消息。
  */
 
+import {
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
+
 class IframeMessenger {
   constructor({
     targetWindow,
@@ -37,12 +42,13 @@ class IframeMessenger {
 
   async handleMessage(event) {
     try {
-      // 调试日志
-      console.group('IframeMessenger 收到消息');
-      console.log('Origin:', event.origin);
-      console.log('Data:', event.data);
-      console.log('Source:', event.source);
-      console.groupEnd();
+      console.log('IframeMessenger 收到消息', {
+        origin: sanitizeLogUrl(event.origin),
+        type: event.data?.type || '',
+        from: event.data?.from || '',
+        hasData: !!event.data?.data,
+        isResponse: event.data?.isResponse === true
+      });
 
       // 检查是否来自允许的域名
       const isValidOrigin =
@@ -113,7 +119,7 @@ class IframeMessenger {
         }
       }
     } catch (error) {
-      console.error("Error handling message:", error);
+      console.error("Error handling message:", summarizeErrorForLog(error));
     }
   }
 

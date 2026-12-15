@@ -15,7 +15,22 @@
  * 详细设计见 docs/11-task-channel-execute-and-detail.md §4.3。
  */
 
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
+import { buildAiRecruitSearchExecutionContext } from "src/util/aiRecruitTaskContext";
+import { assertAiRecruitApiSuccess } from "src/util/aiRecruitApiError";
+import { resolveTaskResultSearchCondition } from "src/util/taskResultCondition";
+
 let _depsCache = null;
+
+function createTaskResultsError(code, message, details = {}) {
+  const error = new Error(message);
+  error.code = code;
+  error.details = details;
+  return error;
+}
 
 /**
  * lazy 加载 store 和 searchTaskApi 模块，缓存复用。
@@ -34,7 +49,10 @@ async function loadDeps() {
     };
     return _depsCache;
   } catch (e) {
-    console.warn("[任务流程] [taskResumeBridge] lazy import 失败:", e?.message || e);
+    console.warn(
+      "[任务流程] [taskResumeBridge] lazy import 失败:",
+      summarizeErrorForLog(e)
+    );
     return { store: null, taskApi: null };
   }
 }
@@ -84,18 +102,21 @@ function backfillRecommendWorkList(r) {
 export async function postBatchResultsToTaskChannel(args) {
   const { store, taskApi } = await loadDeps();
   if (!store || !taskApi) {
-    console.warn("[任务流程] [taskResumeBridge] postSearchResults: deps 未就绪");
-    return [];
+    throw createTaskResultsError(
+      "TASK_RESULTS_DEPS_NOT_READY",
+      "搜索结果保存依赖未就绪"
+    );
   }
 
   const chatId = args?.chatId;
   const channelDesc = args?.channelDesc;
   const businessChannel = args?.businessChannel || "SEARCH";
   if (!chatId || !channelDesc) {
-    console.warn(
-      `[任务流程] [taskResumeBridge] postSearchResults SKIP: chatId/channelDesc 缺失 (chatId=${chatId}, channelDesc=${channelDesc})`
+    throw createTaskResultsError(
+      "TASK_RESULTS_CONTEXT_MISSING",
+      "搜索结果保存缺少 chatId 或渠道标识",
+      { chatId: maskLogIdentifier(chatId), channelDesc }
     );
-    return [];
   }
 
   // 通过 getter 找活跃 taskChannel（getter 内做 desc → channelSubType 反查 + 按 businessChannel 过滤）
@@ -119,7 +140,7 @@ export async function postBatchResultsToTaskChannel(args) {
     const POLL_INTERVAL = 200;
     const startWait = Date.now();
     console.log(
-      `[任务流程] [taskResumeBridge] postSearchResults: pendingCreate=true，等任务创建 (chatId=${chatId} ${channelDesc}, 上限 ${WAIT_TASK_MS}ms)`
+      `[任务流程] [taskResumeBridge] postSearchResults: pendingCreate=true，等任务创建 (chatId=${maskLogIdentifier(chatId)} ${channelDesc}, 上限 ${WAIT_TASK_MS}ms)`
     );
     while (Date.now() - startWait < WAIT_TASK_MS) {
       await new Promise((r) => setTimeout(r, POLL_INTERVAL));
@@ -132,7 +153,7 @@ export async function postBatchResultsToTaskChannel(args) {
         console.log(
           `[任务流程] [taskResumeBridge] postSearchResults: 任务就绪 ✓ 等了 ${
             Date.now() - startWait
-          }ms (${channelDesc} → ${channel.channelSubType}#${channel.taskChannelId})`
+          }ms (${channelDesc} → ${channel.channelSubType}#${maskLogIdentifier(channel.taskChannelId)})`
         );
         break;
       }
@@ -156,15 +177,27 @@ export async function postBatchResultsToTaskChannel(args) {
       : null;
     console.log(
       "[任务流程]", `[taskResumeBridge] postSearchResults SKIP: 无活跃 taskChannel` +
-        ` | chatId=${chatId} channelDesc=${channelDesc}` +
+        ` | chatId=${maskLogIdentifier(chatId)} channelDesc=${channelDesc}` +
         ` | hasPending=${hasPending}` +
-        ` | latestTask=${t ? `taskId=${t.taskId} status=${t.taskStatus}` : "(null)"}` +
-        ` | channels=${channelsBrief ? `[${channelsBrief.join(", ")}]` : "(null)"}`
+        ` | latestTask=${t ? `taskId=${maskLogIdentifier(t.taskId)} status=${t.taskStatus}` : "(null)"}` +
+        ` | channelCount=${channelsBrief ? channelsBrief.length : 0}`
     );
     return [];
   }
 
   const task = store.getters["SearchTasks/getLatestTaskByChat"](chatId);
+  const aiRecruitContext = buildAiRecruitSearchExecutionContext(
+    task || {},
+    channel || {},
+    store.state?.AiRecruitClient || {}
+  );
+  const conditionResolution = resolveTaskResultSearchCondition({
+    channelSearchConditionId: channel.searchConditionId,
+    requestSearchConditionId: args.searchConditionId,
+    allowServerFallback: aiRecruitContext.aiRecruit === true
+  });
+  const canResolveConditionServerSide =
+    conditionResolution.source === "SERVER_CONVERSATION";
   // ⚠️ searchConditionId 必须取 channel 自身绑定的值，不能用 store 里"当前最新的"
   // searchConditionId（args.searchConditionId）。
   //
@@ -179,7 +212,7 @@ export async function postBatchResultsToTaskChannel(args) {
   const payload = {
     chatId,
     taskId: task?.taskId || "",
-    searchConditionId: channel.searchConditionId || args.searchConditionId,
+    searchConditionId: conditionResolution.searchConditionId,
     businessChannel: channel.businessChannel,
     channelSubType: channel.channelSubType,
     // ⚠️ serializeChannel 是"旧 ihire 反序列化通道名"，按业务侧旧命名是中文 desc
@@ -189,7 +222,25 @@ export async function postBatchResultsToTaskChannel(args) {
     filterByRead: !!args.filterByRead,
     resultItems: (args.resumeList || []).map((r) => ({
       rawResume: backfillRecommendWorkList(r)
-    }))
+    })),
+    channelCode: channel.channelSubType,
+    channelAccountId: aiRecruitContext.channelAccountId,
+    externalCompanyId: aiRecruitContext.externalCompanyId,
+    externalJobId: aiRecruitContext.externalJobId,
+    channelJobSnapshotId: aiRecruitContext.channelJobSnapshotId,
+    executionAttemptId: aiRecruitContext.executionAttemptId,
+    taskLeaseEpoch: aiRecruitContext.taskLeaseEpoch,
+    headcountId: aiRecruitContext.headcountId,
+    configVersion: aiRecruitContext.configVersion,
+    bindingVersion: aiRecruitContext.bindingVersion,
+    clientSessionId:
+      aiRecruitContext.clientSessionId ||
+      store.state?.AiRecruitClient?.clientSessionId ||
+      null,
+    sessionEpoch:
+      aiRecruitContext.sessionEpoch ||
+      Number(store.state?.AiRecruitClient?.sessionEpoch) ||
+      0
   };
 
   // 新版画像评分批次协议：开批和封批都带同一个 scoreBatchNo。开批显式传 false，
@@ -214,8 +265,8 @@ export async function postBatchResultsToTaskChannel(args) {
     String(args.searchConditionId) !== String(channel.searchConditionId)
   ) {
     console.warn(
-      "[任务流程]", `[taskResumeBridge] searchConditionId 不一致：argsCondId=${args.searchConditionId} channelCondId=${channel.searchConditionId}` +
-        ` | 取 channel 绑定值 ${channel.searchConditionId}（任务侧契约）`
+      "[任务流程]", `[taskResumeBridge] searchConditionId 不一致：argsCondId=${maskLogIdentifier(args.searchConditionId)} channelCondId=${maskLogIdentifier(channel.searchConditionId)}` +
+        ` | 取 channel 绑定值（任务侧契约）`
     );
   }
 
@@ -225,31 +276,38 @@ export async function postBatchResultsToTaskChannel(args) {
   const missingFields = [
     ["chatId", payload.chatId],
     ["taskId", payload.taskId],
-    ["searchConditionId", payload.searchConditionId],
     ["businessChannel", payload.businessChannel],
     ["channelSubType", payload.channelSubType],
     ["serializeChannel", payload.serializeChannel]
   ]
     .filter(([_k, v]) => !v)
     .map(([k]) => k);
+  if (!payload.searchConditionId && !canResolveConditionServerSide) {
+    missingFields.push("searchConditionId");
+  }
   if (missingFields.length > 0) {
-    console.warn(
-      `[任务流程] [taskResumeBridge] /results SKIP: 必填字段缺失 [${missingFields.join(
-        ", "
-      )}]，避免发残缺 payload`,
-      { chatId, channelDesc, channel, taskFromStore: task }
+    const message = `搜索结果保存缺少必填字段: ${missingFields.join(", ")}`;
+    console.warn(`[任务流程] [taskResumeBridge] ${message}`, {
+      chatId: maskLogIdentifier(chatId),
+      channelDesc,
+      channelId: maskLogIdentifier(channel.taskChannelId),
+      taskId: maskLogIdentifier(task?.taskId)
+    });
+    throw createTaskResultsError(
+      "TASK_RESULTS_REQUIRED_FIELD_MISSING",
+      message,
+      { missingFields }
     );
-    return [];
   }
 
   try {
     // 打出顶级字段全集（不展开 resultItems 内部，避免 console 被几十条简历内容刷屏）
     console.log(
-      `[任务流程] [taskResumeBridge] >>> POST /search/taskChannel/${channel.taskChannelId}/results | 顶级字段:`,
+      `[任务流程] [taskResumeBridge] >>> POST /search/taskChannel/${maskLogIdentifier(channel.taskChannelId)}/results | 顶级字段:`,
       {
-        chatId: payload.chatId,
-        taskId: payload.taskId,
-        searchConditionId: payload.searchConditionId,
+        chatId: maskLogIdentifier(payload.chatId),
+        taskId: maskLogIdentifier(payload.taskId),
+        searchConditionId: maskLogIdentifier(payload.searchConditionId),
         businessChannel: payload.businessChannel,
         channelSubType: payload.channelSubType,
         serializeChannel: payload.serializeChannel,
@@ -262,10 +320,10 @@ export async function postBatchResultsToTaskChannel(args) {
           const raw = item?.rawResume || {};
           return {
             idx,
-            uniqSign: raw.uniqSign,
-            geekId: raw.geekId,
-            encryptGeekId: raw.encryptGeekId,
-            resumeBlindId: raw.resumeBlindId || raw.id
+            uniqSign: maskLogIdentifier(raw.uniqSign),
+            geekId: maskLogIdentifier(raw.geekId),
+            encryptGeekId: maskLogIdentifier(raw.encryptGeekId),
+            resumeBlindId: maskLogIdentifier(raw.resumeBlindId || raw.id)
           };
         })
       }
@@ -273,22 +331,11 @@ export async function postBatchResultsToTaskChannel(args) {
     const resultsStartedAt = Date.now();
     const resp = await taskApi.postSearchResults(channel.taskChannelId, payload);
 
-    // ⚠️ request.js 拦截器逻辑：res.data.success!=='success' 时**返回 undefined**（业务失败）。
-    // 所以 resp===undefined 一定是后端业务失败（接口已 200，但响应里 success!=='success'），
-    // 此时 console 已经会有 "服务异常,请联系管理员"。
-    if (resp == null) {
-      console.warn(
-        "[任务流程]", `[taskResumeBridge] >>> /results 返回 undefined（后端业务失败 / success!=='success'）${channelDesc}` +
-          ` | 请检查 Network 里这条 /search/taskChannel/${channel.taskChannelId}/results 的实际响应 body` +
-          ` | 上送的 payload=`,
-        { ...payload, resultItems: `[${payload.resultItems?.length || 0} items]` }
-      );
-      return [];
-    }
-
-    // 后端 Response.success(data) → service.post 拦截器返回的就是 res.data（已校验 success）
-    // 形态：{ success: 'success', code: 0, data: { taskResumes: [...], accepted, ... } }
-    const respData = resp?.data || {};
+    // request.js 对业务失败会返回原 envelope，不 reject；这里必须显式校验 success。
+    const respData = assertAiRecruitApiSuccess(resp, {
+      fallbackCode: "SEARCH_RESULTS_WRITE_FAILED",
+      fallbackMessage: "搜索结果保存失败"
+    });
     const taskResumes = Array.isArray(respData?.taskResumes) ? respData.taskResumes : null;
     console.log(
       "[任务流程]", `[taskResumeBridge] <<< /results ok ${Date.now() - resultsStartedAt}ms (${channelDesc} → ${
@@ -296,9 +343,9 @@ export async function postBatchResultsToTaskChannel(args) {
       }) accepted=${respData?.accepted ?? "-"} taskResumes=${taskResumes ? taskResumes.length : "(none)"}` +
         ` scoreBatchNo=${payload.scoreBatchNo ?? "-"} scoreBatchComplete=${payload.scoreBatchComplete === true}`,
       (taskResumes || []).slice(0, 10).map((tr) => ({
-        taskResumeId: tr?.taskResumeId,
-        resumeBlindId: tr?.resumeBlindId ?? tr?.resume?.resumeBlindId ?? tr?.resume?.id,
-        outId: tr?.outId ?? tr?.channelResumeId,
+        taskResumeId: maskLogIdentifier(tr?.taskResumeId),
+        resumeBlindId: maskLogIdentifier(tr?.resumeBlindId ?? tr?.resume?.resumeBlindId ?? tr?.resume?.id),
+        outId: maskLogIdentifier(tr?.outId ?? tr?.channelResumeId),
         duplicateFlag: tr?.duplicateFlag,
         visibleInResultSet: tr?.visibleInResultSet
       }))
@@ -345,27 +392,29 @@ export async function postBatchResultsToTaskChannel(args) {
       );
       return jobList;
     } else {
-      let respPreview = "(stringify failed)";
-      try {
-        respPreview = JSON.stringify(resp).slice(0, 500);
-      } catch (_e) {
-        /* keep default */
-      }
       console.warn(
-        `[任务流程] [taskResumeBridge] /results ok 但 taskResumes 为空/缺失 (${channelDesc}) | respData 字段=`,
-        respData ? Object.keys(respData) : "(null)",
-        "| 完整响应预览:",
-        respPreview
+        `[任务流程] [taskResumeBridge] /results ok 但 taskResumes 为空/缺失 (${channelDesc})`,
+        { responseFields: respData ? Object.keys(respData) : [] }
       );
+      if (payload.resultItems.length > 0) {
+        throw createTaskResultsError(
+          "TASK_RESULTS_EMPTY_MAPPING",
+          "搜索结果保存成功响应未返回候选人任务映射",
+          { taskChannelId: channel.taskChannelId }
+        );
+      }
       return [];
     }
   } catch (e) {
     console.warn(
       `[任务流程] [taskResumeBridge] /results failed (${channelDesc}):`,
-      e?.message || e,
-      e?.response?.data
+      summarizeErrorForLog(e)
     );
-    return [];
+    if (e && e.code) throw e;
+    throw createTaskResultsError(
+      "TASK_RESULTS_WRITE_FAILED",
+      e?.message || "搜索结果保存失败"
+    );
   }
 }
 
@@ -396,7 +445,7 @@ export async function postDetailToTaskResume(args) {
   if (!resumeBlindId) {
     console.warn(
       "[任务流程] [taskResumeBridge] postDetail: data.resume.{id|resumeBlindId|blindId} 都缺失。data.resume 字段=",
-      data?.resume ? Object.keys(data.resume) : "(null)"
+      data?.resume ? Object.keys(data.resume) : []
     );
     return;
   }
@@ -409,9 +458,9 @@ export async function postDetailToTaskResume(args) {
     const mapKeys = Object.keys(fullMap || {});
     console.warn(
       "[任务流程]", `[taskResumeBridge] postDetail SKIP: 没找到 taskResumeId` +
-        ` | blindId=${resumeBlindId} (type=${typeof resumeBlindId})` +
+        ` | blindId=${maskLogIdentifier(resumeBlindId)} (type=${typeof resumeBlindId})` +
         ` | map size=${mapKeys.length}` +
-        ` | map 前 5 key=[${mapKeys.slice(0, 5).join(", ")}]`
+        ` | map 前 5 key=[${mapKeys.slice(0, 5).map(maskLogIdentifier).join(", ")}]`
     );
     return;
   }
@@ -424,6 +473,21 @@ export async function postDetailToTaskResume(args) {
   const channelConfMap = store.state?.ChannelConfig?.channelConf || {};
   const fallbackDesc = channelConfMap[channelSubType]?.desc;
   const serializeChannel = args.serializeChannel || fallbackDesc || channelSubType;
+  const task = store.getters["SearchTasks/getLatestTaskByChat"](
+    args.chatId || store.getters.getLatestChatId
+  );
+  const channel =
+    task?.channels?.find(
+      (item) =>
+        String(item.taskChannelId) === String(args.taskChannelId) ||
+        (item.channelSubType === channelSubType &&
+          (!args.businessChannel || item.businessChannel === args.businessChannel))
+    ) || null;
+  const executionContext = buildAiRecruitSearchExecutionContext(
+    task || {},
+    channel || {},
+    store.state?.AiRecruitClient || {}
+  );
 
   const payload = {
     serializeChannel,
@@ -432,18 +496,36 @@ export async function postDetailToTaskResume(args) {
     resume: {
       id: String(resumeBlindId),
       outId: data?.resume?.outId
-    }
+    },
+    channelCode: executionContext.channelCode || channelSubType,
+    channelAccountId: executionContext.channelAccountId || null,
+    externalCompanyId: executionContext.externalCompanyId || null,
+    externalJobId: executionContext.externalJobId || null,
+    channelJobSnapshotId: executionContext.channelJobSnapshotId || null,
+    executionAttemptId: executionContext.executionAttemptId || null,
+    taskLeaseEpoch: executionContext.taskLeaseEpoch,
+    headcountId: executionContext.headcountId || null,
+    configVersion: executionContext.configVersion,
+    bindingVersion: executionContext.bindingVersion,
+    clientSessionId:
+      executionContext.clientSessionId ||
+      store.state?.AiRecruitClient?.clientSessionId ||
+      null,
+    sessionEpoch:
+      executionContext.sessionEpoch ||
+      Number(store.state?.AiRecruitClient?.sessionEpoch) ||
+      0
   };
 
   try {
     await taskApi.postTaskResumeDetail(taskResumeId, payload);
     console.log(
-      `[任务流程] [taskResumeBridge] postDetail ok (taskResumeId=${taskResumeId}, blindId=${resumeBlindId}, serializeChannel=${serializeChannel})`
+      `[任务流程] [taskResumeBridge] postDetail ok (taskResumeId=${maskLogIdentifier(taskResumeId)}, blindId=${maskLogIdentifier(resumeBlindId)}, serializeChannel=${serializeChannel})`
     );
   } catch (e) {
     console.warn(
-      `[任务流程] [taskResumeBridge] postDetail failed (taskResumeId=${taskResumeId}):`,
-      e?.message || e
+      `[任务流程] [taskResumeBridge] postDetail failed (taskResumeId=${maskLogIdentifier(taskResumeId)}):`,
+      summarizeErrorForLog(e)
     );
   }
 }

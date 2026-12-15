@@ -1,0 +1,199 @@
+import { createTaskContext, sanitizeEvent } from '../../../shared/runtimeLog.mjs'
+import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { join, resolve, sep } from 'node:path'
+import { tabManager } from './TabManager'
+
+const DAY = 86400000
+const CHUNK = 5 * 1024 * 1024
+const dir = (): string => join(app.getPath('logs'), 'runtime')
+const tasks = createTaskContext()
+export const captureRuntimeTask = (): Readonly<{ taskId?: string; taskChannelId?: string }> =>
+  tasks.capture()
+let dropped = 0
+let sequence = 0
+let queued = 0
+let writes = Promise.resolve()
+let segment = ''
+let segmentSize = 0
+
+async function files(): Promise<string[]> {
+  await mkdir(dir(), { recursive: true, mode: 0o700 })
+  return (await readdir(dir())).filter((name) => /^\d{13}\.jsonl$/.test(name)).sort()
+}
+
+async function rotate(now: number): Promise<void> {
+  const names = await files()
+  let total = 0
+  for (const name of names.reverse()) {
+    const path = join(dir(), name)
+    const size = (await stat(path)).size
+    if (Number(name.slice(0, 13)) < now - 7 * DAY || total + size > 19 * CHUNK) await rm(path)
+    else total += size
+  }
+  segment = String(now) + '.jsonl'
+  segmentSize = 0
+}
+
+export function recordRuntimeEvent(input: Record<string, unknown>): void {
+  const event = sanitizeEvent(input, !app.isPackaged)
+  if (!event) return
+  tasks.update(event)
+  if (queued >= 1024) {
+    dropped++
+    return
+  }
+  const now = Date.now()
+  queued++
+  writes = writes
+    .then(async () => {
+      const row = {
+        time: new Date(now).toISOString(),
+        sequence: ++sequence,
+        version: app.getVersion(),
+        ...event
+      }
+      const lost = dropped
+      let line = JSON.stringify(row) + '\n'
+      if (lost) {
+        line +=
+          JSON.stringify({
+            time: new Date().toISOString(),
+            sequence: ++sequence,
+            version: row.version,
+            group: 'client',
+            step: 'log.dropped',
+            phase: 'RECOVERED',
+            droppedCount: lost
+          }) + '\n'
+      }
+      if (
+        !segment ||
+        segmentSize + line.length > CHUNK ||
+        Math.floor(now / DAY) !== Math.floor(Number(segment.slice(0, 13)) / DAY)
+      )
+        await rotate(now)
+      await appendFile(join(dir(), segment), line, { mode: 0o600 })
+      segmentSize += Buffer.byteLength(line)
+      dropped -= lost
+    })
+    .catch(() => {
+      dropped++
+      segment = ''
+    })
+    .finally(() => {
+      queued--
+    })
+}
+
+export function registerRuntimeLog(
+  homeUrl: () => string,
+  getWindow: () => BrowserWindow | null | undefined
+): void {
+  app.on('web-contents-created', (_event, contents) => {
+    const clearHomeTask = (): void => {
+      if (contents === tabManager.getHomeWebContents()) tasks.clear()
+    }
+    function surface(): 'client' | 'boss' | undefined {
+      if (contents === tabManager.getHomeWebContents()) return 'client'
+      if (/^https:\/\/(?:[a-z0-9-]+\.)*zhipin\.com\//i.test(contents.getURL())) return 'boss'
+      return undefined
+    }
+    contents.on('render-process-gone', (_event, details) => {
+      const group = surface()
+      if (group && details.reason !== 'clean-exit')
+        recordRuntimeEvent({
+          ...captureRuntimeTask(),
+          group,
+          step: 'renderer.exit',
+          phase: 'FAILED',
+          reason: details.reason.toUpperCase().replace(/-/g, '_'),
+          exitCode: details.exitCode
+        })
+      clearHomeTask()
+    })
+    contents.on('unresponsive', () => {
+      const group = surface()
+      if (group)
+        recordRuntimeEvent({
+          ...captureRuntimeTask(),
+          group,
+          step: 'renderer.unresponsive',
+          phase: 'FAILED'
+        })
+    })
+    contents.on('did-fail-load', (_event, code, _description, _url, mainFrame) => {
+      const group = surface()
+      if (group && mainFrame && code !== -3)
+        recordRuntimeEvent({
+          ...captureRuntimeTask(),
+          group,
+          step: 'navigation.load',
+          phase: 'FAILED',
+          netError: code
+        })
+    })
+    contents.on('did-navigate', clearHomeTask)
+  })
+  function trusted(event: IpcMainInvokeEvent): boolean {
+    const frame = event.senderFrame
+    return (
+      !!frame &&
+      event.sender === tabManager.getHomeWebContents() &&
+      frame === event.sender.mainFrame &&
+      new URL(frame.url).origin === new URL(homeUrl()).origin
+    )
+  }
+  ipcMain.handle('runtimeLog:record', (event, input) => {
+    if (trusted(event) && input && typeof input === 'object') recordRuntimeEvent(input)
+  })
+  ipcMain.handle('runtimeLog:export', async (event, filter) => {
+    if (!trusted(event)) throw new Error('无权导出运行日志')
+    const { start, end, taskId } = filter
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      end <= start ||
+      !/^\d{0,20}$/.test(String(taskId))
+    )
+      throw new Error('导出条件无效')
+    const parent = getWindow()
+    if (!parent || parent.isDestroyed()) throw new Error('客户端窗口不可用')
+    const choice = await dialog.showSaveDialog(parent, {
+      defaultPath: 'i快招运行日志.jsonl',
+      filters: [{ name: 'JSONL', extensions: ['jsonl'] }]
+    })
+    if (choice.canceled || !choice.filePath) return null
+    if (resolve(choice.filePath).startsWith(resolve(dir()) + sep)) throw new Error('请选择其他目录')
+    await writes
+    const temporary = choice.filePath + '.' + randomUUID() + '.tmp'
+    const output = await open(temporary, 'wx', 0o600)
+    let count = 0
+    try {
+      for (const name of await files()) {
+        const lines = (await readFile(join(dir(), name), 'utf8')).split('\n')
+        const selected = lines.filter((line) => {
+          if (!line) return false
+          try {
+            const row = JSON.parse(line)
+            const time = Date.parse(row.time)
+            return time >= start && time < end && (!taskId || row.taskId === taskId)
+          } catch {
+            return false
+          }
+        })
+        if (selected.length) await output.writeFile(selected.join('\n') + '\n')
+        count += selected.length
+      }
+      await output.close()
+      await rename(temporary, choice.filePath)
+    } catch (error) {
+      await output.close()
+      await rm(temporary, { force: true })
+      throw error
+    }
+    return count
+  })
+  recordRuntimeEvent({ group: 'client', step: 'lifecycle', phase: 'START' })
+}

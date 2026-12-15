@@ -207,7 +207,7 @@
               class="boss-communication-button-wrap q-ma-xs"
             >
               <q-btn flat color="primary" size="md"
-                :disable="readOnly || bossCommunicationLoading || isBossRecommendTaskExecuting"
+                :disable="readOnly || bossCommunicationLoading || isCommunicationBlockedByTask"
                 :loading="bossCommunicationLoading"
                 @click.stop="scheduleInterview">
                 <q-icon size="xs" class="q-mr-xs" name="chat"></q-icon>
@@ -218,16 +218,16 @@
                 </template>
               </q-btn>
               <span
-                v-if="isBossRecommendTaskExecuting"
+                v-if="isCommunicationBlockedByTask"
                 class="boss-communication-disabled-hit-area"
-                @click.stop.prevent="notifyBossRecommendTaskExecuting"
+                @click.stop.prevent="notifyCommunicationBlockedByTask"
               >
                 <q-tooltip
                   anchor="top middle"
                   self="bottom middle"
                   :offset="[10, 10]"
                 >
-                  {{ bossRecommendTaskExecutingMessage }}
+                  {{ communicationBlockedMessage }}
                 </q-tooltip>
               </span>
             </span>
@@ -308,6 +308,10 @@ import { bossDomGenerator } from 'src/hooks/bossDomGenerator';
 import { usePlanVisibility } from 'src/hooks/usePlanVisibility';
 import { greetBossInteractionGeek } from 'src/util/automation/bossInteractionGreet';
 import { formatChannelDisplayName } from 'src/util/channelDisplayName';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
 
 const store = useStore();
 const $q = useQuasar();
@@ -328,7 +332,7 @@ const bossCommunicationButtonText = computed(() =>
     ? '再次沟通'
     : '打招呼'
 );
-const bossRecommendTaskExecutingMessage = '任务执行中，完成后可立即沟通';
+const communicationBlockedMessage = '任务执行中，完成后可立即沟通';
 
 const resumeFileIdNotFoundMessage = '当前找不到该候选人，请重新搜索';
 
@@ -442,10 +446,15 @@ const evaluationTaskResumeId = computed(() => {
   return mapped ? String(mapped) : '';
 });
 
-// 任意职位的 BOSS 推荐 RPA 真正操作页面时，都禁用当前卡片的“立即沟通”。
-// 排队/WAITING 和后续 SCORING 评分阶段不在全局 getter 的锁定范围内。
-const isBossRecommendTaskExecuting = computed(() => {
-  return store.getters['SearchTasks/isBossRecommendRpaExecuting'] === true;
+// 搜索和回复共用 BOSS 主标签。等待派发的预约不占用页面。
+const isCommunicationBlockedByTask = computed(() => {
+  const client = store.state.AiRecruitClient;
+  return Boolean(
+    store.state.SearchTasks?.runningTaskId ||
+    store.getters['SearchTasks/isBossRecommendRpaExecuting'] ||
+    (client?.currentTaskId && client.taskLeaseState === 'ACTIVE') ||
+    ['RUNNING', 'STOPPING'].includes(client?.replyTaskState)
+  );
 });
 
 // 三方公司的信息
@@ -575,7 +584,10 @@ const openDetailInNewWindow2 = (url) => {
 
 //boss 查看详情
 const bossHandleViewDetail = async (resume) => {
-  console.log('boss详情信息', resume)
+  console.log('boss详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const url = pluginAllUrls.BOSS.geekDetailUrl+`?isInnerAccount=0&isResume=1&isPreview=0&status=5&jobId=-1&securityId=${requestParams.request.securityId}`;
   let url = getChannelUrl(resume);
@@ -584,7 +596,10 @@ const bossHandleViewDetail = async (resume) => {
 
 //zhilian 查看详情
 const zhilianHandleViewDetail = async (resume) => {
-  console.log('zhilian详情信息', resume)
+  console.log('zhilian详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   // const requestParams = JSON.parse(resume.originalResumeUrlInfo);
   // const requestData ={
   //   "t": requestParams.request.t,
@@ -990,8 +1005,8 @@ const saveJobListRequestTemplate =()=>{
 // 约面试 / 立即沟通
 const scheduleInterview = async () => {
   // 模板 disable 外再做一次业务拦截，防止全局 RPA 刚上锁、DOM 尚未完成下一帧渲染时误触。
-  if (isBossRecommendTaskExecuting.value) {
-    notifyBossRecommendTaskExecuting();
+  if (isCommunicationBlockedByTask.value) {
+    notifyCommunicationBlockedByTask();
     return;
   }
   if (bossCommunicationLoading.value) return;
@@ -1053,8 +1068,8 @@ const scheduleInterview = async () => {
   }
 };
 
-const notifyBossRecommendTaskExecuting = () => {
-  notify.warning(bossRecommendTaskExecutingMessage);
+const notifyCommunicationBlockedByTask = () => {
+  notify.warning(communicationBlockedMessage);
 };
 
 //处理已读
@@ -1096,7 +1111,10 @@ const handleIsReadData = async (resume) => {
 
 //处理详情
 const handleViewDetail = (resume) => {
-  console.log('详情信息2',resume)
+  console.log('简历详情查看', {
+    resumeId: maskLogIdentifier(resume?.resumeBlindId || resume?.id),
+    channel: resume?.channel
+  })
   const channelInfo = getChannelServiceConfig.value.find(item => item.channel === resume.channel);
   if(channelInfo){
     channelInfo.fn(resume);
@@ -1139,7 +1157,10 @@ const sendResumeByFileId = async (resume, action) => {
         if (fileId) break;
       }
     } catch (error) {
-      console.warn("读取候选人 fileId 映射失败（忽略）:", error?.message || error);
+      console.warn(
+        "读取候选人 fileId 映射失败（忽略）:",
+        summarizeErrorForLog(error)
+      );
       logIhrAction(action, "prepare:file-id-map-error", {
         message: error?.message || String(error)
       });

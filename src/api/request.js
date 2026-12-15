@@ -1,7 +1,9 @@
 import axios from "axios";
+import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../util/runtimeLog";
 import { Notify, Dialog } from 'quasar';
 import notify from "../util/notify";
 import Cookies from "js-cookie";
+import { summarizeErrorForLog } from "../util/logRedaction";
 
 // 直接使用硬编码的基础URL，因为环境变量可能不可用
 const baseURL = process.env.VUE_APP_API_BASE_URL;
@@ -17,18 +19,40 @@ const service = axios.create({
 
 // ✅ 请求拦截器：每次请求都加上 satoken
 service.interceptors.request.use(config => {
+  const path = String(config.url || "").split(/[?#]/, 1)[0];
+  const body = config.data || {};
+  const task = body.taskId ?? body.searchTaskId ?? body.currentTaskId ?? /\/task\/(\d+)(?:\/|$)/.exec(path)?.[1];
+  const channel = body.taskChannelId ?? /\/taskChannel\/(\d+)(?:\/|$)/.exec(path)?.[1];
+  if (task || channel || /\/(?:ai-recruit\/task|search\/taskChannel)\//.test(path)) {
+    config.runtimeLogContext = captureRuntimeTask(task, channel);
+  }
   const token = Cookies.get('satoken')
   if (token) {
     config.headers['satoken'] = token  // 你也可以用 Authorization 或其他名称
   }
   return config
 }, error => {
-  return Promise.reject(error)
-})
+  throw error
+}, { synchronous: true })
+
+// 路径只用于选择固定的操作名，不记录原始 URL、查询参数或请求体。
+function requestStep(url = "") {
+  const path = String(url).split(/[?#]/, 1)[0];
+  if (path.endsWith("/prefilter-batch")) return "http.prefilter";
+  if (path.endsWith("/channel-state")) return "http.channelState";
+  if (path.endsWith("/heartbeat")) return "http.heartbeat";
+  if (path.endsWith("/candidate-action-result")) return "http.actionReport";
+  return "http.request";
+}
 
 // 结果集处理器
 service.interceptors.response.use(
     res => {
+        if (res.status !== 200 || !res.data || res.data.success === "fail") {
+          runtimeEvent("client", requestStep(res.config?.url), "FAILED", {
+            ...res.config?.runtimeLogContext, httpStatus: res.status, errorCode: res.data?.errorCode || "INVALID_RESPONSE"
+          });
+        }
         if(res.status===200){
             return validateError(res.data);
         }else{
@@ -37,6 +61,7 @@ service.interceptors.response.use(
         }
     },
     err => {
+        runtimeFailure("client", requestStep(err?.config?.url), err, { ...err?.config?.runtimeLogContext, errorCode: "TRANSPORT_FAILED" });
         console.log("服务异常,请联系管理员")
         errorAlert("服务异常","请联系管理员");
         return Promise.reject(err);
@@ -71,11 +96,10 @@ const validateError=(responseData)=>{
         if(responseData.success==='success'){
             return responseData;
         }else{
-            // 业务侧失败：把后端真实响应打到 console，方便排查（拦截器之前只 log 通用文案，
-            // 业务方拿到的是 undefined，看不到 code/message/data 之类的具体错误原因）
+            // 业务侧失败只输出稳定错误字段，避免完整响应中的 token、PII 或业务正文进入日志。
             console.warn(
-              '[request.js] 后端业务失败 success!==success | 完整响应=',
-              responseData
+              '[request.js] 后端业务失败 success!==success',
+              summarizeErrorForLog(responseData)
             );
 
             // token 失效 → 弹 IhrAuthModal 让用户重新授权（客户端模式）

@@ -53,6 +53,12 @@
  */
 
 import { app, ipcMain, session, shell, type Session } from 'electron'
+import {
+  maskLogIdentifier,
+  sanitizeLogText,
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from './util/logRedaction'
 import { tabManager } from './TabManager'
 import { loadStoredLauncherData, saveStoredLauncherData } from './util/launcherStore'
 
@@ -112,7 +118,9 @@ function normalizeManageUrl(url: string): string {
   if (!trimmed) return trimmed
   if (isDevOrQaHost(trimmed)) {
     if (trimmed !== QA_FALLBACK_URL) {
-      console.log(`[ihrBridge] manage URL normalized: ${trimmed} → ${QA_FALLBACK_URL}`)
+      console.log(
+        `[ihrBridge] manage URL normalized: ${sanitizeLogUrl(trimmed)} → ${sanitizeLogUrl(QA_FALLBACK_URL)}`
+      )
     }
     return QA_FALLBACK_URL
   }
@@ -142,7 +150,7 @@ function resolveInitialManageUrl(): string {
 function manageUrl(): string {
   if (_manageUrl !== null) return _manageUrl
   _manageUrl = resolveInitialManageUrl()
-  console.log(`[ihrBridge] manage URL initialized: ${_manageUrl}`)
+  console.log(`[ihrBridge] manage URL initialized: ${sanitizeLogUrl(_manageUrl)}`)
   return _manageUrl
 }
 
@@ -163,7 +171,9 @@ export function setManageUrl(url: string | null | undefined): void {
   if (!normalized) return
   const current = manageUrl()
   if (normalized === current) return
-  console.log(`[ihrBridge] manageUrl updated: ${current} → ${normalized}`)
+  console.log(
+    `[ihrBridge] manageUrl updated: ${sanitizeLogUrl(current)} → ${sanitizeLogUrl(normalized)}`
+  )
   _manageUrl = normalized
   manageSes = null
   saveStoredLauncherData({ ihrManageUrl: normalized, source: 'setManageUrl' })
@@ -183,6 +193,15 @@ export function getManageUrl(): string {
 let _accessToken: string | null = null
 /** ms 时间戳；0 表示未知（按"过期"处理） */
 let _accessTokenExpireAt = 0
+/** 每次 accessToken 变化递增，用于隔离旧 token 的迟到失败。 */
+let _accessTokenGeneration = 0
+let _reportedAuthFailureGeneration: number | null = null
+
+function advanceAccessTokenGeneration(): number {
+  _accessTokenGeneration += 1
+  _reportedAuthFailureGeneration = null
+  return _accessTokenGeneration
+}
 
 function parseExpireAt(raw: string | number | null | undefined): number {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
@@ -210,6 +229,7 @@ export function setAccessToken(
   if (!token) {
     _accessToken = null
     _accessTokenExpireAt = 0
+    advanceAccessTokenGeneration()
     saveStoredLauncherData({
       accessToken: null,
       accessTokenExpireAt: null,
@@ -218,8 +238,11 @@ export function setAccessToken(
     console.log('[ihrBridge] accessToken cleared')
     return
   }
+  const parsedExpireAt = parseExpireAt(expireAt)
+  const tokenChanged = _accessToken !== token || _accessTokenExpireAt !== parsedExpireAt
   _accessToken = token
-  _accessTokenExpireAt = parseExpireAt(expireAt)
+  _accessTokenExpireAt = parsedExpireAt
+  if (tokenChanged) advanceAccessTokenGeneration()
   saveStoredLauncherData({
     accessToken: token,
     accessTokenExpireAt: _accessTokenExpireAt,
@@ -237,7 +260,12 @@ export function setAccessToken(
  *   - 否则尝试从持久化恢复（启动冷启动场景）
  *   - 剩余时间 ≤ ACCESS_TOKEN_REFRESH_BUFFER_MS 视为已过期，需要重新走 client/launch
  */
-function getAccessToken(): { token: string | null; expireAt: number; expired: boolean } {
+function getAccessToken(): {
+  token: string | null
+  expireAt: number
+  expired: boolean
+  tokenGeneration: number
+} {
   if (!_accessToken) {
     try {
       const stored = loadStoredLauncherData()
@@ -249,6 +277,7 @@ function getAccessToken(): { token: string | null; expireAt: number; expired: bo
       ) {
         _accessToken = stored.accessToken
         _accessTokenExpireAt = stored.accessTokenExpireAt
+        advanceAccessTokenGeneration()
         console.log(
           `[ihrBridge] accessToken restored from disk (remain=${Math.floor((_accessTokenExpireAt - Date.now()) / 1000)}s)`
         )
@@ -259,7 +288,12 @@ function getAccessToken(): { token: string | null; expireAt: number; expired: bo
   }
   const expired =
     !_accessToken || Date.now() >= _accessTokenExpireAt - ACCESS_TOKEN_REFRESH_BUFFER_MS
-  return { token: _accessToken, expireAt: _accessTokenExpireAt, expired }
+  return {
+    token: _accessToken,
+    expireAt: _accessTokenExpireAt,
+    expired,
+    tokenGeneration: _accessTokenGeneration
+  }
 }
 
 /** 给 SPA / Devtools 的诊断信息（不暴露 token 本体，避免日志泄露） */
@@ -268,13 +302,15 @@ export function getAccessTokenStatus(): {
   expireAt: number
   remainMs: number
   expired: boolean
+  tokenGeneration: number
 } {
-  const { token, expireAt, expired } = getAccessToken()
+  const { token, expireAt, expired, tokenGeneration } = getAccessToken()
   return {
     hasToken: !!token,
     expireAt,
     remainMs: expireAt > 0 ? Math.max(0, expireAt - Date.now()) : 0,
-    expired
+    expired,
+    tokenGeneration
   }
 }
 
@@ -298,7 +334,72 @@ interface IhrApiResult<T = unknown> {
   data?: T
   httpStatus?: number
   /** 'NOT_LOGGED_IN' 表示需要引导用户登录 manage */
-  errorCode?: 'NOT_LOGGED_IN' | 'NETWORK' | 'PARSE' | 'OTHER'
+  errorCode?: 'NOT_LOGGED_IN' | 'AUTH_EXPIRED' | 'NETWORK' | 'PARSE' | 'OTHER'
+}
+
+interface RecruitAuthExpiredEvent {
+  tokenGeneration: number
+  code?: number | string
+  message: string
+  httpStatus?: number
+  sourcePath: string
+  occurredAt: number
+}
+
+const RECRUIT_AUTH_ERROR_CODES = new Set(['9084', '9085', '9090', '9500'])
+const RECRUIT_AUTH_ERROR_MESSAGES = new Set([
+  '请求参数中必须含有accessToken',
+  '无效的accessToken',
+  '链接已失效',
+  '认证过期，请重新登录'
+])
+
+export function isRecruitAuthFailureResponse(input: {
+  httpStatus?: number
+  code?: number | string | null
+  message?: string | null
+}): boolean {
+  const httpStatus = Number(input.httpStatus)
+  if (httpStatus === 401 || httpStatus === 403) return true
+  const code = String(input.code ?? '').trim()
+  if (RECRUIT_AUTH_ERROR_CODES.has(code)) return true
+  return code === '0' && RECRUIT_AUTH_ERROR_MESSAGES.has(String(input.message ?? '').trim())
+}
+
+function notifyRecruitAuthExpired(input: {
+  tokenGeneration: number
+  code?: number | string
+  message: string
+  httpStatus?: number
+  sourcePath: string
+}): void {
+  if (input.tokenGeneration !== _accessTokenGeneration) {
+    console.warn('[ihrBridge] ignored stale recruit auth failure', {
+      eventGeneration: input.tokenGeneration,
+      currentGeneration: _accessTokenGeneration,
+      sourcePath: sanitizeLogUrl(input.sourcePath)
+    })
+    return
+  }
+  if (_reportedAuthFailureGeneration === input.tokenGeneration) return
+  const homeWc = tabManager.getHomeWebContents()
+  if (!homeWc || homeWc.isDestroyed()) return
+  const event: RecruitAuthExpiredEvent = {
+    tokenGeneration: input.tokenGeneration,
+    code: input.code,
+    message: input.message,
+    httpStatus: input.httpStatus,
+    sourcePath: sanitizeLogUrl(input.sourcePath),
+    occurredAt: Date.now()
+  }
+  _reportedAuthFailureGeneration = input.tokenGeneration
+  console.warn('[ihrBridge] recruit authentication expired, notifying home SPA', {
+    tokenGeneration: event.tokenGeneration,
+    code: event.code ?? '-',
+    httpStatus: event.httpStatus ?? '-',
+    sourcePath: event.sourcePath
+  })
+  homeWc.send('ihrBridge:authExpired', event)
 }
 
 function ok<T>(data: T, code: number | string = 0): IhrApiResult<T> {
@@ -334,7 +435,8 @@ function getManageSession(): Session {
  */
 async function manageFetch<T = unknown>(
   pathOrUrl: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  authContext?: { tokenGeneration: number; sourcePath: string }
 ): Promise<IhrApiResult<T>> {
   const url = pathOrUrl.startsWith('http')
     ? pathOrUrl
@@ -350,8 +452,10 @@ async function manageFetch<T = unknown>(
     }
     const res = await ses.fetch(url, { ...init, headers })
     if (res.status === 401 || res.status === 403) {
-      return fail('未登录 i 人事工作台，请先登录', {
-        errorCode: 'NOT_LOGGED_IN',
+      const message = '招聘授权已失效，请重新登录后继续任务'
+      if (authContext) notifyRecruitAuthExpired({ ...authContext, httpStatus: res.status, message })
+      return fail(message, {
+        errorCode: 'AUTH_EXPIRED',
         httpStatus: res.status
       })
     }
@@ -367,6 +471,28 @@ async function manageFetch<T = unknown>(
     }
     if (body && typeof body === 'object' && 'code' in body) {
       const json = body as { code: number | string; data?: T; message?: string }
+      if (
+        isRecruitAuthFailureResponse({
+          httpStatus: res.status,
+          code: json.code,
+          message: json.message
+        })
+      ) {
+        const message = '招聘授权已失效，请重新登录后继续任务'
+        if (authContext) {
+          notifyRecruitAuthExpired({
+            ...authContext,
+            httpStatus: res.status,
+            code: json.code,
+            message: json.message || message
+          })
+        }
+        return fail(message, {
+          code: json.code,
+          httpStatus: res.status,
+          errorCode: 'AUTH_EXPIRED'
+        })
+      }
       if (json.code === 0 || json.code === '0') {
         return ok(json.data as T, json.code)
       }
@@ -391,68 +517,51 @@ async function manageFetch<T = unknown>(
  */
 async function noauthFetch<T = unknown>(
   subPath: string,
-  init: RequestInit = {},
-  options: { structuredLog?: boolean } = {}
+  init: RequestInit = {}
 ): Promise<IhrApiResult<T>> {
-  const { token, expired, expireAt } = getAccessToken()
+  const { token, expired, expireAt, tokenGeneration } = getAccessToken()
   if (!token || expired) {
     console.warn(
       `[ihrBridge] noauth/${subPath} blocked: hasToken=${!!token} expired=${expired} expireAt=${expireAt}`
     )
-    return fail('客户端访问令牌缺失或已过期，请回到招聘工作台重新打开 i 快招', {
-      errorCode: 'NOT_LOGGED_IN'
+    const message = '客户端访问令牌缺失或已过期，请回到招聘工作台重新打开 i 快招'
+    notifyRecruitAuthExpired({
+      tokenGeneration,
+      message,
+      sourcePath: `${IHR_NOAUTH_BASE}/${subPath.replace(/^\//, '')}`
+    })
+    return fail(message, {
+      errorCode: 'AUTH_EXPIRED'
     })
   }
   const path = `${IHR_NOAUTH_BASE}/${subPath.replace(/^\//, '')}`
   const remainMs = Math.max(0, expireAt - Date.now())
-  // 入参全量打印（开发期排查 9001 / 字段缺失类业务错误用）
-  // FormData 没法直接序列化，单独标注
-  let bodyPreview = ''
+  // 入参只记录体积和形态，业务正文可能包含候选人、画像和分配职位信息。
+  let bodyBytes = 0
+  let bodyKind = 'none'
   try {
     if (typeof init.body === 'string') {
-      bodyPreview = `${init.body} (${init.body.length}B)`
+      bodyBytes = Buffer.byteLength(init.body, 'utf8')
+      bodyKind = 'string'
     } else if (init.body instanceof FormData) {
-      bodyPreview = '[FormData]'
-    }
-  } catch {
-    /* ignore */
-  }
-  // token 脱敏：只露前 8 位，方便排查时跟父页 / DevTools 拿到的对比，
-  // 又不会把完整 JWT 打到日志 / 截图 / 工单里（doc 07 §9.3）
-  const tokenPreview = token.length > 12 ? `${token.slice(0, 8)}…(len=${token.length})` : '***'
-  console.log(
-    `[ihrBridge] → ${init.method ?? 'GET'} ${manageUrl()}${path}?accessToken=${tokenPreview} (remain=${Math.floor(remainMs / 1000)}s)`
-  )
-  if (bodyPreview) {
-    let bodyLog: unknown = bodyPreview
-    if (options.structuredLog && typeof init.body === 'string') {
-      try {
-        bodyLog = JSON.parse(init.body)
-      } catch {
-        bodyLog = init.body
-      }
-    }
-    console.log('[ihrBridge]   body:', bodyLog)
-  }
-  const result = await manageFetch<T>(appendAccessTokenQuery(path, token), init)
-  // response data 摘要（业务排查"接口 code=0 但数据没落库"时关键）
-  let dataPreview = ''
-  try {
-    if (result.data !== undefined && result.data !== null) {
-      const json = JSON.stringify(result.data)
-      // 4000B 已经能完整看到 addPools 一条 newResumeInfos 末尾的 success 字段；
-      // 真有超大 response（>4000B 业务字段）再调，避免 stdout 被刷屏
-      dataPreview = json.length > 4000 ? json.slice(0, 4000) + `…(${json.length}B)` : json
+      bodyKind = 'FormData'
     }
   } catch {
     /* ignore */
   }
   console.log(
-    `[ihrBridge] ← noauth/${subPath} success=${result.success} code=${result.code} http=${result.httpStatus ?? '-'} message=${result.message ?? '-'}`
+    `[ihrBridge] → ${init.method ?? 'GET'} ${sanitizeLogUrl(`${manageUrl()}${path}`)}` +
+      ` accessToken=<redacted> (remain=${Math.floor(remainMs / 1000)}s)`
   )
-  if (dataPreview) {
-    console.log('[ihrBridge]   data:', options.structuredLog ? result.data : dataPreview)
-  }
+  if (bodyKind !== 'none') console.log(`[ihrBridge]   body kind=${bodyKind} bytes=${bodyBytes}`)
+  const result = await manageFetch<T>(appendAccessTokenQuery(path, token), init, {
+    tokenGeneration,
+    sourcePath: path
+  })
+  console.log(
+    `[ihrBridge] ← noauth/${subPath} success=${result.success} code=${result.code}` +
+      ` http=${result.httpStatus ?? '-'} message=${sanitizeLogText(result.message ?? '-')}`
+  )
   return result
 }
 
@@ -538,17 +647,15 @@ export async function syncCookiesFromLauncher(cookieStr: string | undefined | nu
 async function getApplicationPosition(): Promise<IhrApiResult<unknown>> {
   console.log('[ihrBridge] getApplicationPosition 查询 i 人事在招职位')
   const result = await noauthFetch<unknown>('application/position', { method: 'GET' })
-  console.log(
-    '[API-TRACE] GET /candidate/AiManager/client/noauth/application/position 原始返回值:',
-    JSON.stringify(result)
-  )
   const list = Array.isArray(result.data) ? result.data : []
   const positionIds = list
     .map((item) => item?.headcountId ?? item?.positionId)
     .filter((id) => id != null && id !== '')
   console.log(
     `[ihrBridge] getApplicationPosition 结果: success=${result.success} count=${list.length}` +
-      (positionIds.length ? ` ids=${JSON.stringify(positionIds)}` : '')
+      (positionIds.length
+        ? ` ids=${positionIds.map((id) => maskLogIdentifier(id)).join(',')}`
+        : '')
   )
   if (!result.success) {
     console.warn(
@@ -569,23 +676,25 @@ async function hasAuthority(): Promise<IhrApiResult<unknown>> {
 
 async function batchGetPositionDetailByIds(ids: string[]): Promise<IhrApiResult<unknown>> {
   console.log(
-    `[ihrBridge] batchGetPositionDetailByIds 查询职位详情: count=${ids.length} ids=${JSON.stringify(ids)}`
+    `[ihrBridge] batchGetPositionDetailByIds 查询职位详情: count=${ids.length} ids=${ids
+      .map((id) => maskLogIdentifier(id))
+      .join(',')}`
   )
   const result = await noauthFetch<unknown>('headcount/v2/batch/getDetailByIds', {
     method: 'POST',
     body: JSON.stringify(ids)
   })
-  console.log(
-    '[API-TRACE] POST /candidate/AiManager/client/noauth/headcount/v2/batch/getDetailByIds 原始返回值:',
-    JSON.stringify(result)
-  )
   const list = Array.isArray(result.data) ? result.data : []
   const headcountIds = list
     .map((item) => item?.headcountBasic?.headcountId)
     .filter((id) => id != null && id !== '')
   console.log(
     `[ihrBridge] batchGetPositionDetailByIds 结果: success=${result.success} count=${list.length}` +
-      (headcountIds.length ? ` headcountIds=${JSON.stringify(headcountIds)}` : '')
+      (headcountIds.length
+        ? ` headcountIds=${headcountIds
+            .map((id) => maskLogIdentifier(id))
+            .join(',')}`
+        : '')
   )
   if (!result.success) {
     console.warn(
@@ -597,14 +706,18 @@ async function batchGetPositionDetailByIds(ids: string[]): Promise<IhrApiResult<
 
 async function assignPositions(req: Record<string, unknown>): Promise<IhrApiResult<unknown>> {
   const phase = req?.isSelectPosition === true ? 'phase-2' : 'phase-1'
-  console.info(`[IHR Action][ihrBridge] assignPositions:${phase}:request`, req)
+  console.info(`[IHR Action][ihrBridge] assignPositions:${phase}:request`, {
+    resumeInfoCount: Array.isArray(req?.resumeInfo) ? req.resumeInfo.length : 0,
+    isSelectPosition: req?.isSelectPosition === true
+  })
   const result = await noauthFetch<unknown>('import', {
     method: 'POST',
     body: JSON.stringify(req)
-  }, {
-    structuredLog: true
   })
-  console.info(`[IHR Action][ihrBridge] assignPositions:${phase}:response`, result)
+  console.info(`[IHR Action][ihrBridge] assignPositions:${phase}:response`, {
+    success: result.success,
+    code: result.code
+  })
   return result
 }
 
@@ -660,7 +773,7 @@ async function uploadFile(arg: {
   const mime = arg.mime ?? 'application/octet-stream'
   const byteLength = arg.arrayBuffer.byteLength
   console.log(
-    `[任务流程] [ihrBridge] uploadFile >>> resume/upload | name=${arg.name} bytes=${byteLength} mime=${mime}`
+    `[任务流程] [ihrBridge] uploadFile >>> resume/upload | name=${maskLogIdentifier(arg.name)} bytes=${byteLength} mime=${mime}`
   )
   const fd = new FormData()
   fd.append('file', new Blob([arg.arrayBuffer], { type: mime }), arg.name)
@@ -674,7 +787,7 @@ async function uploadFile(arg: {
     const cost = Date.now() - startedAt
     if (result?.success) {
       console.log(
-        `[任务流程] [ihrBridge] uploadFile <<< ok ${cost}ms | fileId=${fileId || '(empty)'} bytes=${byteLength}`
+        `[任务流程] [ihrBridge] uploadFile <<< ok ${cost}ms | fileId=${maskLogIdentifier(fileId) || '(empty)'} bytes=${byteLength}`
       )
     } else {
       console.warn(
@@ -685,8 +798,8 @@ async function uploadFile(arg: {
   } catch (e) {
     const cost = Date.now() - startedAt
     console.warn(
-      `[任务流程] [ihrBridge] uploadFile !!! exception ${cost}ms | name=${arg.name} bytes=${byteLength} error=`,
-      e
+      `[任务流程] [ihrBridge] uploadFile !!! exception ${cost}ms | name=${maskLogIdentifier(arg.name)} bytes=${byteLength} error=`,
+      summarizeErrorForLog(e)
     )
     throw e
   }
@@ -711,10 +824,12 @@ async function getCandidateFileInfo(fileId: string): Promise<IhrApiResult<Candid
     `file/info?fileId=${encodeURIComponent(normalizedFileId)}`,
     { method: 'GET' }
   )
-  console.log(
-    '[API-TRACE] GET /candidate/AiManager/client/noauth/file/info 原始返回值:',
-    JSON.stringify(result)
-  )
+  console.log('[ihrBridge] file/info response summary:', {
+    success: result.success,
+    hasFileUrl: !!result.data?.fileUrl,
+    fileSize: result.data?.fileSize ?? '-',
+    contentType: result.data?.contentType ?? '-'
+  })
   if (result.success && !result.data?.fileUrl) {
     return fail('文件信息缺少 fileUrl', { errorCode: 'PARSE' })
   }
@@ -750,7 +865,7 @@ async function checkManageAuth(): Promise<{
     result.cookieCount = cookies.length
     result.hasCookies = cookies.length > 0
   } catch (e) {
-    console.warn('[ihrBridge] checkManageAuth failed', e)
+    console.warn('[ihrBridge] checkManageAuth failed', summarizeErrorForLog(e))
   }
   return result
 }
@@ -778,14 +893,18 @@ function openManageLoginTab(opts: { useSystemBrowser?: boolean; loginPath?: stri
     tabManager.openOrActivateSiteTab('ihr-manage', url)
     return { ok: true, manageUrl: url, via: 'clientTab' }
   } catch (e) {
-    return { ok: false, manageUrl: base, message: (e as Error).message }
+    return {
+      ok: false,
+      manageUrl: base,
+      message: summarizeErrorForLog(e).message
+    }
   }
 }
 
 // =============== IPC 注册 ===============
 
 export function registerIhrBridgeIpc(): void {
-  console.log(`[ihrBridge] init: manage URL = ${manageUrl()}`)
+  console.log(`[ihrBridge] init: manage URL = ${sanitizeLogUrl(manageUrl())}`)
 
   ipcMain.handle('ihrBridge:getApplicationPosition', () => getApplicationPosition())
   ipcMain.handle('ihrBridge:hasAuthority', () => hasAuthority())

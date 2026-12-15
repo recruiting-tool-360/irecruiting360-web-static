@@ -1,4 +1,5 @@
 import notify from "src/util/notify";
+import { summarizeErrorForLog } from "src/util/logRedaction";
 
 export const fetchStream = async (url, data, onMessage, onError, endStream, abortController) => {
   try {
@@ -103,7 +104,7 @@ export const fetchStream = async (url, data, onMessage, onError, endStream, abor
 
     finishStream();
   } catch (error) {
-    console.log(error);
+    console.error("Stream request failed:", summarizeErrorForLog(error));
 
     // 检查是否是中断错误
     if (error.name === "AbortError") {
@@ -115,7 +116,7 @@ export const fetchStream = async (url, data, onMessage, onError, endStream, abor
     if (onError) {
       onError(error);
     } else {
-      console.error("Stream error:", error);
+      console.error("Stream error:", summarizeErrorForLog(error));
     }
     notify.error("AI服务异常，请联系管理员");
   }

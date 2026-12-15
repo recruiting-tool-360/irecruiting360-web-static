@@ -38,7 +38,7 @@ export function notifyError(message, options = {}) {
  * @param {Object} options - 额外选项
  */
 export function notifyWarning(message, options = {}) {
-  Notify.create({
+  return Notify.create({
     color: 'orange-6',
     message,
     position: 'top',

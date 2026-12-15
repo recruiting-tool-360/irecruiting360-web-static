@@ -51,6 +51,8 @@ import notify from 'src/util/notify';
 import Cookies from 'js-cookie';
 
 import { isElectronClient } from 'src/util/openChannelLoginUrl';
+import { ensureAiRecruitClientSession } from 'src/util/aiRecruitClientSession';
+import { summarizeErrorForLog } from 'src/util/logRedaction';
 
 const router = useRouter();
 const store = useStore();
@@ -155,10 +157,38 @@ const doSSOLogin = async (iframeMessage) => {
         let { data, success } = await getUserInfo();
         if (success && success === 'success') {
           store.commit('changeUserInfo', data);
+          if (isElectronClient()) {
+            store.commit('setLastRecruitCompanyId', companyId || '');
+            try {
+              const authorizationRecovered = Boolean(
+                store.state.AiRecruitClient?.recruitAuthFailure?.code
+              );
+              await ensureAiRecruitClientSession({
+                store,
+                userInfo: data,
+                recruitCompanyId: companyId,
+                force: authorizationRecovered,
+                authorizationRecovered
+              });
+            } catch (sessionError) {
+              console.error(
+                '[SSOLogin] AI 寻聘客户端会话创建失败:',
+                summarizeErrorForLog(sessionError)
+              );
+              notify.warning(
+                sessionError?.message || 'AI 寻聘客户端会话创建失败，部分自动任务暂不可用'
+              );
+              if (store.state.AiRecruitClient?.recruitAuthFailure?.code) {
+                store.commit('setIhrAuthModalVisible', true);
+              }
+            }
+          }
         }
 
         // ★ SSO 登录成功 = 已正确授权进入主页 → 关掉可能残留的 i 人事授权弹框
-        store.commit('setIhrAuthModalVisible', false);
+        if (!store.state.AiRecruitClient?.recruitAuthFailure?.code) {
+          store.commit('setIhrAuthModalVisible', false);
+        }
 
         // ★ 记录本次 SSO 成功登录使用的 ssoConfig.userConfig 序列化字符串
         //   下次客户端运行中收到 deep link 时，MainLayout 用它跟 incoming key 比对
@@ -199,11 +229,11 @@ const doSSOLogin = async (iframeMessage) => {
             router.push('/');
           } else {
             notify.error(chatResponse.errorMessage || '创建聊天失败');
-            console.error('创建聊天失败:', chatResponse);
+            console.error('创建聊天失败:', summarizeErrorForLog(chatResponse));
             loading.value = false;
           }
         } catch (chatError) {
-          console.error('创建聊天时发生错误:', chatError);
+          console.error('创建聊天时发生错误:', summarizeErrorForLog(chatError));
           notify.error('创建聊天时发生错误');
           setTimeout(() => {
             router.push('/');
@@ -211,7 +241,7 @@ const doSSOLogin = async (iframeMessage) => {
         }
       } else {
         notify.error(loginResponse.errorMessage || 'SSO登录失败');
-        console.error('SSO登录失败:', loginResponse);
+        console.error('SSO登录失败:', summarizeErrorForLog(loginResponse));
         loading.value = false;
       }
     } else {
@@ -219,7 +249,7 @@ const doSSOLogin = async (iframeMessage) => {
       loading.value = false;
     }
   } catch (error) {
-    console.error('SSO登录过程中发生错误:', error);
+    console.error('SSO登录过程中发生错误:', summarizeErrorForLog(error));
     notify.error('登录过程中发生错误');
     loading.value = false;
   }
@@ -247,14 +277,14 @@ async function rebuildPositionList(positionIds) {
       return [];
     }
     const res = await ihrBridge.getApplicationPosition();
-    console.log(
-      "[API-TRACE] GET /candidate/AiManager/client/noauth/application/position 返回值:",
-      res
-    );
     const all =
       res?.success && Array.isArray(res?.data)
         ? filterNonDeletedApplicationPositions(res.data)
         : [];
+    console.log(
+      '[API-TRACE] GET /candidate/AiManager/client/noauth/application/position',
+      { success: res?.success === 'success', count: all.length }
+    );
     const idSet = new Set(positionIds);
     const filtered = all.filter((item) => idSet.has(item.headcountId));
     // ★ application/position 不带 jd → 在这里批量拉职位详情算出 JD，
@@ -268,7 +298,7 @@ async function rebuildPositionList(positionIds) {
       jd: jdMap[String(item.headcountId)] || ''
     }));
   } catch (e) {
-    console.error('[SSOLogin] rebuildPositionList failed:', e);
+    console.error('[SSOLogin] rebuildPositionList failed:', summarizeErrorForLog(e));
     return [];
   }
 }
@@ -331,7 +361,10 @@ async function consumeClientHandover() {
       return true;
     }
   } catch (err) {
-    console.error('[SSOLogin] consumeClientHandover error:', err);
+    console.error(
+      '[SSOLogin] consumeClientHandover error:',
+      summarizeErrorForLog(err)
+    );
   }
   return false;
 }

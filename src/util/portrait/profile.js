@@ -18,6 +18,37 @@ function isPlainObject(v) {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+const TAG_GROUP_BY_DIMENSION = {
+  PROFESSIONAL_SKILLS: "professional_skills",
+  SOFT_SKILLS: "soft_skills",
+  WORK_EXPERIENCE: "work_experience_tags"
+};
+
+function firstTagContent(...sources) {
+  for (const source of sources) {
+    const tags = parseProfileJson(source);
+    if (Array.isArray(tags)) return tags;
+    if (!isPlainObject(tags)) continue;
+    const items = [];
+    for (const dimension of DIMENSIONS) {
+      const entries = tags[TAG_GROUP_BY_DIMENSION[dimension.key]];
+      if (!Array.isArray(entries)) continue;
+      const item = createDefaultItem(dimension);
+      const names = entries.flatMap((entry) => {
+        if (typeof entry === "string") return [entry];
+        const display = displayOf(entry);
+        return display.length ? display : [entry?.name || entry?.normalized_name];
+      });
+      setDisplay(item, [...new Set(names.filter(Boolean))]);
+      setSelected(item, entries.flatMap(selectedOf));
+      item.evidence = [...new Set(entries.map((entry) => entry?.evidence).filter(Boolean))].join("；") || null;
+      items.push(item);
+    }
+    if (items.length) return items;
+  }
+  return null;
+}
+
 /** 兼容 string / array 两种形态（后端 structuredContent 有时是 JSON 字符串） */
 export function safeParseArray(value) {
   if (Array.isArray(value)) return value;
@@ -86,7 +117,7 @@ export function extractProfile(source) {
     root.structured,
     root.structuredContent
   );
-  const tagContent = firstProfileArray(
+  const tagContent = firstTagContent(
     wrapper.tagContent,
     wrapper.tagContentContent,
     nested.tagContent,
@@ -97,7 +128,7 @@ export function extractProfile(source) {
 
   const profile = { ...nested };
   if (structured.length) profile.structured = structured;
-  if (tagContent.length) profile.tagContent = tagContent;
+  if (tagContent) profile.tagContent = tagContent;
   return profile;
 }
 

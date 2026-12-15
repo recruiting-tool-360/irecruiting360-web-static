@@ -125,6 +125,13 @@ export default {
     bossLoginWatcherActive: false,
 
     /**
+     * 常驻 BOSS 登录监视是否已经返回过当前登录态。
+     * login=false 既可能是已确认未登录，也可能是刷新后的初始值；只有本标记为 true
+     * 才能把 false 当作真实退出态展示。
+     */
+    bossLoginStateKnown: false,
+
+    /**
      * 51job 登录态是否由「get_user_info 10s 轮询监视」(job51LoginWatcher) 接管。
      * 开启后 AISearch 的 checkChannelLoginStatus / 静默 refreshChannelLogin 不再覆盖 JOB51 登录态，
      * 避免老的 job51UserStatus（property/签名校验）偶发失败把轮询判定的"已登录"冲回"未登录"。
@@ -243,6 +250,10 @@ export default {
         },
         setBossLoginWatcherActive(state, value) {
             state.bossLoginWatcherActive = !!value;
+            if (!value) state.bossLoginStateKnown = false;
+        },
+        setBossLoginStateKnown(state, value) {
+            state.bossLoginStateKnown = !!value;
         },
         setJob51LoginWatcherActive(state, value) {
             state.job51LoginWatcherActive = !!value;
@@ -265,6 +276,9 @@ export default {
         },
         getBossLoginWatcherActive(state) {
             return state.bossLoginWatcherActive === true;
+        },
+        getBossLoginStateKnown(state) {
+            return state.bossLoginStateKnown === true;
         },
         getJob51LoginWatcherActive(state) {
             return state.job51LoginWatcherActive === true;

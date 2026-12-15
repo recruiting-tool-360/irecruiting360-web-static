@@ -13,6 +13,10 @@
  *
  * 后续如果需要监听 AI_TASK 消息，应该挂到通用 SSE 的 message 流上过滤 scenario=AI_TASK。
  */
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 /** 全局单例：同一时间最多一个任务 SSE 连接（业务串行约束） */
 class TaskSseClient {
@@ -63,7 +67,7 @@ class TaskSseClient {
       return Promise.reject(new Error("taskChannelId required"));
     }
     console.log(
-      `[任务流程] [taskSse] 旧 task/connect 已下架；任务主动执行，评分批次通知使用全局 SSE，taskChannelId=${taskChannelId}`
+      `[任务流程] [taskSse] 旧 task/connect 已下架；任务主动执行，评分批次通知使用全局 SSE，taskChannelId=${maskLogIdentifier(taskChannelId)}`
     );
     this.taskChannelId = taskChannelId; // 记录绑定，让 disconnect/isOpen 调用兼容
     // 立刻触发 open 事件，让 SearchTasks 中可能注册的 open 监听器收到
@@ -111,7 +115,10 @@ class TaskSseClient {
       try {
         cb(payload);
       } catch (e) {
-        console.error(`[任务流程] [taskSse] listener of '${event}' threw:`, e);
+        console.error(
+          `[任务流程] [taskSse] listener of '${event}' threw:`,
+          summarizeErrorForLog(e)
+        );
       }
     }
   }

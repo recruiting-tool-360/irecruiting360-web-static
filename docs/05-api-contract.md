@@ -457,6 +457,16 @@ GET /candidate/AiManager/client/noauth/application/position?accessToken=<local-j
 | `data.resultRoundNo` | `number` | 当前结果轮次 |
 | `data.visibleResultReset` | `boolean` | 是否清空了当前可见结果 |
 | `data.channels` | `array` | 生成后的任务渠道列表 |
+| `data.taskKind` | `string` | `SEARCH / REPLY`；AI 任务用于区分搜索和回复执行器 |
+| `data.aiRecruit` | `boolean` | 是否为 AI 寻聘任务；普通搜索任务为 `false` 或省略 |
+| `data.sourceTaskId` | `string(int64)` | 续搜或重搜关联的上游任务 ID |
+| `data.triggerSource` | `string` | `SYSTEM / USER_CLICK / FIRST_OPEN / CHAT` 等触发来源 |
+| `data.dayPlanId` | `string` | AI 寻聘日计划 ID |
+| `data.headcountId` | `string(int64)` | 招聘系统职位 ID |
+| `data.channelAccountId` | `string` | 渠道账号 ID |
+| `data.externalCompanyId` | `string` | 渠道外部公司 ID |
+| `data.businessDate` | `string(date)` | AI 寻聘业务日 |
+| `data.configSnapshotJson` | `string(json)` | AI 任务首次执行冻结的任务配置；普通任务不返回 |
 
 说明：`channelSubType` 与原有 `channel` 是同一业务含义。后端根据 `channelSubType` 临时映射旧 `SearchChannelEnum / resume_blind2.channel`，但不在新表增加兼容数字渠道字段。
 
@@ -472,6 +482,7 @@ GET /candidate/AiManager/client/noauth/application/position?accessToken=<local-j
 | `effectiveMaxResumeCount` | `number` | 推荐牛人实际用于估算的份数；`maxResumeCount` 缺失或为 `0` 时返回 `20`，非推荐渠道为空 |
 | `estimatedDurationMinutes` | `number` | 当前渠道贡献的预计时长，单位分钟；多个 `SEARCH` 渠道时只有第一个计入 `12` 分钟，其余为 `0` |
 | `status` | `string` | `WAITING / RUNNING / RESTING / COMPLETED / STOPPED / FAILED` |
+| `executionSnapshotJson` | `string(json)` | AI 手动任务的渠道执行快照，包含冻结筛选、职位绑定和权益上下文；普通任务为空 |
 
 说明：任务和渠道任务的接口返回、库表字段统一使用这一套状态枚举，不再做展示状态和落库状态映射。
 
@@ -500,7 +511,7 @@ GET /candidate/AiManager/client/noauth/application/position?accessToken=<local-j
 
 #### 返回体
 
-无当前任务时 `data=null`；有当前任务时返回字段同 `POST /search/task/create`，包含 `taskId / taskStatus / canExecuteNow / blockedReason / nextExecutableTime / channels`。
+无当前任务时 `data=null`；有当前任务时返回字段同 `POST /search/task/create`，包含 `taskId / taskKind / aiRecruit / triggerSource / dayPlanId / headcountId / channelAccountId / externalCompanyId / configSnapshotJson / taskStatus / canExecuteNow / blockedReason / nextExecutableTime / channels`。AI 任务的渠道列表还必须返回 `executionSnapshotJson`，桌面端恢复任务时不得用响应中的空字段覆盖本地已有冻结快照。
 
 门禁字段：
 
@@ -838,13 +849,20 @@ GET /candidate/AiManager/client/noauth/application/position?accessToken=<local-j
 | --- | --- | --- | --- |
 | `chatId` | `string` | 是 | 职位会话 ID |
 | `taskId` | `string(int64)` | 是 | 所属任务 |
-| `searchConditionId` | `string(int64)` | 是 | 实际搜索条件 |
+| `searchConditionId` | `string(int64)` | 条件必填 | 实际搜索条件；普通任务必填，AI 寻聘任务可省略并由后端按渠道、请求、会话初始条件顺序补齐 |
 | `businessChannel` | `string` | 是 | `SEARCH / RECOMMEND` |
 | `channelSubType` | `string` | 是 | 平台子类型，和 `taskChannel` 一致 |
 | `serializeChannel` | `string` | 是 | 旧 ihire 反序列化通道名 |
 | `filterByRead` | `boolean` | 否 | 是否过滤已读 |
 | `finished` | `boolean` | 否 | 是否确认本渠道结果已保存完毕；默认 `false`，只保存结果不推进渠道完成 |
 | `resultItems` | `array` | 条件必填 | 结果列表；`finished=true` 且无结果时可为空，用于完成零结果渠道 |
+
+说明：
+
+1. 普通搜索任务继续要求请求携带 `searchConditionId`，缺失时前端不得发送残缺请求。
+2. AI 自动任务的渠道 `searchConditionId` 和请求值都可能为空；此时后端先按当前用户和任务/渠道 `chatId` 查询会话，自动任务未命中时再按 `headcountId` 对应的 `conversation_history.position_id` 反查，使用 `initial_search_condition_id` 兼容旧 `condition_resume.search_condition_id NOT NULL` 字段。
+3. 该兼容值只用于结果关系行落库，不回写渠道任务，也不作为 AI 详情评分的权威画像来源。
+4. 渠道值优先于请求值，请求值优先于会话初始条件；三者都不存在且需要保存候选人时明确失败，不能静默返回成功。
 
 `resultItems[]` 字段：
 

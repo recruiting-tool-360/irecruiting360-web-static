@@ -7,6 +7,10 @@ import { performanceMonitor } from 'src/utils/performanceMonitor';
 import { getResumeFileConfig } from 'src/config/resumeFileConfig.js';
 import { minifyHtml, lightMinify, deepMinify } from 'src/utils/htmlMinifier.js';
 import { formatName } from 'src/util/index.js';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 
 // 清除HTML标签函数
@@ -275,7 +279,7 @@ export function bossDomGenerator() {
 
       return htmlContent;
     } catch (error) {
-      console.error('解析简历数据失败:', error);
+      console.error('解析简历数据失败:', summarizeErrorForLog(error));
       throw new Error('BOSS直聘简历数据解析失败，请稍后重试');
     }
   }
@@ -283,7 +287,7 @@ export function bossDomGenerator() {
   // 简历信息直接生成HTML文件
   const resumeGenerateHtmlFiles = async(resumes, isSingle) => {
     performanceMonitor.start('resumeGenerateHtmlFiles');
-    console.log('开始生成HTML文件...', resumes);
+    console.log('开始生成HTML文件...', { resumeCount: resumes.length });
     
     if(resumes.length <= 0) return {}
 
@@ -299,18 +303,22 @@ export function bossDomGenerator() {
 
     performanceMonitor.start('dataFetching');
     if(isSingle) {
-      console.log('单个相似简历模式开始获取数据...', resumes);
+      console.log('单个相似简历模式开始获取数据...', { resumeCount: resumes.length });
       result.data = await Promise.all(resumes.map(async (item) => {
         return {
           resumeBlindId: item.id,
           content: JSON.stringify(await bossFindJobDetail(item)),
         }
       }))
-      console.log('单个相似简历模式获取到简历数据:', result);
+      console.log('单个相似简历模式获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }else {
       console.log('批量简历开始获取简历数据...');
       result = await getResumeBlindList(Object.keys(maps))
-      console.log('批量简历获取到简历数据:', result);
+      console.log('批量简历获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }
     performanceMonitor.end('dataFetching', { resumeCount: result.data?.length || 0 });
 
@@ -332,7 +340,10 @@ export function bossDomGenerator() {
     }));
     
     performanceMonitor.end('htmlGeneration', { htmlCount: htmlContents.length });
-    console.log('所有HTML生成完成，准备创建文件...', htmlContents);
+    console.log('所有HTML生成完成，准备创建文件...', {
+      htmlCount: htmlContents.length,
+      resumeIds: htmlContents.slice(0, 10).map((item) => maskLogIdentifier(item.id))
+    });
     
     // 直接返回HTML内容，不进行图片转换
     const finalResult = htmlContents.reduce((obj, item) => {
@@ -359,7 +370,7 @@ export function bossDomGenerator() {
   // 简历信息生成图片base64
   const resumeGenerateBase64s = async(resumes, isSingle) => {
     performanceMonitor.start('resumeGenerateBase64s');
-    console.log(resumes, 'resumes');
+    console.log('待处理简历摘要:', { resumeCount: resumes.length });
     
     if(resumes.length <= 0) return {}
 
@@ -379,18 +390,22 @@ export function bossDomGenerator() {
 
     performanceMonitor.start('dataFetching');
     if(isSingle) {
-      console.log('单个相似简历模式开始获取数据...', resumes);
+      console.log('单个相似简历模式开始获取数据...', { resumeCount: resumes.length });
       result.data = await Promise.all(resumes.map(async (item) => {
         return {
           resumeBlindId: item.id,
           content: JSON.stringify(await bossFindJobDetail(item)),
         }
       }))
-      console.log('单个相似简历模式获取到简历数据:', result);
+      console.log('单个相似简历模式获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }else {
       console.log('批量简历开始获取简历数据...');
       result = await getResumeBlindList(Object.keys(maps))
-      console.log('批量简历获取到简历数据:', result);
+      console.log('批量简历获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }
     performanceMonitor.end('dataFetching', { resumeCount: result.data?.length || 0 });
 
@@ -432,8 +447,8 @@ export function bossDomGenerator() {
       }
     }
     
-    performanceMonitor.end('htmlGeneration', { htmls, htmlCount: htmls.length });
-    console.log('所有HTML生成完成，开始转换为图片...', htmls);
+    performanceMonitor.end('htmlGeneration', { htmlCount: htmls.length });
+    console.log('所有HTML生成完成，开始转换为图片...', { htmlCount: htmls.length });
     
     performanceMonitor.start('imageConversion');
     
@@ -479,7 +494,7 @@ export function bossDomGenerator() {
       }, {});
       
     } catch (error) {
-      console.error('批量处理失败，使用分批逐个处理:', error);
+      console.error('批量处理失败，使用分批逐个处理:', summarizeErrorForLog(error));
       
       // 分批逐个处理，减少每次处理的数量
       const base64s = [];
@@ -506,7 +521,7 @@ export function bossDomGenerator() {
                   base64: imageList
                 });
               } catch (parseError) {
-                console.error('解析分片结果失败:', parseError);
+                console.error('解析分片结果失败:', summarizeErrorForLog(parseError));
                 const htmlBase64 = btoa(unescape(encodeURIComponent(html)));
                 base64s.push({
                   ...args,
@@ -515,7 +530,7 @@ export function bossDomGenerator() {
               }
             }
           } catch (imgError) {
-            console.error(`图片转换失败:`, imgError);
+            console.error('图片转换失败:', summarizeErrorForLog(imgError));
             const htmlBase64 = btoa(unescape(encodeURIComponent(html)));
             base64s.push({
               ...args,

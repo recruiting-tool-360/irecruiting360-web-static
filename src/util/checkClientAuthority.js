@@ -29,7 +29,7 @@ function parseAuthorized(resp) {
   if (!resp) return null;
   // 接口失败：仅「未登录/令牌失效」当作需要重新登录；其它失败（网络等）不动
   if (resp.success === false) {
-    return resp.errorCode === "NOT_LOGGED_IN" ? false : null;
+    return ["NOT_LOGGED_IN", "AUTH_EXPIRED"].includes(resp.errorCode) ? false : null;
   }
   const d = resp.data;
   if (d === true) return true;

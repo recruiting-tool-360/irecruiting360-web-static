@@ -161,7 +161,7 @@ const hasRecommend = computed(() => recommendChannels.value.length > 0);
 const showSearch = computed(() => false);
 const showRecommend = computed(() => hasRecommend.value && (props.kind === 'recommend' || props.kind === 'all'));
 
-/* ============== 总人数（"已抓取 N 数据"步骤用） ============== */
+/* ============== 候选人数量（抓取数 / 最终符合条件数） ============== */
 
 const totalResultsCount = computed(() => {
   const t = task.value;
@@ -170,6 +170,11 @@ const totalResultsCount = computed(() => {
   if (typeof t.totalResultsCount === 'number') return t.totalResultsCount;
   if (Array.isArray(t.results)) return t.results.length;
   return 0;
+});
+
+const passedResultsCount = computed(() => {
+  const count = Number(task.value?.passedCount);
+  return Number.isFinite(count) ? count : null;
 });
 
 /* ============== AI 分析状态（评分 + 任务队列合并信号） ============== */
@@ -208,11 +213,12 @@ const aiScoringEverStarted = computed(() => {
  */
 const aiActiveForThisTask = computed(() => {
   const t = task.value;
-  if (!t?.chatId) return false;
+  const taskChatId = t?.uiChatId || t?.chatId;
+  if (!taskChatId) return false;
   // task 已经异常停止 → 不再认为 AI 在跑
   if (t.taskStatus === 'FAILED' || t.taskStatus === 'STOPPED') return false;
   const getter = store.getters['SearchTasks/isAiAnalyzingForChat'];
-  return typeof getter === 'function' ? !!getter(t.chatId) : false;
+  return typeof getter === 'function' ? !!getter(taskChatId) : false;
 });
 
 /**
@@ -332,18 +338,22 @@ const searchCardSteps = computed(() => {
     return st === 'complete' || st === 'skipped';
   });
 
-  // "汇总各渠道结果" / "已抓取全渠道 N..."
+  // "汇总各渠道结果" / 评分完成前显示确认中，评分完成后显示最终符合条件数
   let summaryStatus = 'pending';
   let summaryTitle = '正在汇总各渠道结果...';
   if (done) {
     summaryStatus = 'complete';
-    summaryTitle = `已抓取全渠道 ${totalResultsCount.value} 符合条件人才数据`;
+    summaryTitle = passedResultsCount.value === null
+      ? '正在确认符合条件人才数据...'
+      : `已抓取${passedResultsCount.value}条符合条件人才数据`;
   } else if (isTaskFailed) {
     summaryStatus = 'skipped';
     summaryTitle = '搜索流程异常停止，结果未完整';
   } else if (allChannelsVisuallyDone) {
     summaryStatus = 'complete';
-    summaryTitle = `已抓取全渠道 ${totalResultsCount.value} 符合条件人才数据`;
+    summaryTitle = passedResultsCount.value === null
+      ? '正在确认符合条件人才数据...'
+      : `已抓取${passedResultsCount.value}条符合条件人才数据`;
   }
 
   // "正在 AI 评分与画像匹配..."
@@ -373,12 +383,18 @@ const searchCardSteps = computed(() => {
 
 /* ============== 推荐牛人流程卡 ============== */
 
+const quotaPrecheckStopped = computed(() => {
+  const outcome = store.getters['SearchTasks/getRecommendClientOutcome'](task.value?.taskId);
+  return outcome?.phase === 'QUOTA_PRECHECK' && outcome.code === 'AI_COMMUNICATION_LIMIT_REACHED';
+});
+
 const recommendCardContent = computed(() => {
   const t = task.value;
   if (!t) return '推荐牛人数据获取流程';
   const bossRec = findChannel(recommendChannels.value, 'BOSS');
   if (!bossRec) return '推荐牛人数据获取流程';
   if (t.restartCleanup?.status === 'RUNNING') return '正在清理上次推荐任务收藏...';
+  if (quotaPrecheckStopped.value) return '本轮推荐搜索已结束';
   if (bossRec.taskChannelStatus === 'COMPLETED') return '推荐牛人流程已完成';
   if (bossRec.taskChannelStatus === 'FAILED') return '推荐牛人流程异常停止';
   if (bossRec.taskChannelStatus === 'STOPPED') return '推荐牛人流程已停止';
@@ -441,6 +457,9 @@ const recommendCardSteps = computed(() => {
   if (!bossRec) return [];
 
   const phase = recommendClientPhase.value;
+  if (quotaPrecheckStopped.value) {
+    return [{ title: '沟通上限已用尽，本轮新增 0 人', status: 'complete' }];
+  }
   const st = bossRec.taskChannelStatus;
   const isChannelDone = st === 'COMPLETED';
   const isChannelFailed = st === 'FAILED' || st === 'STOPPED' || phase === 'FAILED';
@@ -493,7 +512,9 @@ const recommendCardSteps = computed(() => {
   }
 
   const summaryTitle = (isChannelDone || phase === 'DONE')
-    ? `已抓取全渠道 ${totalResultsCount.value} 符合条件人才数据`
+    ? passedResultsCount.value === null
+      ? '正在确认符合条件人才数据...'
+      : `已抓取${passedResultsCount.value}条符合条件人才数据`
     : isChannelFailed
       ? '推荐结果获取失败'
       : '正在汇总推荐结果...';

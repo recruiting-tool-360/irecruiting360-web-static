@@ -22,9 +22,12 @@ import { BrowserWindow, WebContentsView, session, shell } from 'electron'
 
 import { ensureAttached as ensureSiteNetworkAttached } from './siteNetworkCapture'
 import {
-  bringOverlayToFront,
+  isOverlayVisible,
+  isOverlayTaskActive,
+  reassertOverlayAfterTabAttach,
   setActiveChannel as setOverlayActiveChannel
 } from './automationOverlay'
+import { sanitizeLogText, sanitizeLogUrl } from './util/logRedaction'
 
 // =============== 类型 ===============
 
@@ -73,6 +76,13 @@ interface InternalTab {
   locked?: boolean
 }
 
+export interface TabInvalidatedEvent {
+  tabId: string
+  role: TabRole
+  channel?: string
+  reason: string
+}
+
 // =============== 配置 ===============
 
 /**
@@ -92,6 +102,10 @@ export const SITE_CAPTURE_MATCHERS: Record<string, string[]> = {
   boss: [
     '/wapi/zpjob/rec/geek/list', // 推荐牛人列表（首屏 + 分页）
     '/wapi/zpjob/job/data/list', // 我的职位列表（hiddenViewRunner 之外的备份路径）
+    '/wapi/zpboss/h5/chat/config', // 当前 BOSS 账号、公司和个人中心上下文
+    '/wapi/zpblock/privilege/my/detail', // 账号级权益
+    '/wapi/zpblock/privilege/paid/detail', // 单独购买职位权益
+    '/wapi/zpjob/chat/geek/info', // 回复任务点击候选人后的身份和职位校验
     // 推荐牛人「查看详情」接口（点击卡片后 BOSS 自己发的那条 XHR）。
     // 画像评分链路需要拿到详情 zpData 生成 HTML 上传，不能只依赖搜索详情接口。
     '/geek/detail'
@@ -153,21 +167,11 @@ class TabManager {
   private bgRenderId: string | null = null
 
   /**
-   * 「是否存在可见 BOSS tab」变化的监听器（bossLoginWatcher 用）。
-   *
-   * BOSS 同账号只允许一个活跃会话上下文：登录 / 推荐牛人等会打开可见 BOSS tab 时，
-   * 常驻登录监视的隐藏窗口必须关掉；可见 BOSS tab 都关了再把隐藏窗口建回来继续监听。
-   * 这里只统计**可见**（非 hidden）BOSS tab —— tabFetcher 的瞬时 hidden 抓取 tab 不算。
-   */
-  private bossTabPresenceListener: ((hasVisibleBoss: boolean) => void) | null = null
-  private lastBossTabPresent = false
-
-  /**
    * ★ BOSS 主业务 webContents（单例 tab）。
    *
    * BOSS 同账号只允许一个会话上下文：登录 / 推荐牛人 / 常驻登录监视都复用这同一个 tab（webContents）。
-   *   - 默认隐藏（不在 TabBar 显示），加载「职位管理」页做登录态监视；
-   *   - 登录 / 推荐牛人时把它切成可见（不新开 tab）；
+   *   - 客户端进入主页后创建为可见的 background tab，加载「职位管理」页做登录态监视；
+   *   - active 仍停留在 i快招，登录 / 推荐牛人时复用并切换该 tab（不新开 tab）；
    *   - 主签固定在标签栏且永久不可关闭；候选人详情使用独立、可关闭的 boss-detail tab；
    *   - BOSS 渠道被禁用 → destroyBossTab() 真正销毁。
    *
@@ -179,21 +183,24 @@ class TabManager {
   /** BOSS 单例 tab 的 URL 变化监听（bossLoginWatcher 用来判登录态） */
   private bossUrlListener: ((url: string) => void) | null = null
 
+  /** 页面/WC 失效监听，供自动化 runner 中止仍持有旧 Page 的任务。 */
+  private tabInvalidatedListeners = new Set<(event: TabInvalidatedEvent) => void>()
+
   /**
-   * ★ 隐藏视图聚焦守卫（修复"后台监视 tab reload 时整个客户端窗口被弹到最前抢焦点"）。
+   * ★ 后台视图聚焦守卫（修复"后台监视 tab reload 时整个客户端窗口被弹到最前抢焦点"）。
    *
-   * 现象：BOSS 常驻登录监视是个**隐藏**的 WebContentsView，每 3 分钟 reload 一次职位管理页。
-   *   reload 后 BOSS 页面里的 autofocus 输入框 / 页面 `focus()` 会让这个隐藏子视图获得焦点，
+   * 现象：BOSS 常驻登录监视是 active 之外的 background WebContentsView，每 3 分钟 reload 一次职位管理页。
+   *   reload 后 BOSS 页面里的 autofocus 输入框 / 页面 `focus()` 会让这个后台子视图获得焦点，
    *   在 macOS 上**激活整个 app** → 客户端窗口跳到最前，打断用户在其它程序里的操作；
    *   随后 mainWindow 'focus' 又触发 LeftMenu 刷新职位（日志里的 ihrBridge 拉职位即此）。
    *
-   * 对策：我们**主动**触发隐藏 tab 加载（spawnSiteTab hidden / reloadBossMonitor）前，
+   * 对策：我们**主动**触发后台 tab 加载（spawnSiteTab hidden / reloadBossMonitor）前，
    *   记一个守卫窗口 + 加载前 app 是否本就在前台。若加载前 app 在后台、而守卫窗口内窗口被
-   *   "顶"到前台（只可能是这个隐藏加载导致 —— 用户不可能去点 0×0 隐藏视图），则立即 blur
+   *   "顶"到前台（只可能是这个后台加载导致），则立即 blur
    *   把焦点还回用户原来的程序。加载前 app 本就在前台（用户正在用）→ 不动，保证正常交互。
    */
-  private hiddenLoadGuardUntil = 0
-  private hiddenLoadAppWasActive = false
+  private backgroundLoadGuardUntil = 0
+  private backgroundLoadAppWasActive = false
 
   /** BOSS 登录态监视的默认页（职位管理 shell 页） */
   private static readonly BOSS_MONITOR_URL = 'https://www.zhipin.com/web/chat/job/list'
@@ -251,7 +258,12 @@ class TabManager {
     this.order.push(id)
     this.homeTabId = id
 
-    void view.webContents.loadURL(opts.url)
+    const homeWc = this.getUsableTabWebContents(tab)
+    if (!homeWc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-after-home-create')
+      return ''
+    }
+    void homeWc.loadURL(opts.url)
 
     this.activate(id)
     return id
@@ -273,7 +285,7 @@ class TabManager {
     url: string,
     opts?: { hidden?: boolean; background?: boolean; bossMode?: 'main' | 'detail' }
   ): string {
-    if (!this.mainWindow) throw new Error('TabManager: mainWindow not set')
+    if (!this.isReady()) throw new Error('TabManager: mainWindow not available')
     const key = (channel || '').toLowerCase()
     const isHidden = !!opts?.hidden
     // background：tab 在 tab 栏可见 + 真实渲染（自动化能跑），但**不抢焦点**，active 仍停在 home
@@ -291,22 +303,35 @@ class TabManager {
     //    hidden 模式不复用现有可见 tab（否则会把用户当前正在浏览的 tab 偷偷变成隐藏 tab）
     if (url && !isHidden) {
       let reused = false
-      for (const tab of this.tabs.values()) {
+      for (const tab of [...this.tabs.values()]) {
         if (tab.pinned) continue // 跳过 home tab（home 永远不是招聘站点）
         if (tab.hidden) continue // 隐藏 tab 不参与"同 URL 复用"
         if (bossMode === 'detail' && tab.role !== 'boss-detail') continue
-        const currentUrl = tab.view.webContents.getURL()
+        const tabWc = this.getUsableTabWebContents(tab)
+        if (!tabWc) {
+          this.invalidateTab(tab, 'webcontents-missing-during-url-reuse')
+          continue
+        }
+        let currentUrl = ''
+        try {
+          currentUrl = tabWc.getURL()
+        } catch {
+          this.invalidateTab(tab, 'webcontents-url-read-failed-during-reuse')
+          continue
+        }
         if (currentUrl && sameUrl(currentUrl, url)) {
           console.log(
             `[TabManager] openOrActivateSiteTab REUSE tab=${tab.id} channel=${key}` +
-              ` | currentUrl=${currentUrl}` +
-              ` | requestedUrl=${url} | background=${isBackground}`
+              ` | currentUrl=${sanitizeLogUrl(currentUrl)}` +
+              ` | requestedUrl=${sanitizeLogUrl(url)} | background=${isBackground}`
           )
           if (isBackground) {
             // 后台复用：标记后台渲染 + 不切焦点（active 保持 home）
+            const wasAttached = tab.attached
             this.bgRenderId = tab.id
+            this.attachTabView(tab)
             this.updateBounds()
-            this.bringActiveToFront()
+            if (!wasAttached) this.bringActiveToFront()
             this.broadcastState()
           } else {
             this.activate(tab.id)
@@ -318,13 +343,19 @@ class TabManager {
       if (!reused) {
         // 没复用 → 列一下当前所有同 channel 可见 tab 的 URL，方便排查"为啥又新开了一个"
         const candidates: string[] = []
-        for (const tab of this.tabs.values()) {
+        for (const tab of [...this.tabs.values()]) {
           if (tab.pinned || tab.hidden) continue
           if (tab.channel !== key) continue
-          candidates.push(`${tab.id}=${tab.view.webContents.getURL()}`)
+          const tabWc = this.getUsableTabWebContents(tab)
+          if (!tabWc) continue
+          try {
+            candidates.push(`${tab.id}=${sanitizeLogUrl(tabWc.getURL())}`)
+          } catch {
+            /* destroyed during diagnostics */
+          }
         }
         console.log(
-          `[TabManager] openOrActivateSiteTab NEW channel=${key} url=${url}` +
+          `[TabManager] openOrActivateSiteTab NEW channel=${key} url=${sanitizeLogUrl(url)}` +
             ` | 既有 ${key} tabs (URL 不匹配)=[${candidates.join(', ') || 'none'}]`
         )
       }
@@ -370,12 +401,6 @@ class TabManager {
         backgroundThrottling: false
       }
     })
-    view.webContents.setUserAgent(desktopChromeUserAgent)
-
-    // 启用 CDP 网络抓包（替代 Playwright waitForResponse 路径）。
-    // 必须在 loadURL 之前 attach，否则错过早期请求。
-    this.attachSiteNetwork(view.webContents, key)
-
     const id = `tab-${this.nextSeq++}`
     const tab: InternalTab = {
       id,
@@ -388,6 +413,14 @@ class TabManager {
       view,
       attached: false,
       hidden: isHidden
+    }
+    const initialWc = this.getUsableTabWebContents(tab)
+    if (initialWc) {
+      initialWc.setUserAgent(desktopChromeUserAgent)
+
+      // 启用 CDP 网络抓包（替代 Playwright waitForResponse 路径）。
+      // 必须在 loadURL 之前 attach，否则错过早期请求。
+      this.attachSiteNetwork(initialWc, key)
     }
     this.attachViewListeners(tab)
     this.attachSiteWindowOpenHandler(tab)
@@ -409,8 +442,13 @@ class TabManager {
     }
 
     // 隐藏 tab 加载：开启聚焦守卫（reload 后页面可能 autofocus 把隐藏视图 + 整个 app 顶到前台）
-    if (isHidden) this.markHiddenLoadStart()
-    void view.webContents.loadURL(url)
+    if (isHidden) this.markBackgroundLoadStart()
+    const tabWc = this.getUsableTabWebContents(tab)
+    if (!tabWc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-after-site-create')
+      return id
+    }
+    void tabWc.loadURL(url)
     if (isHidden) {
       // hidden tab：不 activate（保持原 active 不变），不显式 broadcast（getTabs 会过滤掉它）
       // updateBounds 会跳过未挂载的 hidden view。
@@ -452,13 +490,17 @@ class TabManager {
    */
   private openBossSingleton(url: string, mode: 'active' | 'background'): string {
     const existing = this.bossTabId ? this.tabs.get(this.bossTabId) : null
-    if (existing && !existing.view.webContents.isDestroyed()) {
-      this.attachSiteNetwork(existing.view.webContents, 'boss')
-      if (url) void existing.view.webContents.loadURL(url)
+    const existingWc = existing ? this.getUsableTabWebContents(existing) : null
+    if (existing && existingWc) {
+      this.attachSiteNetwork(existingWc, 'boss')
+      if (url) void existingWc.loadURL(url)
       this.setBossTabVisibility(mode)
-      console.log(`[TabManager] BOSS 单例复用 tab=${this.bossTabId} mode=${mode} url=${url}`)
+      console.log(
+        `[TabManager] BOSS 单例复用 tab=${this.bossTabId} mode=${mode} url=${sanitizeLogUrl(url)}`
+      )
       return this.bossTabId as string
     }
+    if (existing) this.invalidateTab(existing, 'webcontents-missing-before-boss-reuse')
     // 新建单例
     const id = this.spawnSiteTab('boss', url, {
       hidden: false,
@@ -466,28 +508,39 @@ class TabManager {
       role: 'boss-main'
     })
     this.bossTabId = id
-    console.log(`[TabManager] BOSS 单例新建 tab=${id} mode=${mode} url=${url}`)
+    console.log(`[TabManager] BOSS 单例新建 tab=${id} mode=${mode} url=${sanitizeLogUrl(url)}`)
     return id
   }
 
   /**
-   * 确保 BOSS 监视用单例 tab 存在（隐藏 + 加载职位管理页）。bossLoginWatcher 启动时调。
-   * 已存在则不动（避免打断登录/推荐可见态）；仅当不存在时新建隐藏单例。
+   * 确保 BOSS 主业务单例 tab 存在并显示在 TabBar。bossLoginWatcher 启动时调。
+   *
+   * - 不存在：创建 background 可见 tab，加载职位管理页，active 保持当前页签；
+   * - 已存在且隐藏：原位转为 background 可见，不重新导航；
+   * - 已存在且可见：直接复用，不切 active、不打断用户当前操作。
    */
-  ensureBossMonitorTab(): string {
+  ensureBossSingletonTab(): string {
     // ★ 主窗口已销毁（退出 / 窗口关闭）时直接返回，绝不再 spawnSiteTab。
     //   否则定时器（bossLoginWatcher poll）仍会触发 → spawnSiteTab 访问已销毁的
     //   mainWindow.contentView → 抛 "Object has been destroyed" 主进程崩溃弹框。
     if (!this.isReady()) return ''
     const existing = this.bossTabId ? this.tabs.get(this.bossTabId) : null
-    if (existing && !existing.view.webContents.isDestroyed()) return this.bossTabId as string
+    const existingWc = existing ? this.getUsableTabWebContents(existing) : null
+    if (existing && existingWc) {
+      if (existing.hidden) {
+        this.setBossTabVisibility('background')
+        console.log(`[TabManager] BOSS 主签由隐藏转为后台可见 tab=${existing.id}`)
+      }
+      return this.bossTabId as string
+    }
+    if (existing) this.invalidateTab(existing, 'webcontents-missing-before-boss-ensure')
     const id = this.spawnSiteTab('boss', TabManager.BOSS_MONITOR_URL, {
-      hidden: true,
-      background: false,
+      hidden: false,
+      background: true,
       role: 'boss-main'
     })
     this.bossTabId = id
-    console.log(`[TabManager] BOSS 监视单例新建 tab=${id}`)
+    console.log(`[TabManager] BOSS 主签后台新建 tab=${id}`)
     return id
   }
 
@@ -495,17 +548,22 @@ class TabManager {
   private setBossTabVisibility(mode: 'active' | 'background'): void {
     const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null
     if (!tab) return
+    if (!this.getUsableTabWebContents(tab)) {
+      this.invalidateTab(tab, 'webcontents-missing-before-boss-visibility')
+      return
+    }
     if (mode === 'active') {
       tab.hidden = false
       this.activate(tab.id)
     } else if (mode === 'background') {
       tab.hidden = false
+      const wasAttached = tab.attached
       this.attachTabView(tab)
       // 用户已经在看 BOSS 时，后台复用同一个主签不能再把它标成 bgRender。
       // 否则切到 home 后 BOSS 仍会保留真实 bounds，并凭更高 z-order 盖住主页。
       this.bgRenderId = this.activeId === tab.id ? null : tab.id
       this.updateBounds()
-      this.bringActiveToFront()
+      if (!wasAttached) this.bringActiveToFront()
       this.broadcastState()
     }
   }
@@ -524,11 +582,13 @@ class TabManager {
       if (!tab) continue
       this.detachTabView(tab)
       try {
-        if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close()
+        const tabWc = this.getUsableTabWebContents(tab)
+        if (tabWc) (tabWc as unknown as { close?: () => void }).close?.()
       } catch {
         /* ignore */
       }
       this.tabs.delete(id)
+      this.notifyTabInvalidated(tab, 'boss-tab-destroyed')
     }
     this.order = this.order.filter((id) => !bossIds.includes(id))
     if (wasActive) {
@@ -542,29 +602,40 @@ class TabManager {
   /** 当前 BOSS 单例 tab 的 URL（无则空串） */
   getBossTabUrl(): string {
     const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null
-    if (!tab || tab.view.webContents.isDestroyed()) return ''
-    return tab.view.webContents.getURL()
+    if (!tab) return ''
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.invalidateTab(tab, 'webcontents-missing-while-reading-boss-url')
+      return ''
+    }
+    try {
+      return wc.getURL()
+    } catch {
+      this.invalidateTab(tab, 'webcontents-url-read-failed-for-boss')
+      return ''
+    }
   }
 
-  /** BOSS 单例当前是否可见（active / background） —— 可见时不做监视 reload，避免打断登录/推荐 */
-  private isBossTabVisible(): boolean {
-    if (!this.bossTabId) return false
-    return this.activeId === this.bossTabId || this.bgRenderId === this.bossTabId
-  }
-
-  /** 监视用：隐藏且空闲时 reload 职位管理页（让站点重新鉴权 → 失效会跳登录页） */
+  /** 监视用：BOSS 空闲时 reload 职位管理页（让站点重新鉴权 → 失效会跳登录页） */
   reloadBossMonitor(): void {
     const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null
-    if (!tab || tab.view.webContents.isDestroyed()) {
-      this.ensureBossMonitorTab()
+    if (!tab) {
+      this.ensureBossSingletonTab()
+      return
+    }
+    const tabWc = this.getUsableTabWebContents(tab)
+    if (!tabWc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-monitor-reload')
+      this.ensureBossSingletonTab()
       return
     }
     // 不打断正在使用 BOSS tab 的业务：
-    //   - 可见（active/background，登录/推荐切到前台）
+    //   - 用户正在查看 BOSS（active）
+    //   - 自动化蒙层正在运行（采集 / 搜索 / 回复等业务尚未结束）
     //   - 被业务锁定（locked，推荐任务跑中 setLocked(true)）——即使 bgRenderId 被别的 tab 顶掉、
-    //     isBossTabVisible() 变 false，只要 locked 就说明推荐任务还在跑，绝不能 reload 回职位管理页
+    //     active 不是 BOSS，只要 locked 就说明业务还在跑，绝不能 reload 回职位管理页
     //     （否则推荐牛人任务被异常中断）
-    if (this.isBossTabVisible() || tab.locked) return
+    if (this.activeId === tab.id || tab.locked || isOverlayVisible()) return
     // ★ 当前停在「推荐牛人」页时**不 reload**：
     //   reloadBossMonitor 会把单例 tab 导航回职位管理页（BOSS_MONITOR_URL），
     //   毁掉用户刚抓到的推荐牛人列表；且 BOSS 重新进推荐页会给每个牛人重新生成
@@ -573,16 +644,23 @@ class TabManager {
     //   推荐页 URL（/web/frame/recommend、/web/chat/recommend）本身就算登录态
     //   （isLoggedInUrl 对 /web/ 返回 true），登录监视不依赖这次强制 reload；
     //   真被挤下线时站点 SPA 会自己跳登录页，30s 轮询的 poll() 仍能捕捉到。
-    const curUrl = tab.view.webContents.getURL() || ''
+    let curUrl = ''
+    try {
+      curUrl = tabWc.getURL() || ''
+    } catch {
+      this.invalidateTab(tab, 'webcontents-url-read-failed-before-monitor-reload')
+      this.ensureBossSingletonTab()
+      return
+    }
     if (curUrl.includes('/web/frame/recommend') || curUrl.includes('/web/chat/recommend')) {
       console.log(
         '[TabManager] reloadBossMonitor skip：BOSS 单例当前在推荐牛人页，保留列表不 reload（避免 encryptGeekId 变化）'
       )
       return
     }
-    // 隐藏监视 reload：开启聚焦守卫，防止 reload 后 BOSS 页面 autofocus 把窗口顶到前台抢焦点
-    this.markHiddenLoadStart()
-    void tab.view.webContents.loadURL(TabManager.BOSS_MONITOR_URL)
+    // 后台监视 reload：开启聚焦守卫，防止 reload 后 BOSS 页面 autofocus 把窗口顶到前台抢焦点
+    this.markBackgroundLoadStart()
+    void tabWc.loadURL(TabManager.BOSS_MONITOR_URL)
   }
 
   /** 注册 BOSS 单例 URL 变化监听（bossLoginWatcher 判登录态） */
@@ -591,28 +669,39 @@ class TabManager {
   }
 
   /**
-   * 标记"即将主动触发一次隐藏视图加载"——开启聚焦守卫窗口，并记下加载前 app 是否在前台。
+   * 订阅 tab 失效。回调发生在 tab 已从注册表移除、BOSS 单例状态已清理之后。
+   * 返回取消订阅函数；监听器异常不会影响其它监听器或主进程生命周期。
+   */
+  onTabInvalidated(cb: (event: TabInvalidatedEvent) => void): () => void {
+    this.tabInvalidatedListeners.add(cb)
+    return () => {
+      this.tabInvalidatedListeners.delete(cb)
+    }
+  }
+
+  /**
+   * 标记"即将主动触发一次后台视图加载"——开启聚焦守卫窗口，并记下加载前 app 是否在前台。
    * 在 spawnSiteTab(hidden) / reloadBossMonitor 调 loadURL 之前调用。
    */
-  private markHiddenLoadStart(): void {
+  private markBackgroundLoadStart(): void {
     const focused = !!(
       this.mainWindow &&
       !this.mainWindow.isDestroyed() &&
       this.mainWindow.isFocused()
     )
-    this.hiddenLoadAppWasActive = focused
+    this.backgroundLoadAppWasActive = focused
     // 10s 守卫窗口：覆盖 reload 后页面异步 autofocus / 站点 JS 调 focus() 的时延
-    this.hiddenLoadGuardUntil = Date.now() + 10_000
+    this.backgroundLoadGuardUntil = Date.now() + 10_000
   }
 
   /**
-   * mainWindow 'focus' 时调用：判断这次聚焦是否是"隐藏视图加载把 app 顶到前台"的非法聚焦。
+   * mainWindow 'focus' 时调用：判断这次聚焦是否是"后台视图加载把 app 顶到前台"的非法聚焦。
    * 是 → 返回 true（调用方应立即 blur 并跳过职位刷新等副作用），并消费掉本次守卫（只判一次）。
    */
-  shouldRejectFocusFromHiddenLoad(): boolean {
-    const within = Date.now() < this.hiddenLoadGuardUntil
-    const illegitimate = within && !this.hiddenLoadAppWasActive
-    if (within) this.hiddenLoadGuardUntil = 0 // 消费：本次加载只拦一次，避免误伤后续真实用户聚焦
+  shouldRejectFocusFromBackgroundLoad(): boolean {
+    const within = Date.now() < this.backgroundLoadGuardUntil
+    const illegitimate = within && !this.backgroundLoadAppWasActive
+    if (within) this.backgroundLoadGuardUntil = 0 // 消费：本次加载只拦一次，避免误伤后续真实用户聚焦
     return illegitimate
   }
 
@@ -624,41 +713,25 @@ class TabManager {
    * 时它被 addChildView 到最上层，需要把 home（active）重新置顶才能"停在主页"的视觉。
    */
   private bringActiveToFront(): void {
-    if (!this.mainWindow || !this.activeId) return
+    if (!this.mainWindow || this.mainWindow.isDestroyed() || !this.activeId) return
     const activeTab = this.tabs.get(this.activeId)
     if (!activeTab) return
+    if (!this.getUsableTabWebContents(activeTab)) {
+      this.queueTabInvalidation(activeTab, 'webcontents-missing-before-bring-front')
+      return
+    }
+    if (isTopmostChild(this.mainWindow.contentView, activeTab.view)) return
     try {
-      this.mainWindow.contentView.removeChildView(activeTab.view)
+      // View.addChildView() 对已存在的子 view 会直接重排到最上层。
+      // 不要再先 remove：页签导航/站点重建期间 Electron 的原生父子状态可能
+      // 与 JS 侧 attached 记录短暂不一致，remove + add 会在主线程触发 SIGTRAP。
       this.mainWindow.contentView.addChildView(activeTab.view)
+      activeTab.attached = true
     } catch (e) {
       console.warn('[TabManager] bringActiveToFront failed:', (e as Error)?.message || e)
     }
-    // active view 重新 addChildView 后会处于最上层；若自动化蒙层正在显示，
-    // 必须再把蒙层置顶，否则 BOSS 推荐页会盖住蒙层，直到用户手动切换一次 tab。
-    bringOverlayToFront()
-  }
-
-  /**
-   * BOSS 主签整页导航时，Chromium 会重新提交页面渲染层。部分平台上这会让已经挂载的
-   * automationOverlay 暂时落到页面层下面；因为 active tab 没变，不会再触发 activate()，
-   * 所以此前只能靠用户手动切一次 tab 恢复。
-   *
-   * 导航事件到达时立即恢复一次，并在下一轮事件循环再恢复一次，覆盖页面提交后的合成时序。
-   * bringOverlayToFront 自带 overlayWanted / coverChannels 判断，任务已经结束时会直接 no-op。
-   */
-  private restoreBossOverlayAfterNavigation(tab: InternalTab, phase: string): void {
-    if (tab.channel !== 'boss' || tab.id !== this.activeId) return
-
-    // 同步当前 channel，兼容 BOSS 单例以 background 模式复用但用户正在查看该 tab 的场景。
-    setOverlayActiveChannel('boss')
-    bringOverlayToFront()
-
-    setTimeout(() => {
-      if (tab.id !== this.activeId || tab.view.webContents.isDestroyed()) return
-      bringOverlayToFront()
-    }, 0)
-
-    console.log(`[TabManager] BOSS 导航阶段 ${phase}：已请求恢复自动化蒙层 tab=${tab.id}`)
+    // 只有新挂载页签才会改变原生拓扑；切页和导航本身不再重排蒙层。
+    reassertOverlayAfterTabAttach()
   }
 
   // ----- 激活 / 关闭 / 重排 -----
@@ -666,17 +739,16 @@ class TabManager {
   activate(id: string): void {
     const tab = this.tabs.get(id)
     if (!tab) return
+    if (!this.getUsableTabWebContents(tab)) {
+      this.invalidateTab(tab, 'webcontents-missing-before-activate')
+      return
+    }
     this.attachTabView(tab)
     // bgRender 不应指向即将离开的旧 active，也不应指向新的 active。
     // 前者用于自愈“当前 BOSS 被后台流程重新标成 bgRender”的历史残留状态。
     if (this.bgRenderId === id || this.bgRenderId === this.activeId) this.bgRenderId = null
     this.activeId = id
     this.updateBounds()
-    // 被业务锁定的 BOSS 自动化 tab 与新的 active 会同时保持真实尺寸；
-    // 必须把 active 重新置顶，避免用户在 i快招与 BOSS 标签间切换时层级反转。
-    this.bringActiveToFront()
-    // 通知蒙层重新评估：active 是招聘站 tab 时显示，是 home / 其它时隐藏
-    // 详见 automationOverlay.ts setActiveChannel 注释
     setOverlayActiveChannel(tab.channel ?? null)
     this.broadcastState()
   }
@@ -695,12 +767,19 @@ class TabManager {
     if (!this.homeTabId || !this.tabs.has(this.homeTabId)) return
     const tab = this.tabs.get(this.homeTabId)
     if (!tab) return
+    if (!this.getUsableTabWebContents(tab)) {
+      this.invalidateTab(tab, 'webcontents-missing-before-focus-home')
+      return
+    }
     this.activeId = this.homeTabId
     if (this.bgRenderId === this.homeTabId) this.bgRenderId = null
-    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+    if (this.mainWindow && !this.mainWindow.isDestroyed() && !isOverlayTaskActive()) {
       try {
-        this.mainWindow.contentView.removeChildView(tab.view)
-        this.mainWindow.contentView.addChildView(tab.view)
+        if (!isTopmostChild(this.mainWindow.contentView, tab.view)) {
+          // 已挂载时 addChildView 会把 view 提升到最上层，避免 remove 期间原生树短暂断开。
+          this.mainWindow.contentView.addChildView(tab.view)
+          tab.attached = true
+        }
       } catch {
         /* noop */
       }
@@ -708,7 +787,7 @@ class TabManager {
     this.updateBounds()
     setOverlayActiveChannel(tab.channel ?? null)
     try {
-      const wc = tab.view.webContents
+      const wc = this.getUsableTabWebContents(tab)
       if (wc && !wc.isDestroyed()) wc.focus()
     } catch {
       /* noop */
@@ -751,12 +830,14 @@ class TabManager {
     try {
       // 兼容 Electron 30+：webContents.close() / view 自身没有 close()
       // 通过 destroy webContents 来释放资源
-      ;(tab.view.webContents as unknown as { close?: () => void }).close?.()
+      const tabWc = this.getUsableTabWebContents(tab)
+      if (tabWc) (tabWc as unknown as { close?: () => void }).close?.()
     } catch {
       /* noop */
     }
     this.tabs.delete(id)
     this.order.splice(idx, 1)
+    this.notifyTabInvalidated(tab, 'tab-closed')
 
     if (nextActive && this.tabs.has(nextActive)) {
       this.activate(nextActive)
@@ -786,13 +867,23 @@ class TabManager {
   navigate(id: string, url: string): void {
     const tab = this.tabs.get(id)
     if (!tab) return
-    void tab.view.webContents.loadURL(url)
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-navigate')
+      return
+    }
+    void wc.loadURL(url)
   }
 
   goBack(id: string): void {
     const tab = this.tabs.get(id)
     if (!tab) return
-    const wc = tab.view.webContents as unknown as {
+    const tabWc = this.getUsableTabWebContents(tab)
+    if (!tabWc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-go-back')
+      return
+    }
+    const wc = tabWc as unknown as {
       navigationHistory?: { goBack: () => void }
       goBack?: () => void
     }
@@ -803,7 +894,12 @@ class TabManager {
   goForward(id: string): void {
     const tab = this.tabs.get(id)
     if (!tab) return
-    const wc = tab.view.webContents as unknown as {
+    const tabWc = this.getUsableTabWebContents(tab)
+    if (!tabWc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-go-forward')
+      return
+    }
+    const wc = tabWc as unknown as {
       navigationHistory?: { goForward: () => void }
       goForward?: () => void
     }
@@ -814,7 +910,12 @@ class TabManager {
   reload(id: string): void {
     const tab = this.tabs.get(id)
     if (!tab) return
-    tab.view.webContents.reload()
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-reload')
+      return
+    }
+    wc.reload()
   }
 
   /**
@@ -830,8 +931,13 @@ class TabManager {
   loadUrl(id: string, url: string): void {
     const tab = this.tabs.get(id)
     if (!tab || !url) return
-    this.attachSiteNetwork(tab.view.webContents, tab.channel || '')
-    void tab.view.webContents.loadURL(url)
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.invalidateTab(tab, 'webcontents-missing-before-load-url')
+      return
+    }
+    this.attachSiteNetwork(wc, tab.channel || '')
+    void wc.loadURL(url)
   }
 
   // ----- 查询 -----
@@ -847,15 +953,19 @@ class TabManager {
   getHomeWebContents(): Electron.WebContents | null {
     if (!this.homeTabId) return null
     const tab = this.tabs.get(this.homeTabId)
-    return tab?.view.webContents ?? null
+    if (!tab) return null
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) this.invalidateTab(tab, 'webcontents-missing-for-home-query')
+    return wc
   }
 
   /** 按 tabId 拿 webContents（给 tabFetcher 等需要操作特定 tab 的工具用） */
   getWebContentsById(id: string): Electron.WebContents | null {
     const tab = this.tabs.get(id)
     if (!tab) return null
-    if (tab.view.webContents.isDestroyed()) return null
-    return tab.view.webContents
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) this.invalidateTab(tab, 'webcontents-missing-for-id-query')
+    return wc
   }
 
   /**
@@ -867,12 +977,18 @@ class TabManager {
     // 多个 BOSS tab 共存后，接口/RPA 默认必须使用主签，不能误拿候选人详情签。
     if (key === 'boss' && this.bossTabId) {
       const mainTab = this.tabs.get(this.bossTabId)
-      if (mainTab && !mainTab.view.webContents.isDestroyed()) return mainTab.view.webContents
+      if (mainTab) {
+        const wc = this.getUsableTabWebContents(mainTab)
+        if (wc) return wc
+        this.invalidateTab(mainTab, 'webcontents-missing-for-boss-channel-query')
+      }
     }
     if (key === 'boss') return null
     for (const tab of this.tabs.values()) {
-      if (tab.channel === key && !tab.view.webContents.isDestroyed()) {
-        return tab.view.webContents
+      if (tab.channel === key) {
+        const wc = this.getUsableTabWebContents(tab)
+        if (wc) return wc
+        this.invalidateTab(tab, 'webcontents-missing-for-channel-query')
       }
     }
     return null
@@ -908,19 +1024,135 @@ class TabManager {
 
   // ----- 内部：bounds / state ----
 
+  /**
+   * WebContentsView 在目标关闭/重建期间可能让 `view.webContents` 变成 undefined。
+   * Electron 的原生 setter 对这种情况不一定抛普通 JS 异常，可能直接触发主进程断言；
+   * 所以所有调用点必须先经过这两个 getter，不能直接解引用。
+   */
+  private getRawTabWebContents(tab: InternalTab): Electron.WebContents | null {
+    try {
+      const view = tab.view as unknown as { webContents?: Electron.WebContents }
+      return view.webContents ?? null
+    } catch {
+      return null
+    }
+  }
+
+  private getUsableTabWebContents(tab: InternalTab): Electron.WebContents | null {
+    const wc = this.getRawTabWebContents(tab)
+    if (!wc) return null
+    try {
+      return wc.isDestroyed() ? null : wc
+    } catch {
+      return null
+    }
+  }
+
+  private queueTabInvalidation(tab: InternalTab, reason: string): void {
+    setTimeout(() => {
+      if (this.tabs.get(tab.id) !== tab) return
+      if (this.getUsableTabWebContents(tab)) return
+      this.invalidateTab(tab, reason)
+    }, 0)
+  }
+
+  /**
+   * 幂等移除失效 tab，并清理 BOSS 单例、后台渲染和 active 引用。
+   * 只处理当前 Map 中同一个 tab 对象，避免旧 WebContents 的延迟 destroyed 事件误删重建后的活 tab。
+   */
+  private invalidateTab(tab: InternalTab, reason: string): void {
+    if (this.tabs.get(tab.id) !== tab) return
+
+    const wasActive = this.activeId === tab.id
+    const removedIndex = this.order.indexOf(tab.id)
+    this.detachTabView(tab)
+    this.tabs.delete(tab.id)
+    this.order = this.order.filter((id) => id !== tab.id)
+
+    if (this.homeTabId === tab.id) this.homeTabId = null
+    if (this.bossTabId === tab.id) this.bossTabId = null
+    if (this.bgRenderId === tab.id) this.bgRenderId = null
+
+    if (wasActive) {
+      let fallbackId: string | null = null
+      if (this.homeTabId && this.tabs.has(this.homeTabId)) {
+        fallbackId = this.homeTabId
+      } else {
+        for (let i = Math.max(0, removedIndex); i < this.order.length; i += 1) {
+          const candidate = this.tabs.get(this.order[i])
+          if (candidate && !candidate.hidden) {
+            fallbackId = candidate.id
+            break
+          }
+        }
+      }
+      this.activeId = fallbackId
+      if (fallbackId) this.attachTabView(this.tabs.get(fallbackId) as InternalTab)
+    }
+
+    this.updateBounds()
+    if (this.activeId && !isOverlayTaskActive()) this.bringActiveToFront()
+    const activeTab = this.activeId ? this.tabs.get(this.activeId) : null
+    setOverlayActiveChannel(activeTab?.channel ?? null)
+    this.broadcastState()
+
+    this.notifyTabInvalidated(tab, reason)
+  }
+
+  private notifyTabInvalidated(tab: InternalTab, reason: string): void {
+    const event: TabInvalidatedEvent = {
+      tabId: tab.id,
+      role: tab.role,
+      channel: tab.channel,
+      reason
+    }
+    console.warn(
+      `[TabManager] tab invalidated id=${tab.id} role=${tab.role}` +
+        ` channel=${tab.channel ?? '-'} reason=${reason}`
+    )
+    for (const listener of this.tabInvalidatedListeners) {
+      try {
+        listener(event)
+      } catch (e) {
+        console.warn(
+          `[TabManager] tabInvalidated listener failed id=${tab.id}:`,
+          (e as Error)?.message || e
+        )
+      }
+    }
+  }
+
   /** 把 tab view 挂到主窗口；hidden 加载期间保持 detach，避免 native view 抢焦点。 */
   private attachTabView(tab: InternalTab): void {
+    if (!this.getUsableTabWebContents(tab)) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-before-attach')
+      return
+    }
     if (tab.attached || !this.mainWindow || this.mainWindow.isDestroyed()) return
     // 先以不可见 / 零尺寸挂载，随后由 updateBounds 决定真实显示状态，避免首帧闪出。
-    tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
-    tab.view.setVisible(false)
-    this.mainWindow.contentView.addChildView(tab.view)
-    tab.attached = true
+    try {
+      tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      tab.view.setVisible(false)
+      this.mainWindow.contentView.addChildView(tab.view)
+      tab.attached = true
+      reassertOverlayAfterTabAttach()
+    } catch (e) {
+      console.warn(`[TabManager] attach view failed tab=${tab.id}: ${(e as Error)?.message || e}`)
+      if (!this.getUsableTabWebContents(tab)) {
+        this.queueTabInvalidation(tab, 'webcontents-missing-during-attach')
+      }
+    }
   }
 
   /** 从主窗口摘掉 tab view；webContents 仍可继续 loadURL / executeJavaScript。 */
   private detachTabView(tab: InternalTab): void {
     if (!tab.attached || !this.mainWindow || this.mainWindow.isDestroyed()) return
+    // 失效 WebContentsView 的原生对象可能已经由 Chromium 释放。此时再调用
+    // removeChildView 仍可能触发 native 断言，因此只更新 JS 侧状态，等待 Electron 自行回收。
+    if (!this.getUsableTabWebContents(tab)) {
+      tab.attached = false
+      return
+    }
     try {
       this.mainWindow.contentView.removeChildView(tab.view)
     } catch (e) {
@@ -930,15 +1162,24 @@ class TabManager {
   }
 
   private updateBounds(): void {
-    if (!this.mainWindow) return
-    const bounds = this.mainWindow.getContentBounds()
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return
+    let bounds: Electron.Rectangle
+    try {
+      bounds = this.mainWindow.getContentBounds()
+    } catch {
+      return
+    }
     const contentBounds = {
       x: 0,
       y: CHROME_HEIGHT,
       width: bounds.width,
       height: Math.max(0, bounds.height - CHROME_HEIGHT)
     }
-    for (const [id, tab] of this.tabs) {
+    for (const [id, tab] of [...this.tabs]) {
+      if (!this.getUsableTabWebContents(tab)) {
+        this.queueTabInvalidation(tab, 'webcontents-missing-during-layout')
+        continue
+      }
       if (!tab.attached) continue
       // active 给真实 bounds（最上层可见）；
       // bgRender tab 也给真实 bounds（被 active 遮挡，但保证页面布局真实 → CDP / 懒加载能跑）；
@@ -950,41 +1191,48 @@ class TabManager {
         id === this.activeId ||
         (id === this.bgRenderId && id !== this.activeId) ||
         (tab.channel === 'boss' && !!tab.locked && !tab.hidden)
-      if (shouldBeVisible) {
-        tab.view.setBounds(contentBounds)
-      } else {
-        tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      try {
+        if (shouldBeVisible) {
+          tab.view.setBounds(contentBounds)
+        } else {
+          tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+        }
+        tab.view.setVisible(shouldBeVisible)
+      } catch (e) {
+        console.warn(
+          `[TabManager] update bounds failed tab=${tab.id}: ${(e as Error)?.message || e}`
+        )
+        if (!this.getUsableTabWebContents(tab)) {
+          this.queueTabInvalidation(tab, 'webcontents-missing-during-layout-update')
+        }
       }
-      tab.view.setVisible(shouldBeVisible)
     }
   }
 
   private toState(id: string): TabState | null {
     const tab = this.tabs.get(id)
     if (!tab) return null
-    // 防御：view 可能在 close() / window 退出时已经销毁，但旧监听器还会异步触发一次。
-    // 不防御的话会抛 "Cannot read properties of undefined (reading 'navigationHistory')"
-    const view = tab.view as { webContents?: unknown } | null | undefined
-    const wcRaw = view?.webContents
-    if (!wcRaw) return null
-    const wc = wcRaw as unknown as {
-      isDestroyed?: () => boolean
+    // view 可能在 close() / window 退出时已经销毁，但旧监听器还会异步触发一次。
+    const tabWc = this.getUsableTabWebContents(tab)
+    if (!tabWc) return null
+    const wc = tabWc as unknown as {
       isLoading: () => boolean
       navigationHistory?: { canGoBack: () => boolean; canGoForward: () => boolean }
       canGoBack?: () => boolean
       canGoForward?: () => boolean
       getURL: () => string
     }
-    if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return null
-    const canBack = wc.navigationHistory
-      ? wc.navigationHistory.canGoBack()
-      : (wc.canGoBack?.() ?? false)
-    const canFwd = wc.navigationHistory
-      ? wc.navigationHistory.canGoForward()
-      : (wc.canGoForward?.() ?? false)
+    let canBack = false
+    let canFwd = false
     let url = ''
     let loading = false
     try {
+      canBack = wc.navigationHistory
+        ? wc.navigationHistory.canGoBack()
+        : (wc.canGoBack?.() ?? false)
+      canFwd = wc.navigationHistory
+        ? wc.navigationHistory.canGoForward()
+        : (wc.canGoForward?.() ?? false)
       url = wc.getURL()
       loading = wc.isLoading()
     } catch {
@@ -1017,6 +1265,10 @@ class TabManager {
     const tab = this.tabs.get(id)
     if (!tab) return false
     if (tab.role === 'home') return false
+    if (!this.getUsableTabWebContents(tab)) {
+      this.invalidateTab(tab, 'webcontents-missing-before-set-locked')
+      return false
+    }
     tab.locked = !!locked
     this.broadcastState()
     console.log(`[TabManager] setLocked tab=${id} → ${tab.locked}`)
@@ -1025,32 +1277,12 @@ class TabManager {
 
   private broadcastState(): void {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return
-    this.mainWindow.webContents.send('tabs:state', this.getTabs())
-    this.notifyBossTabPresence()
-  }
-
-  /** 注册「可见 BOSS tab 是否存在」变化监听（index.ts 接到 bossLoginWatcher） */
-  setBossTabPresenceListener(cb: (hasVisibleBoss: boolean) => void): void {
-    this.bossTabPresenceListener = cb
-  }
-
-  /** 当前是否存在可见（非 hidden）BOSS tab —— 登录 / 推荐牛人等用户可见的 BOSS 上下文 */
-  hasVisibleBossTab(): boolean {
-    for (const tab of this.tabs.values()) {
-      if (tab.channel === 'boss' && !tab.hidden) return true
-    }
-    return false
-  }
-
-  /** 可见 BOSS tab 存在性变化时通知监听器（只在布尔值翻转时触发） */
-  private notifyBossTabPresence(): void {
-    const has = this.hasVisibleBossTab()
-    if (has === this.lastBossTabPresent) return
-    this.lastBossTabPresent = has
     try {
-      this.bossTabPresenceListener?.(has)
-    } catch (e) {
-      console.warn('[TabManager] bossTabPresenceListener error:', (e as Error)?.message || e)
+      const shellWc = this.mainWindow.webContents
+      if (!shellWc || shellWc.isDestroyed()) return
+      shellWc.send('tabs:state', this.getTabs())
+    } catch {
+      /* main window is closing */
     }
   }
 
@@ -1060,13 +1292,28 @@ class TabManager {
    * 监听标签自身的状态变化（标题 / loading / 导航），任何变化都广播。
    */
   private attachViewListeners(tab: InternalTab): void {
-    const wc = tab.view.webContents
-    const onChange = (): void => this.broadcastState()
+    const wc = this.getRawTabWebContents(tab)
+    if (!wc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-before-listeners')
+      return
+    }
+    const onChange = (): void => {
+      if (!this.getUsableTabWebContents(tab)) {
+        this.queueTabInvalidation(tab, 'webcontents-missing-on-state-change')
+        return
+      }
+      this.broadcastState()
+    }
     // BOSS 单例 tab 的 URL 变化额外通知 bossLoginWatcher 判登录态
     const onBossNav = (): void => {
       if (tab.id === this.bossTabId && this.bossUrlListener) {
+        const tabWc = this.getUsableTabWebContents(tab)
+        if (!tabWc) {
+          this.queueTabInvalidation(tab, 'webcontents-missing-on-boss-navigation')
+          return
+        }
         try {
-          this.bossUrlListener(wc.getURL())
+          this.bossUrlListener(tabWc.getURL())
         } catch (e) {
           console.warn('[TabManager] bossUrlListener error:', (e as Error)?.message || e)
         }
@@ -1078,20 +1325,14 @@ class TabManager {
       this.broadcastState()
     })
     wc.on('page-favicon-updated', onChange)
-    wc.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-      if (!isMainFrame) return
-      this.restoreBossOverlayAfterNavigation(tab, 'did-start-navigation')
-    })
     wc.on('did-start-loading', onChange)
     wc.on('did-stop-loading', () => {
       onChange()
       onBossNav()
-      this.restoreBossOverlayAfterNavigation(tab, 'did-stop-loading')
     })
     wc.on('did-navigate', () => {
       onChange()
       onBossNav()
-      this.restoreBossOverlayAfterNavigation(tab, 'did-navigate')
     })
     wc.on('did-navigate-in-page', () => {
       onChange()
@@ -1099,7 +1340,6 @@ class TabManager {
     })
     wc.on('did-finish-load', () => {
       onChange()
-      this.restoreBossOverlayAfterNavigation(tab, 'did-finish-load')
     })
 
     // ★ BOSS 站点 tab 导航诊断：定位"推荐列表被刷新/换一批"到底是谁触发的。
@@ -1115,13 +1355,13 @@ class TabManager {
       wc.on('did-navigate', (_e, url) => {
         console.log(
           `[TabManager][bossNavDiag] 整页导航 did-navigate tab=${tab.id} ` +
-            `isMonitorSingleton=${tab.id === this.bossTabId} url=${url} t=${new Date().toISOString()}`
+            `isMonitorSingleton=${tab.id === this.bossTabId} url=${sanitizeLogUrl(url)} t=${new Date().toISOString()}`
         )
       })
       wc.on('did-navigate-in-page', (_e, url, isMainFrame) => {
         if (!isMainFrame) return
         console.log(
-          `[TabManager][bossNavDiag] SPA 内跳 did-navigate-in-page tab=${tab.id} url=${url} t=${new Date().toISOString()}`
+          `[TabManager][bossNavDiag] SPA 内跳 did-navigate-in-page tab=${tab.id} url=${sanitizeLogUrl(url)} t=${new Date().toISOString()}`
         )
       })
     }
@@ -1134,19 +1374,34 @@ class TabManager {
     //   静默化，避免阻塞。（home 主应用 tab 不屏蔽，保留正常对话框能力。）
     if (tab.channel && tab.channel !== 'home') {
       const suppressSiteDialogs = (): void => {
-        wc.executeJavaScript(
-          '(function(){try{window.alert=function(){};window.confirm=function(){return true;};window.prompt=function(){return null;};}catch(e){}})();'
-        ).catch(() => {})
+        const tabWc = this.getUsableTabWebContents(tab)
+        if (!tabWc) {
+          this.queueTabInvalidation(tab, 'webcontents-missing-before-dialog-suppression')
+          return
+        }
+        tabWc
+          .executeJavaScript(
+            '(function(){try{window.alert=function(){};window.confirm=function(){return true;};window.prompt=function(){return null;};}catch(e){}})();'
+          )
+          .catch(() => {})
       }
       wc.on('dom-ready', suppressSiteDialogs)
       wc.on('did-navigate', suppressSiteDialogs)
     }
-    // 不监听 'destroyed' 自动清理：
-    //   - 加了之后发现 BOSS 推荐 tab 创建过程中会误触发该事件（机制未明，
-    //     疑似 Electron 30 的某条内部销毁路径，或与 WebContentsView 重建 wc 有关），
-    //     导致活着的 tab 被错误地从 tabs map 清掉 → TabBar 直接空了
-    //   - 防崩溃只靠 toState 里的 isDestroyed 兜底就够了
-    // crash / unresponsive 暂不处理
+    // BOSS 反爬/站点重建可能让 WebContentsView 短暂替换 webContents。延迟到下一轮事件循环后，
+    // 只有当前 Map 仍是同一个 tab 且仍取不到可用 wc 时才清理，避免旧 wc 的 destroyed
+    // 事件误删已经重建完成的活 tab。
+    wc.once('destroyed', () => {
+      setTimeout(() => {
+        if (this.tabs.get(tab.id) !== tab) return
+        if (this.getUsableTabWebContents(tab)) return
+        this.invalidateTab(tab, 'webcontents-destroyed')
+      }, 0)
+    })
+    wc.on('render-process-gone', (_event, details) => {
+      if (this.tabs.get(tab.id) !== tab) return
+      this.invalidateTab(tab, `render-process-gone:${details.reason}`)
+    })
   }
 
   /**
@@ -1154,7 +1409,12 @@ class TabManager {
    * 招聘域 → 新标签；其他 → 系统浏览器。
    */
   private attachWindowOpenHandler(tab: InternalTab): void {
-    tab.view.webContents.setWindowOpenHandler(({ url }) => {
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-before-window-open-handler')
+      return
+    }
+    wc.setWindowOpenHandler(({ url }) => {
       const channel = pickChannelForUrl(url)
       if (channel) {
         this.openOrActivateSiteTab(channel, url)
@@ -1172,7 +1432,12 @@ class TabManager {
    *   • 非招聘域 → 系统浏览器
    */
   private attachSiteWindowOpenHandler(tab: InternalTab): void {
-    tab.view.webContents.setWindowOpenHandler(({ url: newUrl }) => {
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-before-site-window-open-handler')
+      return
+    }
+    wc.setWindowOpenHandler(({ url: newUrl }) => {
       if (!newUrl) return { action: 'deny' }
       const targetChannel = pickChannelForUrl(newUrl)
       if (targetChannel) {
@@ -1186,8 +1451,18 @@ class TabManager {
 
   private attachSiteDebugListeners(tab: InternalTab): void {
     const key = tab.channel ?? tab.id
-    tab.view.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
-      console.warn(`[siteTab:${key}] did-fail-load`, code, desc, failedUrl)
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc) {
+      this.queueTabInvalidation(tab, 'webcontents-missing-before-debug-listeners')
+      return
+    }
+    wc.on('did-fail-load', (_e, code, desc, failedUrl) => {
+      console.warn(
+        `[siteTab:${key}] did-fail-load`,
+        code,
+        sanitizeLogText(desc),
+        sanitizeLogUrl(failedUrl)
+      )
     })
   }
 
@@ -1196,7 +1471,8 @@ class TabManager {
   destroyAll(): void {
     for (const tab of this.tabs.values()) {
       try {
-        ;(tab.view.webContents as unknown as { close?: () => void }).close?.()
+        const wc = this.getUsableTabWebContents(tab)
+        if (wc) (wc as unknown as { close?: () => void }).close?.()
       } catch {
         /* noop */
       }
@@ -1205,6 +1481,17 @@ class TabManager {
     this.order = []
     this.activeId = null
     this.homeTabId = null
+    this.bossTabId = null
+    this.bgRenderId = null
+  }
+}
+
+function isTopmostChild(parent: Electron.View, view: Electron.View): boolean {
+  try {
+    const children = parent.children
+    return children.length > 0 && children[children.length - 1] === view
+  } catch {
+    return false
   }
 }
 

@@ -4,6 +4,10 @@ import { zhiLianFindJobDetail } from "src/pluginSrc/channels/ZhiLianJobInfoManag
 import { performanceMonitor } from 'src/utils/performanceMonitor';
 import { getResumeFileConfig } from 'src/config/resumeFileConfig.js';
 import { minifyHtml, lightMinify, deepMinify } from 'src/utils/htmlMinifier.js';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from 'src/util/logRedaction';
 
 export function zhiLianDomGenerator() {
   const { proxy } = getCurrentInstance();
@@ -280,7 +284,7 @@ export function zhiLianDomGenerator() {
 
         return htmlContent;
     } catch (error) {
-        console.error('解析智联招聘简历数据失败:', error);
+        console.error('解析智联招聘简历数据失败:', summarizeErrorForLog(error));
         throw new Error('智联招聘简历数据解析失败，请稍后重试');
     }
   }
@@ -288,7 +292,7 @@ export function zhiLianDomGenerator() {
   // 智联招聘简历信息直接生成HTML文件
   const resumeGenerateHtmlFiles = async(resumes, isSingle) => {
     performanceMonitor.start('zhiLianResumeGenerateHtmlFiles');
-    console.log('开始生成智联招聘HTML文件...', resumes);
+    console.log('开始生成智联招聘HTML文件...', { resumeCount: resumes.length });
     
     if(resumes.length <= 0) return {}
 
@@ -304,18 +308,24 @@ export function zhiLianDomGenerator() {
 
     performanceMonitor.start('zhiLianDataFetching');
     if(isSingle) {
-      console.log('智联招聘单个相似简历模式开始获取数据...', resumes);
+      console.log('智联招聘单个相似简历模式开始获取数据...', {
+        resumeCount: resumes.length
+      });
       result.data = await Promise.all(resumes.map(async (item) => {
         return {
           resumeBlindId: item.id,
           content: JSON.stringify(await zhiLianFindJobDetail(item)),
         }
       }))
-      console.log('智联招聘单个相似简历模式获取到简历数据:', result);
+      console.log('智联招聘单个相似简历模式获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     } else {
       console.log('智联招聘批量简历开始获取简历数据...');
       result = await getResumeBlindList(Object.keys(maps))
-      console.log('智联招聘批量简历获取到简历数据:', result);
+      console.log('智联招聘批量简历获取到简历数据:', {
+        resumeCount: result.data?.length || 0
+      });
     }
     performanceMonitor.end('zhiLianDataFetching', { resumeCount: result.data?.length || 0 });
 
@@ -337,7 +347,10 @@ export function zhiLianDomGenerator() {
     }));
     
     performanceMonitor.end('zhiLianHtmlGeneration', { htmlCount: htmlContents.length });
-    console.log('所有智联招聘HTML生成完成，准备创建文件...', htmlContents);
+    console.log('所有智联招聘HTML生成完成，准备创建文件...', {
+      htmlCount: htmlContents.length,
+      resumeIds: htmlContents.slice(0, 10).map((item) => maskLogIdentifier(item.id))
+    });
     
     // 直接返回HTML内容，不进行图片转换
     const finalResult = htmlContents.reduce((obj, item) => {

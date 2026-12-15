@@ -35,6 +35,7 @@
 
 import type { Debugger, WebContents } from 'electron'
 import { traceBossResumeNetwork, type BossResumeTrace } from './bossResumeNetworkTrace'
+import { sanitizeLogText, sanitizeLogUrl, summarizeErrorForLog } from './util/logRedaction'
 
 /** 缓冲单条响应（解析后的业务格式） */
 export interface CapturedResponse {
@@ -147,7 +148,7 @@ export function ensureAttached(
       dbg.attach('1.3')
     }
   } catch (e) {
-    const msg = (e as Error).message
+    const msg = sanitizeLogText((e as Error).message)
     // "Another debugger is already attached"：可能 DevTools 正打开了，此时 debugger 被 DevTools 占用
     // 直接放弃 attach 但保留 bucket（之后 DevTools 关掉再 attach 会成功）
     console.warn(
@@ -172,7 +173,7 @@ export function ensureAttached(
         timestamp: Date.now(),
         wcId: wc.id,
         sessionId: '',
-        url: wc.isDestroyed() ? '' : wc.getURL(),
+        url: wc.isDestroyed() ? '' : sanitizeLogUrl(wc.getURL()),
         error
       })
     } catch {
@@ -223,7 +224,7 @@ export function ensureAttached(
     })
     .catch((e) => {
       console.warn(
-        `[任务流程] [siteNetworkCapture] Network.enable failed siteKey=${siteKey} wcId=${wc.id}: ${(e as Error).message}`
+        `[任务流程] [siteNetworkCapture] Network.enable failed siteKey=${siteKey} wcId=${wc.id}: ${sanitizeLogText((e as Error).message)}`
       )
       cleanup()
       reportState('NETWORK_ENABLE_ERROR', String(e))
@@ -263,7 +264,7 @@ function onCdpMessage(
     })
     // 命中日志：让"BOSS 推荐列表到底有没有发"在主进程 stdout 上一眼可见
     console.log(
-      `[任务流程] [siteNetworkCapture] HIT siteKey=${record.siteKey} ${method2} ${resp?.status ?? '?'} ${url}`
+      `[任务流程] [siteNetworkCapture] HIT siteKey=${record.siteKey} ${method2} ${resp?.status ?? '?'} ${sanitizeLogUrl(url)}`
     )
     return
   }
@@ -308,7 +309,7 @@ function onCdpMessage(
           }
         } catch (e) {
           console.warn(
-            `[任务流程] [siteNetworkCapture] decode body err siteKey=${record.siteKey} url=${meta.url}: ${(e as Error).message}`
+            `[任务流程] [siteNetworkCapture] decode body err siteKey=${record.siteKey} url=${sanitizeLogUrl(meta.url)}: ${sanitizeLogText((e as Error).message)}`
           )
         }
 
@@ -317,7 +318,7 @@ function onCdpMessage(
         console.log(
           `[任务流程] [siteNetworkCapture] BODY siteKey=${record.siteKey} bytes=${bodyBytes} json=${
             bodyJson !== null ? 'ok' : 'no'
-          } ${meta.url}`
+          } ${sanitizeLogUrl(meta.url)}`
         )
 
         const captured: CapturedResponse = {
@@ -336,7 +337,7 @@ function onCdpMessage(
       .catch((e) => {
         // body 取不到（流式 / 大文件 / 已 GC）不影响后续接口，吞掉错误
         console.warn(
-          `[任务流程] [siteNetworkCapture] getResponseBody err siteKey=${record.siteKey} url=${meta.url}: ${(e as Error).message}`
+          `[任务流程] [siteNetworkCapture] getResponseBody err siteKey=${record.siteKey} url=${sanitizeLogUrl(meta.url)}: ${sanitizeLogText((e as Error).message)}`
         )
         try {
           record.onTrace?.({
@@ -346,7 +347,7 @@ function onCdpMessage(
             sessionId: sessionId || '',
             requestId,
             url: meta.url,
-            error: String(e)
+            error: summarizeErrorForLog(e).message
           })
         } catch {
           console.warn('[任务流程] [siteNetworkCapture] 响应读取错误日志转发失败')

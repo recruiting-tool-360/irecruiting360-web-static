@@ -9,6 +9,10 @@ import { zhiLianFindJobDetail } from 'src/pluginSrc/channels/ZhiLianJobInfoManag
 import { getResumeFileConfig, shouldGenerateHtml } from 'src/config/resumeFileConfig.js';
 import { minifyHtml, getCompressionInfo, lightMinify, deepMinify } from 'src/utils/htmlMinifier.js';
 import { formatName } from 'src/util/index.js';
+import {
+  maskLogIdentifier,
+  summarizeErrorForLog
+} from "src/util/logRedaction";
 
 /**
  * 将HTML字符串转换为HTML文件
@@ -54,7 +58,7 @@ function createHtmlFile(htmlContent, fileName, cssContent) {
   if (config.html.minify) {
     const originalSize = fullHtmlContent.length;
     console.log('开始压缩HTML...', { 
-      fileName, 
+      fileName: 'resume.html',
       originalSize: `${originalSize} 字符`,
       minifyLevel: config.html.minifyLevel || 'standard'
     });
@@ -87,16 +91,15 @@ function createHtmlFile(htmlContent, fileName, cssContent) {
     );
     
     console.log('HTML压缩完成:', {
-      fileName,
       ...compressionInfo,
       compressionLevel: config.html.minifyLevel || 'standard'
     });
   }
 
   console.log('生成HTML文件:', { 
-    fileName, 
-    fullHtmlContent,
-    cssContent,
+    extension: '.html',
+    htmlBytes: fullHtmlContent.length,
+    cssBytes: String(cssContent || '').length,
     finalSize: `${fullHtmlContent.length} 字符`,
     compressed: config.html.minify 
   });
@@ -162,7 +165,9 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
       logIhrAction("prepare:error", { reason: "iframeMessenger 未初始化" });
       throw new Error('iframeMessenger 未初始化');
     }
-    console.log(res, "result-1");
+    console.log('待发送简历摘要:', {
+      resultCount: Object.keys(res || {}).length
+    });
     console.log('当前文件生成配置:', { useHtmlFile, fileType: config.fileType });
     
     let results = [];
@@ -191,7 +196,7 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
         if (fileType === 'html' && htmlContent) {
           // 处理HTML文件
           const fileName = `${baseFileName}.html`;
-          console.log('创建HTML文件:', fileName);
+          console.log('创建HTML文件:', { localResumeId: maskLogIdentifier(localResumeId) });
           file = createHtmlFile(
             htmlContent, 
             fileName, 
@@ -202,15 +207,18 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
         } else if (base64) {
           // 处理图片文件（原有逻辑）
           const base64Array = Array.isArray(base64) ? base64 : JSON.parse(base64);
-          console.log(base64Array, 'base64Array');
+          console.log('图片分片摘要:', { sliceCount: base64Array.length });
           
           const fileName = `${baseFileName}.${config.image.format}`;
-          console.log('创建图片文件:', fileName);
+          console.log('创建图片文件:', { localResumeId: maskLogIdentifier(localResumeId) });
           
           // 调用合并函数
           file = await mergeBase64ToFile(base64Array, fileName);
         } else {
-          console.warn('无效的文件数据:', obj);
+          console.warn('无效的文件数据:', {
+            localResumeId: maskLogIdentifier(localResumeId),
+            fields: Object.keys(obj || {}).slice(0, 20)
+          });
           continue;
         }
 
@@ -235,7 +243,16 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
       ...extraParams
     };
 
-    console.log('发送简历数据:', payload);
+    console.log('发送简历数据:', {
+      positionId: maskLogIdentifier(payload.positionId),
+      fileType: payload.fileConfig?.type,
+      resumeCount: payload.resumeFile.length,
+      action: payload.action || '',
+      directFileId: payload.directFileId === true,
+      talentPoolCount: Array.isArray(payload.talentPoolIds)
+        ? payload.talentPoolIds.length
+        : 0
+    });
     logIhrAction("transport:post", {
       messageType,
       action: payload.action || "",
@@ -265,7 +282,7 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
     } catch (error) {
       logIhrAction("transport:error", {
         action: payload.action || "",
-        message: error?.message || String(error)
+        error: summarizeErrorForLog(error)
       });
       throw error;
     }
@@ -301,8 +318,8 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
       if (!fileId) {
         logIhrAction("direct:invalid-resume", {
           action: extraParams.action || "",
-          resumeId: localResumeId || "",
-          taskResumeId: id,
+          resumeId: maskLogIdentifier(localResumeId),
+          taskResumeId: maskLogIdentifier(id),
           channel: resume?.channel || "",
           hasFileId: !!fileId
         });
@@ -325,9 +342,9 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
       };
       logIhrAction("direct:resume", {
         action: extraParams.action || "",
-        resumeId: localResumeId || "",
-        taskResumeId: id,
-        fileId,
+        resumeId: maskLogIdentifier(localResumeId),
+        taskResumeId: maskLogIdentifier(id),
+        fileId: maskLogIdentifier(fileId),
         channel: resume.channel,
         type: resume.type || 'normal',
         hasLink: !!link
@@ -357,7 +374,12 @@ export function useSendResume(messageType = 'resumeList', options = {}) {
       return { url, id, channel, type, name, gender, originalResumeUrlInfo, isMaster };
     }));
 
-    console.log(params, 'params');
+    console.log('简历处理参数摘要:', params.map((item) => ({
+      resumeId: maskLogIdentifier(item.id),
+      channel: item.channel,
+      type: item.type,
+      hasOriginalUrl: !!item.originalResumeUrlInfo?.url
+    })));
     console.log('处理简历配置:', { useHtmlFile, fileType: config.fileType });
 
     let zlCount = 0;

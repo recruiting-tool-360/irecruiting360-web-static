@@ -22,6 +22,7 @@ import { chromium, type Browser, type Page } from 'playwright-core'
 import { tabManager } from '../TabManager'
 import fs from 'node:fs'
 import path from 'node:path'
+import { sanitizeLogText, sanitizeLogUrl, summarizeErrorForLog } from '../util/logRedaction'
 
 /* ============ Playwright 连接 ============ */
 
@@ -184,13 +185,23 @@ export interface RunScriptResult {
   logs: string[]
 }
 
+function summarizeRunnerData(value: unknown): Record<string, unknown> | string {
+  if (value == null) return String(value)
+  if (Array.isArray(value)) return { type: 'array', length: value.length }
+  if (typeof value === 'object') {
+    return { type: 'object', keys: Object.keys(value as Record<string, unknown>).slice(0, 20) }
+  }
+  return { type: typeof value, valueLength: String(value).length }
+}
+
 /** 同时活跃的 task 列表（用于 cancelAll） */
 const activeRuns: Array<{ ac: AbortController; tabId: string }> = []
 
 export async function runScript(req: RunScriptRequest): Promise<RunScriptResult> {
   const logs: string[] = []
   const log = (m: unknown): void => {
-    const s = typeof m === 'string' ? m : JSON.stringify(m)
+    const raw = typeof m === 'string' ? m : JSON.stringify(m)
+    const s = sanitizeLogText(raw).slice(0, 500)
     logs.push(s)
     // 同时实时打到主进程 stderr，方便看脚本内部进度（不然 logs 数组只在 runScript 返回时才带回 renderer）
     console.log(`[script log][${req?.tabId ?? '-'}] ${s}`)
@@ -207,7 +218,7 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
   }
 
   // 1) 找到对应 tab 的 webContents
-  const wc = tabManager.getWebContentsById(req.tabId)
+  let wc = tabManager.getWebContentsById(req.tabId)
   if (!wc) {
     return {
       ok: false,
@@ -223,14 +234,53 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
   const expectedHost = typeof req.expectedHost === 'string' ? req.expectedHost : undefined
   const URL_READY_TIMEOUT_MS = 10000
   const urlReadyDeadline = Date.now() + URL_READY_TIMEOUT_MS
-  const initialUrl = wc.getURL()
+  let initialUrl = ''
+  try {
+    initialUrl = wc.getURL()
+  } catch {
+    wc = null
+  }
+  if (!wc) {
+    return {
+      ok: false,
+      error: { code: 'TAB_NOT_FOUND', message: `tab "${req.tabId}" was closed before ready` },
+      elapsedMs: Date.now() - startedAt,
+      logs
+    }
+  }
   console.log(
-    `[runner] tabId=${req.tabId} initial url="${initialUrl}" expectedHost=${expectedHost ?? '<any>'}, polling for ready...`
+    `[runner] tabId=${req.tabId} initial url="${sanitizeLogUrl(initialUrl)}" expectedHost=${expectedHost ?? '<any>'}, polling for ready...`
   )
   let pollCount = 0
   while (Date.now() < urlReadyDeadline) {
     pollCount += 1
-    const u = wc.getURL()
+    const currentWc = tabManager.getWebContentsById(req.tabId)
+    if (!currentWc) {
+      return {
+        ok: false,
+        error: {
+          code: 'TAB_NOT_FOUND',
+          message: `tab "${req.tabId}" was closed while waiting for page ready`
+        },
+        elapsedMs: Date.now() - startedAt,
+        logs
+      }
+    }
+    wc = currentWc
+    let u = ''
+    try {
+      u = currentWc.getURL()
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'TAB_NOT_FOUND',
+          message: `tab "${req.tabId}" became unreadable while waiting for page ready`
+        },
+        elapsedMs: Date.now() - startedAt,
+        logs
+      }
+    }
     if (u && u !== 'about:blank') {
       if (!expectedHost) break
       try {
@@ -247,27 +297,34 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
     }
     if (pollCount % 10 === 0) {
       // 每 1.5s 打一次进度，方便排查
-      console.log(`[runner] still waiting url... currently="${u}" (poll #${pollCount})`)
+      console.log(
+        `[runner] still waiting url... currently="${sanitizeLogUrl(u)}" (poll #${pollCount})`
+      )
     }
     await new Promise((r) => setTimeout(r, 150))
   }
-  const url = wc.getURL()
+  let url = ''
+  try {
+    url = wc.getURL()
+  } catch {
+    url = ''
+  }
   if (!url || url === 'about:blank') {
     console.warn(
-      `[runner] url-ready TIMEOUT for tabId=${req.tabId} after ${URL_READY_TIMEOUT_MS}ms (last="${url}")`
+      `[runner] url-ready TIMEOUT for tabId=${req.tabId} after ${URL_READY_TIMEOUT_MS}ms (last="${sanitizeLogUrl(url)}")`
     )
     return {
       ok: false,
       error: {
         code: 'PAGE_NOT_FOUND',
-        message: `tab url not ready after ${URL_READY_TIMEOUT_MS}ms (got "${url}"); did loadURL complete? 检查目标 URL 是否能访问 / 被反爬挡住`
+        message: `tab url not ready after ${URL_READY_TIMEOUT_MS}ms (got "${sanitizeLogUrl(url)}"); did loadURL complete? 检查目标 URL 是否能访问 / 被反爬挡住`
       },
       elapsedMs: Date.now() - startedAt,
       logs
     }
   }
-  console.log(`[runner] tabId=${req.tabId} url ready: ${url}`)
-  logs.push(`runner: tab url ready: ${url}`)
+  console.log(`[runner] tabId=${req.tabId} url ready: ${sanitizeLogUrl(url)}`)
+  logs.push(`runner: tab url ready: ${sanitizeLogUrl(url)}`)
 
   // 2) 连 CDP，找对应 page
   console.log(`[runner] tabId=${req.tabId} connecting CDP and finding Playwright Page...`)
@@ -275,15 +332,40 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
   try {
     page = await findPageForUrl(url)
   } catch (e) {
-    console.warn(`[runner] CDP_CONNECT_FAILED:`, (e as Error).message)
+    if (!tabManager.getWebContentsById(req.tabId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'TAB_NOT_FOUND',
+          message: `tab "${req.tabId}" was closed while connecting CDP`
+        },
+        elapsedMs: Date.now() - startedAt,
+        logs
+      }
+    }
+    console.warn(`[runner] CDP_CONNECT_FAILED:`, summarizeErrorForLog(e))
     return {
       ok: false,
-      error: { code: 'CDP_CONNECT_FAILED', message: (e as Error).message },
+      error: {
+        code: 'CDP_CONNECT_FAILED',
+        message: sanitizeLogText((e as Error).message)
+      },
       elapsedMs: Date.now() - startedAt,
       logs
     }
   }
   if (!page) {
+    if (!tabManager.getWebContentsById(req.tabId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'TAB_NOT_FOUND',
+          message: `tab "${req.tabId}" was closed before Playwright matched the page`
+        },
+        elapsedMs: Date.now() - startedAt,
+        logs
+      }
+    }
     // 列出当前 Playwright 看到的所有 page URL，便于排查 URL 不匹配问题
     const allPageUrls: string[] = []
     try {
@@ -291,7 +373,7 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
       for (const ctx of br.contexts()) {
         for (const p of ctx.pages()) {
           try {
-            allPageUrls.push(p.url())
+            allPageUrls.push(sanitizeLogUrl(p.url()))
           } catch {
             /* ignore closed */
           }
@@ -301,7 +383,7 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
       /* noop */
     }
     console.warn(
-      `[runner] PAGE_NOT_FOUND for tabId=${req.tabId} url=${url}, ` +
+      `[runner] PAGE_NOT_FOUND for tabId=${req.tabId} url=${sanitizeLogUrl(url)}, ` +
         `playwright sees ${allPageUrls.length} pages: ${JSON.stringify(allPageUrls)}`
     )
     return {
@@ -309,7 +391,7 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
       error: {
         code: 'PAGE_NOT_FOUND',
         message:
-          `no playwright page matches url=${url}; ` +
+          `no playwright page matches url=${sanitizeLogUrl(url)}; ` +
           `playwright sees: ${allPageUrls.join(' | ') || '<none>'}`
       },
       elapsedMs: Date.now() - startedAt,
@@ -325,18 +407,38 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
   }
   if (playwrightPageUrl !== url) {
     console.warn(
-      `[runner] tabId=${req.tabId} URL MISMATCH: wc.getURL()="${url}" but playwright page.url()="${playwrightPageUrl}"; ` +
+      `[runner] tabId=${req.tabId} URL MISMATCH: wc.getURL()="${sanitizeLogUrl(url)}" but playwright page.url()="${sanitizeLogUrl(playwrightPageUrl)}"; ` +
         `如果 page.url() 是空 / about:blank 且 wc 是 BOSS URL，大概率是 BOSS 反爬触发把 page 替换了`
     )
   }
   console.log(
-    `[runner] tabId=${req.tabId} matched page (playwright page.url()="${playwrightPageUrl}"), running script body...`
+    `[runner] tabId=${req.tabId} matched page (playwright page.url()="${sanitizeLogUrl(playwrightPageUrl)}"), running script body...`
   )
+
+  if (!tabManager.getWebContentsById(req.tabId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'TAB_NOT_FOUND',
+        message: `tab "${req.tabId}" was closed before script start`
+      },
+      elapsedMs: Date.now() - startedAt,
+      logs
+    }
+  }
 
   // 3) 准备沙箱 + AbortController + timer
   const ac = new AbortController()
+  let tabInvalidationReason = ''
   const timeoutMs = req.timeoutMs ?? 60000
   const timer = setTimeout(() => ac.abort(new Error('TIMEOUT')), timeoutMs)
+  const unsubscribeTabInvalidated = tabManager.onTabInvalidated((event) => {
+    if (event.tabId !== req.tabId) return
+    tabInvalidationReason = event.reason
+    const err = new Error('TAB_INVALIDATED') as Error & { code: string }
+    err.code = 'TAB_INVALIDATED'
+    if (!ac.signal.aborted) ac.abort(err)
+  })
   activeRuns.push({ ac, tabId: req.tabId })
 
   try {
@@ -381,36 +483,44 @@ export async function runScript(req: RunScriptRequest): Promise<RunScriptResult>
 
     console.log(
       `[runner] tabId=${req.tabId} script OK in ${Date.now() - startedAt}ms, data=`,
-      data && typeof data === 'object' ? JSON.stringify(data).slice(0, 300) : data
+      summarizeRunnerData(data)
     )
     return { ok: true, data, elapsedMs: Date.now() - startedAt, logs }
   } catch (e) {
     const err = e as Error & { code?: string }
-    const isAbort = err.name === 'AbortError' || /aborted|abort/i.test(err.message || '')
+    const isTabInvalidated = Boolean(tabInvalidationReason) || err.code === 'TAB_INVALIDATED'
+    const isAbort =
+      !isTabInvalidated && (err.name === 'AbortError' || /aborted|abort/i.test(err.message || ''))
     const isTimeout = ac.signal.reason instanceof Error && ac.signal.reason.message === 'TIMEOUT'
     console.warn(
       `[runner] tabId=${req.tabId} script FAILED in ${Date.now() - startedAt}ms: ` +
-        `name=${err.name} code=${err.code ?? '-'} msg=${err.message} isTimeout=${isTimeout}`
+        `name=${sanitizeLogText(err.name)} code=${sanitizeLogText(err.code ?? '-')}` +
+        ` msg=${sanitizeLogText(err.message)} isTimeout=${isTimeout}`
     )
-    const code: NonNullable<RunScriptResult['error']>['code'] = isTimeout
-      ? 'TIMEOUT'
-      : isAbort
-        ? 'CANCELLED'
-        : 'SCRIPT_ERROR'
+    const code: NonNullable<RunScriptResult['error']>['code'] = isTabInvalidated
+      ? 'TAB_NOT_FOUND'
+      : isTimeout
+        ? 'TIMEOUT'
+        : isAbort
+          ? 'CANCELLED'
+          : 'SCRIPT_ERROR'
     return {
       ok: false,
       error: {
         code,
-        message: err.message || String(e),
-        name: err.name,
-        stack: err.stack,
-        scriptCode: err.code
+        message: isTabInvalidated
+          ? `页面已关闭或失效，当前任务已停止（${sanitizeLogText(tabInvalidationReason || 'tab invalidated')}）`
+          : sanitizeLogText(err.message || String(e)),
+        name: sanitizeLogText(err.name),
+        stack: sanitizeLogText(err.stack || ''),
+        scriptCode: sanitizeLogText(err.code || '')
       },
       elapsedMs: Date.now() - startedAt,
       logs
     }
   } finally {
     clearTimeout(timer)
+    unsubscribeTabInvalidated()
     const idx = activeRuns.findIndex((r) => r.ac === ac)
     if (idx >= 0) activeRuns.splice(idx, 1)
   }

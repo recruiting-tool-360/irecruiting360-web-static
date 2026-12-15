@@ -25,6 +25,11 @@ import {
   detectBossEntitlementDialog,
 } from "src/util/automation/bossEntitlementDialog";
 
+import {
+  enterBossInteraction,
+  ensureBossMainTab,
+} from "src/util/automation/bossMenuNavigation";
+
 const INTERACTION_URL = "https://www.zhipin.com/web/chat/interaction";
 const TARGET_ATTRIBUTE = "data-ikz-interaction-target";
 
@@ -56,7 +61,8 @@ const ACTION_VERIFY_TIMEOUT_MS = 4_000;
 const NAVIGATION_READY_TIMEOUT_MS = 20_000;
 const TARGET_STABLE_WAIT_MS = 350;
 const MAX_ACTION_RETRIES = 1;
-const MAX_SCROLL_ROUNDS = 12;
+const LIST_LOOKUP_TIMEOUT_MS = 120_000;
+const LIST_IDLE_TIMEOUT_MS = 12_000;
 
 function isInElectronClient() {
   return Boolean(
@@ -396,6 +402,7 @@ function buildCollectedTabStateScript(marker) {
     found: true,
     current: tab.classList.contains('curr'),
     visible: true,
+    listReady: !!tab.ownerDocument.querySelector('.page-interaction #recommend-list'),
     selector: '[' + markerAttr + '="' + marker + '"]',
     foundIn: foundIn
   };
@@ -405,18 +412,18 @@ function buildCollectedTabStateScript(marker) {
 
 /** 确保当前位于互动页「收藏牛人」列表。 */
 async function ensureCollectedTab(tabId) {
+  let clicked = false;
   const startedAt = Date.now();
-  while (Date.now() - startedAt < PAGE_READY_TIMEOUT_MS) {
+  while (Date.now() - startedAt < LIST_LOOKUP_TIMEOUT_MS) {
     const marker = createMarker("collected-tab");
     const state = await evalOnTab(
       tabId,
       buildCollectedTabStateScript(marker)
     );
-    if (state?.found && state.current) return true;
-    if (state?.found && state.visible && state.selector) {
+    if (state?.visible && state.current && state.listReady) return true;
+    if (!clicked && state?.visible && !state.current && state.selector) {
       await clickOnTab(tabId, state.selector);
-      await sleep(700);
-      return true;
+      clicked = true;
     }
     await sleep(400);
   }
@@ -461,8 +468,15 @@ async function resetInteractionListScroll(tabId) {
  * 打开 BOSS 互动页并准备好“收藏牛人”列表，供沟通和取消收藏 RPA 共用。
  * 返回的 tab 保持后台渲染，不会提前把用户从 i 快招切走。
  */
-export async function prepareBossCollectedInteractionTab() {
-  const tabId = await openInteractionTabInBackground();
+async function openInteractionForGreeting() {
+  const { tabId } = await ensureBossMainTab();
+  await enterBossInteraction(tabId);
+  await waitForInteractionPageReady(tabId);
+  return tabId;
+}
+
+export async function prepareBossCollectedInteractionTab(openTab = openInteractionTabInBackground) {
+  const tabId = await openTab();
   await closeExistingInteractionDialogs(tabId);
   await ensureCollectedTab(tabId);
   await resetInteractionListScroll(tabId);
@@ -583,6 +597,7 @@ function buildProbeTargetActionScript(geekIds, geekName, marker) {
   return {
     candidateFound: false,
     error: 'CANDIDATE_NOT_FOUND',
+    lastCardId: allCards.length ? allCards[allCards.length - 1].domId : '',
     totalCards: allCards.length,
     sampleDomIds: sampleDomIds
   };
@@ -637,7 +652,7 @@ function buildScrollInteractionListScript() {
     var next = Math.min(maxTop, before + Math.max(240, item.clientHeight * 0.72));
     if (next <= before + 2) continue;
     item.scrollTo({ top: next, behavior: 'smooth' });
-    return { progressed: true, before: Math.round(before), after: Math.round(next), foundIn: candidates[ci].frame };
+    return { top: Math.round(before), requestedTop: Math.round(next), height: item.scrollHeight, bottom: false, element: item.tagName + "." + item.className };
   }
   for (var wdi = 0; wdi < docs.length; wdi++) {
     var scrollingElement = docs[wdi].doc.scrollingElement || docs[wdi].doc.documentElement;
@@ -646,20 +661,28 @@ function buildScrollInteractionListScript() {
     var documentNext = Math.min(documentMax, documentBefore + Math.max(320, docs[wdi].win.innerHeight * 0.72));
     if (documentNext > documentBefore + 2) {
       docs[wdi].win.scrollTo({ top: documentNext, behavior: 'smooth' });
-      return { progressed: true, before: Math.round(documentBefore), after: Math.round(documentNext), documentScroll: true, foundIn: docs[wdi].label };
+      return { top: Math.round(documentBefore), requestedTop: Math.round(documentNext), height: scrollingElement.scrollHeight, bottom: false, documentScroll: true };
     }
   }
-  return { progressed: false, candidateCount: candidates.length };
+  var ended = candidates.some(function(candidate) {
+    var lines = (candidate.node.innerText || '').trim().split(/\\n/);
+    return /^(没有更多了?|暂无更多数据|已加载全部|没有更多数据了?)[~～。！!]*$/.test(lines[lines.length - 1].trim());
+  });
+  return { bottom: true, ended: ended, candidateCount: candidates.length };
 })();
 `;
 }
 
 async function waitForTargetAction(tabId, geekIds, geekName) {
   const startedAt = Date.now();
-  let scrollRounds = 0;
+  let lastProgressAt = startedAt;
+  let previousState;
+  let previousEnded = false;
+  let lastScroll = null;
+  let scrollAttempts = 0;
   let lastProbe = null;
 
-  while (Date.now() - startedAt < PAGE_READY_TIMEOUT_MS) {
+  while (Date.now() - startedAt < LIST_LOOKUP_TIMEOUT_MS) {
     const marker = createMarker("interaction-action");
     lastProbe = await evalOnTab(
       tabId,
@@ -687,16 +710,24 @@ async function waitForTargetAction(tabId, geekIds, geekName) {
     }
     if (lastProbe?.error === "NAME_AMBIGUOUS") return lastProbe;
 
-    if (!lastProbe?.candidateFound && scrollRounds < MAX_SCROLL_ROUNDS) {
-      const scrollResult = await evalOnTab(
-        tabId,
-        buildScrollInteractionListScript()
-      );
-      if (scrollResult?.progressed) scrollRounds += 1;
+    if (!lastProbe?.candidateFound) {
+      const scroll = await evalOnTab(tabId, buildScrollInteractionListScript());
+      lastScroll = scroll;
+      if (scroll && !scroll.bottom) scrollAttempts++;
+      const state = JSON.stringify([scroll?.top, scroll?.height, lastProbe?.totalCards, lastProbe?.lastCardId]);
+      if (state !== previousState) {
+        lastProgressAt = Date.now();
+      } else if (scroll?.ended && previousEnded) {
+        return lastProbe;
+      }
+      previousState = state;
+      previousEnded = Boolean(scroll?.ended);
     }
+    if (Date.now() - lastProgressAt >= LIST_IDLE_TIMEOUT_MS) break;
     await sleep(450);
   }
-  return lastProbe;
+  if (lastProbe?.candidateFound) return lastProbe;
+  return { ...lastProbe, error: "LIST_LOOKUP_TIMEOUT", lastScroll, scrollAttempts, elapsedMs: Date.now() - startedAt };
 }
 
 async function probeTargetAction(tabId, geekIds, geekName, markerPrefix) {
@@ -1032,7 +1063,7 @@ export async function greetBossInteractionGeek(resume, options = {}) {
 
   let tabId;
   try {
-    tabId = await prepareBossCollectedInteractionTab();
+    tabId = await prepareBossCollectedInteractionTab(openInteractionForGreeting);
   } catch (error) {
     return {
       ok: false,
@@ -1070,6 +1101,14 @@ export async function greetBossInteractionGeek(resume, options = {}) {
       geekName,
       probe,
     });
+    if (probe?.error === "LIST_LOOKUP_TIMEOUT") {
+      return {
+        ok: false,
+        code: "LIST_LOOKUP_TIMEOUT",
+        message: "BOSS 收藏牛人列表加载超时，未能完成查找，请重试",
+        tabId,
+      };
+    }
     const ambiguous = probe?.error === "NAME_AMBIGUOUS";
     return {
       ok: false,

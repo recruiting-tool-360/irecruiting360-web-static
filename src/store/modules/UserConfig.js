@@ -21,6 +21,8 @@ export default {
          * 永久持久化（vuex-persistedstate paths 配在 store/index.js）。
          */
         lastSsoUserKey: '',
+        /** 最近一次成功 SSO 的招聘企业 ID，用于同进程刷新后恢复客户端会话。 */
+        lastRecruitCompanyId: '',
     }),
     mutations: {
         changeUserInfo(state, user) {
@@ -40,6 +42,9 @@ export default {
         },
         setLastSsoUserKey(state, key) {
             state.lastSsoUserKey = typeof key === 'string' ? key : '';
+        },
+        setLastRecruitCompanyId(state, companyId) {
+            state.lastRecruitCompanyId = companyId == null ? '' : String(companyId);
         },
         updateSsoThemeColor(state, color) {
             state.userColor = color;
@@ -73,6 +78,9 @@ export default {
         },
         getLastSsoUserKey(state) {
             return state.lastSsoUserKey || '';
+        },
+        getLastRecruitCompanyId(state) {
+            return state.lastRecruitCompanyId || '';
         },
     },
 

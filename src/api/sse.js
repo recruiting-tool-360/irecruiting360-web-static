@@ -4,6 +4,12 @@
 import notify from 'src/util/notify'
 import store from '../store'
 import Cookies from 'js-cookie'
+import {
+  maskLogIdentifier,
+  sanitizeLogUrl,
+  summarizeErrorForLog
+} from 'src/util/logRedaction'
+import { getAiRecruitTaskSseContext } from 'src/util/aiRecruitTaskSse'
 
 class SseClient {
   constructor() {
@@ -68,17 +74,23 @@ class SseClient {
       params.append('satoken', satoken)
     }
 
+    // AI 寻聘任务只投递到当前客户端会话；普通聊天/通知 SSE 仍兼容没有会话上下文的情况。
+    const taskSseContext = getAiRecruitTaskSseContext(store.state?.AiRecruitClient)
+    if (taskSseContext) {
+      params.append('clientSessionId', taskSseContext.clientSessionId)
+      params.append('sessionEpoch', String(taskSseContext.sessionEpoch))
+    }
+
     // 如果有参数，添加到URL
     if (params.toString()) {
       url += `?${params.toString()}`
     }
 
-    const maskedUrl = String(url).replace(
-      /(satoken=)[^&]+/,
-      (_m, prefix) => `${prefix}******`
-    )
     console.log(
-      `[任务流程] [sse] connect → ${maskedUrl} | userId=${userId ?? '-'} satoken=${satoken ? 'yes' : 'no'}`
+      `[任务流程] [sse] connect → ${sanitizeLogUrl(url)} | userId=${maskLogIdentifier(userId) || '-'}`
+        + ` satoken=${satoken ? 'yes' : 'no'}`
+        + ` clientSessionId=${maskLogIdentifier(taskSseContext?.clientSessionId) || '-'}`
+        + ` sessionEpoch=${taskSseContext?.sessionEpoch || '-'}`
     )
     this.eventSource = new EventSource(url)
 
@@ -112,7 +124,7 @@ class SseClient {
         errorMsg = data.message || errorMsg
       } catch (e) {
         // 如果解析失败，使用默认消息
-        console.warn('[任务流程] 解析认证错误消息失败:', e)
+        console.warn('[任务流程] 解析认证错误消息失败:', summarizeErrorForLog(e))
       }
 
       // 显示错误消息
@@ -153,7 +165,10 @@ class SseClient {
               (d.shouldContinue != null ? ` shouldContinue=${d.shouldContinue}` : '')
           )
         } catch (_e) {
-          console.log('[任务流程] [sse] ← MESSAGE (non-json)', String(messageData).slice(0, 300))
+          console.log(
+            '[任务流程] [sse] ← MESSAGE (non-json)',
+            `len=${String(messageData).length}`
+          )
         }
 
         // 处理消息，确保即使解析失败也不会中断
@@ -167,7 +182,10 @@ class SseClient {
               try {
                 callback(jsonData);
               } catch (callbackError) {
-                console.error('[任务流程] 消息回调执行错误:', callbackError);
+                console.error(
+                  '[任务流程] 消息回调执行错误:',
+                  summarizeErrorForLog(callbackError)
+                );
               }
             });
           }
@@ -183,13 +201,16 @@ class SseClient {
               try {
                 callback(messageData);
               } catch (callbackError) {
-                console.error('[任务流程] 消息回调执行错误:', callbackError);
+                console.error(
+                  '[任务流程] 消息回调执行错误:',
+                  summarizeErrorForLog(callbackError)
+                );
               }
             });
           }
         }
       } catch (e) {
-        console.error('[任务流程] 处理MESSAGE事件出错:', e);
+        console.error('[任务流程] 处理MESSAGE事件出错:', summarizeErrorForLog(e));
       }
     })
 
@@ -204,7 +225,10 @@ class SseClient {
             parsedData = JSON.parse(event.data)
           } catch (e) {
             // 如果解析失败，保留原始字符串
-            console.warn('[任务流程] 解析JSON失败，使用原始字符串', e)
+            console.warn(
+              '[任务流程] 解析JSON失败，使用原始字符串',
+              summarizeErrorForLog(e)
+            )
           }
         }
         this.listeners['broadcast'].forEach(callback => callback(parsedData))
@@ -224,7 +248,7 @@ class SseClient {
           // console.log(`心跳序列号: ${this.lastHeartbeatSeq}`);
         }
       } catch (e) {
-        console.warn('[任务流程] 解析心跳消息失败:', e);
+        console.warn('[任务流程] 解析心跳消息失败:', summarizeErrorForLog(e));
       }
 
       // 触发心跳回调
@@ -233,7 +257,7 @@ class SseClient {
           try {
             callback(event.data);
           } catch (e) {
-            console.error('[任务流程] 心跳回调执行错误:', e);
+            console.error('[任务流程] 心跳回调执行错误:', summarizeErrorForLog(e));
           }
         });
       }
@@ -399,7 +423,7 @@ class SseClient {
         try {
           callback({type: 'silent_disconnect'});
         } catch (e) {
-          console.error('[任务流程] 连接问题回调执行错误:', e);
+          console.error('[任务流程] 连接问题回调执行错误:', summarizeErrorForLog(e));
         }
       });
     }
@@ -440,10 +464,10 @@ class SseClient {
         }
       })
       .catch(error => {
-        console.error('[任务流程] Ping请求失败:', error);
+        console.error('[任务流程] Ping请求失败:', summarizeErrorForLog(error));
       });
     } catch (e) {
-      console.error('[任务流程] 发送ping请求出错:', e);
+      console.error('[任务流程] 发送ping请求出错:', summarizeErrorForLog(e));
     }
   }
 
@@ -463,9 +487,14 @@ class SseClient {
           body: JSON.stringify({
             messageId: message.id
           })
-        }).catch(e => console.warn('[任务流程] 发送消息确认失败:', e));
+        }).catch(e =>
+          console.warn('[任务流程] 发送消息确认失败:', summarizeErrorForLog(e))
+        );
       } catch (e) {
-        console.warn('[任务流程] 准备消息确认请求失败:', e);
+        console.warn(
+          '[任务流程] 准备消息确认请求失败:',
+          summarizeErrorForLog(e)
+        );
       }
     }
   }
