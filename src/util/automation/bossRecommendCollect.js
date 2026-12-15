@@ -15,6 +15,7 @@
 import {
   BOSS_ENTITLEMENT_REQUIRED,
   detectBossEntitlementDialog,
+  probeOccludedEntitlement,
 } from "src/util/automation/bossEntitlementDialog";
 import {
   BOSS_RECOMMEND_DETAIL_CANVAS_READY_TIMEOUT_MS,
@@ -145,6 +146,8 @@ async function clickOnTab(tabId, selector, pressHoldMs = 70, options = {}) {
     ...options,
   });
   if (!res?.ok) {
+    const dialog = await probeOccludedEntitlement(tabId, res?.error);
+    if (dialog) throw createEntitlementRequiredError(dialog);
     const error = new Error(
       `clickOnTab failed (${res?.error?.code || "UNKNOWN"}): ${
         res?.error?.message || ""
@@ -894,7 +897,7 @@ async function waitForOpenedDetailState(
   do {
     try {
       const entitlement = await detectBossEntitlementDialog(tabId);
-      if (entitlement?.found) throw createEntitlementRequiredError();
+      if (entitlement?.found) throw createEntitlementRequiredError(entitlement);
 
       lastOrigin = await readDetailState(tabId, {
         timeoutMs: 0,
@@ -934,7 +937,7 @@ async function waitForOpenedDetailState(
       if (tab.loading) continue;
       try {
         const detailEntitlement = await detectBossEntitlementDialog(tab.id);
-        if (detailEntitlement?.found) throw createEntitlementRequiredError();
+        if (detailEntitlement?.found) throw createEntitlementRequiredError(detailEntitlement);
         lastDetailTab = await readDetailState(tab.id, {
           timeoutMs: 0,
           requireResumeCanvas,
@@ -973,9 +976,10 @@ async function waitForOpenedDetailState(
   };
 }
 
-function createEntitlementRequiredError() {
+function createEntitlementRequiredError(dialog) {
   const error = new Error("BOSS直聘查看权益不足，无法继续查看候选人");
   error.code = BOSS_ENTITLEMENT_REQUIRED;
+  error.variant = dialog?.variant;
   return error;
 }
 
@@ -990,7 +994,7 @@ async function waitForDetailState(
   do {
     try {
       const entitlement = await detectBossEntitlementDialog(tabId);
-      if (entitlement?.found) throw createEntitlementRequiredError();
+      if (entitlement?.found) throw createEntitlementRequiredError(entitlement);
 
       last = await readDetailState(tabId, { timeoutMs: 0, expectCollected });
       lastReadError = null;
@@ -1093,7 +1097,7 @@ async function waitForTransientDetailToSettle(tabId, timeoutMs) {
 
   while (Date.now() - startedAt < timeoutMs) {
     const entitlement = await detectBossEntitlementDialog(tabId);
-    if (entitlement?.found) throw createEntitlementRequiredError();
+    if (entitlement?.found) throw createEntitlementRequiredError(entitlement);
 
     const detailState = await readDetailState(tabId, {
       timeoutMs: 0,

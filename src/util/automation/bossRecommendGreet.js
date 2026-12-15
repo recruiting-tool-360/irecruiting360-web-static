@@ -28,7 +28,8 @@ import {
 } from "src/util/automation/bossRecommendGreetingConfirmation";
 import {
   BOSS_ENTITLEMENT_REQUIRED,
-  detectBossEntitlementDialog
+  detectBossEntitlementDialog,
+  probeOccludedEntitlement
 } from "src/util/automation/bossEntitlementDialog";
 
 const BOSS_CHANNEL = "boss";
@@ -477,6 +478,16 @@ async function readGreetingConfirmation(tabId, geekIds, geekName) {
   return res.result || {};
 }
 
+function greetingEntitlementFailure(tabId, dialog) {
+  return {
+    ok: false,
+    code: BOSS_ENTITLEMENT_REQUIRED,
+    variant: dialog.variant,
+    message: "BOSS直聘沟通权益不足，请开通权益后重试",
+    tabId
+  };
+}
+
 async function waitForGreetingConfirmation(tabId, geekIds, geekName) {
   const startedAt = Date.now();
   let dialogConfirmed = false;
@@ -513,12 +524,7 @@ async function waitForGreetingConfirmation(tabId, geekIds, geekName) {
       throw error;
     }
     if (entitlement?.found) {
-      return {
-        ok: false,
-        code: BOSS_ENTITLEMENT_REQUIRED,
-        message: "BOSS直聘沟通权益不足，请开通权益后重试",
-        tabId
-      };
+      return greetingEntitlementFailure(tabId, entitlement);
     }
 
     const probe = await readGreetingConfirmation(tabId, geekIds, geekName);
@@ -539,6 +545,8 @@ async function waitForGreetingConfirmation(tabId, geekIds, geekName) {
         requireVisible: true
       });
       if (!confirmResult?.ok) {
+        const dialog = await probeOccludedEntitlement(tabId, confirmResult?.error);
+        if (dialog) return greetingEntitlementFailure(tabId, dialog);
         return {
           ok: false,
           code: "GREETING_CONFIRM_FAILED",
@@ -716,6 +724,8 @@ export async function greetBossRecommendGeek(resume) {
   }
 
   if (!clickRes || !clickRes.ok) {
+    const dialog = await probeOccludedEntitlement(tabId, clickRes?.error);
+    if (dialog) return greetingEntitlementFailure(tabId, dialog);
     return {
       ok: false,
       code: "GREET_CLICK_FAILED",

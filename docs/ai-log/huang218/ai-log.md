@@ -131,3 +131,7 @@
 - 2026-12-14：立即沟通支持连续查找多页收藏牛人，区分查完未找到和加载超时。[验证记录](../../ai_log/huang218/2026-12-14-004-interaction-list-lookup.md)
 
 - 2026-12-14：回复任务支持原位重截和连续部分附件打分。[实现记录](../../ai_log/huang218/2026-12-14-005-reply-partial-attachment.md)
+
+- [搜索任务付费弹窗停止](../../ai_log/huang218/2026-12-15-004-search-entitlement-stop.md)
+
+- [权益耗尽时结束推荐任务](../../ai_log/huang218/2026-12-15-005-rights-finish-retry.md)

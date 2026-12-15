@@ -2614,6 +2614,11 @@ async function doFetchRecommend(args) {
           if (error?.code === "TASK_STOPPED" || isUserStopped()) throw error;
           if (error?.code === "BOSS_ENTITLEMENT_REQUIRED") {
             hardFailed = true;
+            runtimeEvent("search", "entitlement.stop", "STOPPED", {
+              taskId: _taskIdForPhase, taskChannelId: recommendTaskChannelId,
+              actionType: "VIEW", state: executionContext.filterMode,
+              reason: error.variant?.toUpperCase().replace(/-/g, "_"), errorCode: error.code
+            });
             hardFailure = { code: error.code, message: "BOSS直聘查看权益不足，推荐任务已停止" };
             store.commit("SearchTasks/setRecommendClientOutcome", { taskId: _taskIdForPhase, outcome: hardFailure });
             notify.warning(hardFailure.message);
@@ -3130,6 +3135,8 @@ async function doFetchRecommend(args) {
         break;
       }
 
+      if (hardFailure?.code === "BOSS_ENTITLEMENT_REQUIRED") break;
+
       // ===== 7) SSE 通过名单 → 回 BOSS 推荐列表逐个打开详情收藏 =====
       // 这一批先评分后收藏：只有通过画像评分的人才打开详情，不通过的人不产生收藏动作。
       // 后端统一返回 uniqSign：先按 uniqSign → encryptGeekId 反查，再定位 geek 卡片。
@@ -3383,7 +3390,17 @@ async function doFetchRecommend(args) {
                 executionContext,
                 candidate
               }),
-            greetCandidate: (candidate) => greetBossRecommendGeek(candidate),
+            greetCandidate: async (candidate) => {
+              const result = await greetBossRecommendGeek(candidate);
+              if (result?.code === "BOSS_ENTITLEMENT_REQUIRED") {
+                runtimeEvent("search", "entitlement.stop", "STOPPED", {
+                  taskId: _taskIdForPhase, taskChannelId: recommendTaskChannelId,
+                  actionType: "GREET", state: executionContext.filterMode,
+                  reason: result.variant?.toUpperCase().replace(/-/g, "_"), errorCode: result.code
+                });
+              }
+              return result;
+            },
             evaluateGuard: () =>
               evaluateExecutionGuard({
                 task: taskForGreeting,
