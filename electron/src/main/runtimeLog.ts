@@ -1,6 +1,6 @@
 import { createTaskContext, sanitizeEvent } from '../../../shared/runtimeLog.mjs'
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
-import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join, resolve, sep } from 'node:path'
 import { tabManager } from './TabManager'
@@ -89,7 +89,8 @@ export function recordRuntimeEvent(input: Record<string, unknown>): void {
 
 export function registerRuntimeLog(
   homeUrl: () => string,
-  getWindow: () => BrowserWindow | null | undefined
+  getWindow: () => BrowserWindow | null | undefined,
+  allowDiagnosticImages: boolean
 ): void {
   app.on('web-contents-created', (_event, contents) => {
     const clearHomeTask = (): void => {
@@ -144,6 +145,23 @@ export function registerRuntimeLog(
       frame === event.sender.mainFrame &&
       new URL(frame.url).origin === new URL(homeUrl()).origin
     )
+  }
+  if (allowDiagnosticImages) {
+    ipcMain.handle('runtimeLog:saveBlankAttachment', async (event, input) => {
+      if (!trusted(event)) throw new Error('无权保存附件诊断图')
+      const { taskId, taskChannelId, run, attempt, base64 } = input
+      if (![taskId, taskChannelId].every(v => typeof v === 'string' && /^\d{1,20}$/.test(v)) ||
+          !Number.isSafeInteger(run) || ![1, 2].includes(attempt) ||
+          typeof base64 !== 'string' || base64.length > 32 * 1024 * 1024)
+        throw new Error('附件诊断参数无效')
+      const image = Buffer.from(base64, 'base64')
+      if (image.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('需要 PNG 图片')
+      const directory = join(app.getPath('downloads'), 'i快招附件诊断')
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      await writeFile(join(directory, `${taskId}-${taskChannelId}-${run}-${attempt}.png`), image, {
+        flag: 'wx', mode: 0o600
+      })
+    })
   }
   ipcMain.handle('runtimeLog:record', (event, input) => {
     if (trusted(event) && input && typeof input === 'object') recordRuntimeEvent(input)

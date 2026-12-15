@@ -1421,7 +1421,10 @@ function setupApplicationMenu(displayName: string): void {
 }
 
 app.whenReady().then(() => {
-  registerRuntimeLog(resolveTargetUrl, () => mainWindow)
+  const diagnosticOrigin = new URL(resolveTargetUrl())
+  const localDev = !app.isPackaged && ['localhost', '127.0.0.1', '[::1]'].includes(diagnosticOrigin.hostname)
+  const qaDiagnostics = diagnosticOrigin.origin === PROD_TARGET_URL_QA2 && (!app.isPackaged || isQa2Build())
+  registerRuntimeLog(resolveTargetUrl, () => mainWindow, localDev || qaDiagnostics)
   registerSystemPower(() => tabManager.getHomeWebContents())
   registerBossRestrictionLog()
   // 用户确认二级修复后，必须在创建 persist:ihr360-main session 之前备份旧分区。

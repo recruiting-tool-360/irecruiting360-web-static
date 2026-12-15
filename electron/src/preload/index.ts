@@ -938,6 +938,10 @@ const siteNetwork = {
  */
 const native = {
   runtimeLog: {
+    ...(canMutateRuntimeConfig ? {
+      saveBlankAttachment: (input: { taskId: string; taskChannelId: string; run: number; attempt: number; base64: string }) =>
+        ipcRenderer.invoke('runtimeLog:saveBlankAttachment', input)
+    } : {}),
     record: (event: Record<string, unknown>) => ipcRenderer.invoke('runtimeLog:record', event),
     export: (filter: { start: number; end: number; taskId: string }) => ipcRenderer.invoke('runtimeLog:export', filter)
   },

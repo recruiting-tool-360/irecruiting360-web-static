@@ -136,6 +136,8 @@
 首次自动采集等待 BOSS 账号菜单可见，退出登录或关闭渠道会取消等待。补充页面检查与桌面蒙层耗时日志，冷启动真机复测待完成。
 [详细记录](../../ai_log/huang218/2026-12-15-001-boss-auto-collection-ready.md)
 
+- 2026-12-15 回复附件布局差异与测试环境末页判空截图已接入，待 QA 复现。[诊断记录](../../ai_log/huang218/2026-12-15-002-reply-attachment-diagnostics.md)
+
 - [搜索任务付费弹窗停止](../../ai_log/huang218/2026-12-15-004-search-entitlement-stop.md)
 
 - [权益耗尽时结束推荐任务](../../ai_log/huang218/2026-12-15-005-rights-finish-retry.md)
