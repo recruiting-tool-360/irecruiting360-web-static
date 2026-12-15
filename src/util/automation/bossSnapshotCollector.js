@@ -231,13 +231,14 @@ function isInElectronClient() {
   );
 }
 
-async function showBossSnapshotOverlay() {
+async function showBossSnapshotOverlay(ownerId, signal) {
   const automation = getAutomationBridge();
   if (!automation?.showOverlay) return false;
   try {
     const alreadyVisible = await automation.isOverlayVisible?.();
-    if (alreadyVisible) return false;
+    if (alreadyVisible || signal.aborted) return false;
     const result = await automation.showOverlay({
+      ownerId,
       title: "正在查看渠道权益",
       message:
         '客户端正在查看 <span class="channel">BOSS直聘</span> 渠道账号、职位和权益，请耐心等待，请勿同步操作。',
@@ -254,9 +255,9 @@ async function showBossSnapshotOverlay() {
   }
 }
 
-async function hideBossSnapshotOverlay() {
+async function hideBossSnapshotOverlay(ownerId) {
   try {
-    await getAutomationBridge()?.hideOverlay?.();
+    await getAutomationBridge()?.hideOverlay?.({ ownerId });
   } catch (error) {
     console.warn(
       `${BOSS_COLLECTION_LOG_PREFIX} 权益采集蒙层关闭失败`,
@@ -265,7 +266,7 @@ async function hideBossSnapshotOverlay() {
   }
 }
 
-function isBossEnabled(store) {
+export function isBossEnabled(store) {
   const list = store.getters.getUserChannelConfig;
   if (!Array.isArray(list) || list.length === 0) return true;
   const entry = list.find((item) => item && item.key === "BOSS");
@@ -3080,6 +3081,7 @@ async function runBossSnapshotCollection(store, opts) {
   const startedAt = Date.now();
   let tabId = "";
   let verificationMonitor;
+  const overlayOwner = "boss-snapshot-" + collectionId;
   let snapshotOverlayShown = false;
   let collectionStatus = "FAILED";
   try {
@@ -3126,7 +3128,7 @@ async function runBossSnapshotCollection(store, opts) {
     throwIfAborted(ctx.signal);
     snapshotOverlayShown = await runBossCollectionStep(
       "collection.show_overlay",
-      showBossSnapshotOverlay
+      () => showBossSnapshotOverlay(overlayOwner, ctx.signal)
     );
     throwIfAborted(ctx.signal);
     const activeTabId = tabs.find((tab) => tab.active === true)?.id || "none";
@@ -3420,7 +3422,7 @@ async function runBossSnapshotCollection(store, opts) {
     return { ok: false, status: "FAILED", error: info, errors: ctx.errors };
   } finally {
     verificationMonitor?.stop();
-    if (ctx.signal?.reason?.code !== BOSS_VERIFICATION_REQUIRED) {
+    if (ctx.signal?.reason?.code !== BOSS_VERIFICATION_REQUIRED && !opts.loginCycleSignal?.aborted) {
       await runBossCollectionStep(
         "collection.restore_job_list",
         async () =>
@@ -3433,7 +3435,7 @@ async function runBossSnapshotCollection(store, opts) {
     if (snapshotOverlayShown) {
       await runBossCollectionStep(
         "collection.hide_overlay",
-        hideBossSnapshotOverlay
+        () => hideBossSnapshotOverlay(overlayOwner)
       );
     }
   }
@@ -3501,6 +3503,17 @@ export async function ensureBossSnapshot(store, opts = {}) {
   const reason = opts.reason || "unspecified";
   const controller = new AbortController();
   collectionId = Date.now();
+  const overlayOwner = "boss-snapshot-" + collectionId;
+  const cancelLoginCycle = () => {
+    if (controller.signal.aborted) return;
+    const error = createAbortError("BOSS 登录状态或渠道已变更");
+    error.code = "BOSS_LOGIN_CYCLE_ENDED";
+    controller.abort(error);
+    void hideBossSnapshotOverlay(overlayOwner);
+    store.commit("failBossSnapshotCollection", toErrorInfo(error));
+  };
+  if (opts.loginCycleSignal?.aborted) return { ok: false, skipped: "login_cycle_ended" };
+  opts.loginCycleSignal?.addEventListener("abort", cancelLoginCycle, { once: true });
   runtimeEvent("collection", "snapshot", "START", { collectionId });
   const collectionTask = runBossSnapshotCollection(store, {
     ...opts,
@@ -3509,6 +3522,7 @@ export async function ensureBossSnapshot(store, opts = {}) {
     signal: controller.signal,
   });
   inflight = collectionTask.finally(() => {
+    opts.loginCycleSignal?.removeEventListener("abort", cancelLoginCycle);
     inflight = null;
   });
   void inflight.catch(() => {});

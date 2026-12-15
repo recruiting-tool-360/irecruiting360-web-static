@@ -68,6 +68,11 @@ export function sanitizeEvent(input, dev = false) {
       if (frameHits.has(value)) row[key] = value;
     } else if (attachmentInput && (key === "outerTag" || key === "innerTag")) {
       row[key] = domTags.has(value) ? value : "OTHER";
+    } else if (step === "collection.auto_ready" && key === "pagePath") {
+      // 仅记录站点路由，不保存查询参数、片段或可识别用户的动态值。
+      if (typeof value === "string" && /^\/(?:web\/(?:[a-z-]+\/)*[a-z-]*)?$/.test(value) && value.length <= 100) row.pagePath = value;
+    } else if (step === "collection.auto_ready" && key === "targetVisible") {
+      if (typeof value === "boolean") row.targetVisible = value;
     } else if (dom && flags.has(key)) {
       if (typeof value === "boolean") row[key] = value;
     } else if (dom && enums.has(key)) {

@@ -1,8 +1,9 @@
+import { bossReadinessRetryDelay, waitForBossCollectionPage } from "./automation/bossAutoCollectionReady.js";
 import { runtimeEvent } from "./runtimeLog.js";
 import { reportAiRecruitChannelState } from "src/api/aiRecruit/ClientSessionApi";
 import {
   BOSS_COLLECTION_LOG_PREFIX,
-  ensureBossSnapshot
+  ensureBossSnapshot, isBossEnabled
 } from "src/util/automation/bossSnapshotCollector";
 import {
   buildAiRecruitChannelStatePayload,
@@ -217,6 +218,8 @@ export function startAiRecruitChannelSync(store) {
   let taskQueue = Promise.resolve();
   let lastFingerprint = "";
   let autoCollectionAttempted = false;
+  let readinessCycle = new AbortController();
+  let readinessRetry;
   let lastObservedLogin = null;
   let loginCycleStartedAt = Date.now();
   let reportRetryTimer = null;
@@ -259,7 +262,13 @@ export function startAiRecruitChannelSync(store) {
     const loginChanged = lastObservedLogin !== login;
     const reLoggedIn = loginChanged && lastObservedLogin === false;
     lastObservedLogin = login;
-    if (!login) autoCollectionAttempted = false;
+    if (!login || !isBossEnabled(store)) {
+      readinessCycle.abort();
+      readinessCycle = new AbortController();
+      clearTimeout(readinessRetry);
+      autoCollectionAttempted = false;
+    }
+    const cycle = readinessCycle;
     if (!login || reLoggedIn) {
       snapshotContextReady = false;
       pendingSnapshotReport = false;
@@ -269,7 +278,7 @@ export function startAiRecruitChannelSync(store) {
     const loginCycleNeedsCollection = Boolean(login && !autoCollectionAttempted);
     const forceCollection =
       AUTO_BOSS_COLLECTION_ENABLED && loginCycleNeedsCollection;
-    if (login) autoCollectionAttempted = true;
+
 
     enqueue(async () => {
       if (stopped) return;
@@ -294,13 +303,45 @@ export function startAiRecruitChannelSync(store) {
         );
       }
       let result = null;
-      if (forceCollection) {
+      if (forceCollection && !autoCollectionAttempted && !cycle.signal.aborted && isBossEnabled(store)) {
+        const started = Date.now();
+        let previous;
+        const state = await waitForBossCollectionPage(cycle.signal, (sample) => {
+          const key = JSON.stringify(sample);
+          if (previous === key) return;
+          previous = key;
+          console.info(BOSS_COLLECTION_LOG_PREFIX, "boss_login_auto 页面检查", sample);
+          runtimeEvent("collection", "collection.auto_ready", "CHECK", {
+            triggerSource: "BOSS_LOGIN_AUTO",
+            state: sample.state,
+            pagePath: sample.path,
+            targetVisible: sample.menuVisible,
+            durationMs: Date.now() - started
+          });
+        });
+        runtimeEvent("collection", "collection.auto_ready", state === "READY" ? "SUCCESS" : "SKIP", {
+          reason: state, durationMs: Date.now() - started
+        });
+        if (cycle.signal.aborted || stopped || !isBossEnabled(store) || !isBossLoggedIn(store)) return;
+        if (state !== "READY") {
+          const delayMs = bossReadinessRetryDelay(state);
+          if (delayMs !== null) {
+            clearTimeout(readinessRetry);
+            readinessRetry = setTimeout(() => {
+              if (!cycle.signal.aborted && !autoCollectionAttempted) syncLogin(isBossLoggedIn(store));
+            }, delayMs);
+          }
+          return;
+        }
+        autoCollectionAttempted = true;
+        clearTimeout(readinessRetry);
         const reason = "boss_login_auto";
         console.info(
           `${BOSS_COLLECTION_LOG_PREFIX} auto trigger reason=${reason} session=${hasSession(store)}`
         );
         result = await ensureBossSnapshot(store, {
           force: true,
+          loginCycleSignal: cycle.signal,
           reason
         });
         snapshotContextReady =
@@ -527,6 +568,9 @@ export function startAiRecruitChannelSync(store) {
     (login) => syncLogin(login),
     { immediate: true }
   );
+  const stopEnabledWatch = store.watch(
+    () => isBossEnabled(store), () => syncLogin(isBossLoggedIn(store))
+  );
   const stopSnapshotWatch = store.watch(
     () => snapshotFingerprint(store),
     () => syncSnapshot(),
@@ -545,6 +589,9 @@ export function startAiRecruitChannelSync(store) {
 
   return () => {
     stopped = true;
+    readinessCycle.abort();
+    clearTimeout(readinessRetry);
+    stopEnabledWatch();
     clearReportRetry();
     if (businessDayRefreshTimer) {
       clearInterval(businessDayRefreshTimer);

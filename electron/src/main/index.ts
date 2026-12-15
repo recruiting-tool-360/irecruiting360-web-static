@@ -6,7 +6,7 @@ import icon128 from '../../resources/icons/128x128.png?asset'
 import iconIco from '../../resources/icons/128x128.png?asset'
 import { registerBossRestrictionLog } from './bossRestrictionLog'
 import { registerSystemPower } from './systemPower'
-import { registerRuntimeLog } from './runtimeLog'
+import { recordRuntimeEvent, registerRuntimeLog } from './runtimeLog'
 import { tabManager, pickChannelForUrl } from './TabManager'
 import {
   registerRecruitBridgeIpc,
@@ -956,7 +956,15 @@ function registerIpc(): void {
     if (normalizedCover.length === 0 || normalizedCover.includes('boss')) {
       tabManager.ensureBossSingletonTab()
     }
-    return showOverlay(normalized)
+    const collecting = normalized.title === '正在查看渠道权益'
+    const started = Date.now()
+    if (collecting) recordRuntimeEvent({ group: 'collection', step: 'overlay.native', phase: 'START' })
+    const result = await showOverlay(normalized)
+    if (collecting) recordRuntimeEvent({
+      group: 'collection', step: 'overlay.native', phase: result.ready ? 'SUCCESS' : 'FAILED',
+      durationMs: Date.now() - started
+    })
+    return result
   })
   ipcMain.handle('automation:hideOverlay', async (_e, payload: OverlayHidePayload) => {
     return hideOverlay(payload || {})

@@ -132,6 +132,10 @@
 
 - 2026-12-14：回复任务支持原位重截和连续部分附件打分。[实现记录](../../ai_log/huang218/2026-12-14-005-reply-partial-attachment.md)
 
+### 2026-12-15 BOSS 自动采集登录确认
+首次自动采集等待 BOSS 账号菜单可见，退出登录或关闭渠道会取消等待。补充页面检查与桌面蒙层耗时日志，冷启动真机复测待完成。
+[详细记录](../../ai_log/huang218/2026-12-15-001-boss-auto-collection-ready.md)
+
 - [搜索任务付费弹窗停止](../../ai_log/huang218/2026-12-15-004-search-entitlement-stop.md)
 
 - [权益耗尽时结束推荐任务](../../ai_log/huang218/2026-12-15-005-rights-finish-retry.md)
