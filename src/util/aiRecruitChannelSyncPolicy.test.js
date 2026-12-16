@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   canReportBossFullSnapshot,
+  createSnapshotReporter,
   shouldRunBossBusinessDayRefresh,
   shouldReportBossLogout,
   shouldReportBossSnapshot
@@ -118,4 +119,18 @@ test("runs one business-day refresh only for the active day and ready session", 
   );
   assert.equal(shouldRunBossBusinessDayRefresh({ ...ready, collecting: true }), false);
   assert.equal(shouldRunBossBusinessDayRefresh({ ...ready, login: false }), false);
+});
+
+test("queued notifications send each confirmed session snapshot once and allow retries", async () => {
+  const reporter = createSnapshotReporter();
+  const sent = [];
+  const report = key => reporter.send(key, async () => { sent.push(key); return {}; });
+  await assert.rejects(reporter.send("session1/snapshot1", async () => { throw Error("timeout"); }));
+  await report("session1/snapshot1");
+  await report("session1/snapshot1");
+  await report("session2/snapshot1");
+  await report("session2/snapshot2");
+  reporter.reset();
+  await report("session2/snapshot2");
+  assert.deepEqual(sent, ["session1/snapshot1", "session2/snapshot1", "session2/snapshot2", "session2/snapshot2"]);
 });

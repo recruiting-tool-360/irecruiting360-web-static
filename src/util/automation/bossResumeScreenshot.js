@@ -1,3 +1,4 @@
+import { attachmentLayoutChanges } from "../../../shared/runtimeLog.mjs";
 import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../runtimeLog.js";
 function measureResumeSlice(options) {
   function visible(element) {
@@ -2796,7 +2797,8 @@ export async function captureBossReplyAttachmentLongScreenshot(
     };
   };
 
-  const captureSlice = async (rect, phaseLabel) => {
+  const diagnosticRun = Date.now();
+  const captureSlice = async (rect, phaseLabel, blankAttempt) => {
     checkStopped();
     const response = await automation.captureTab({
       tabId,
@@ -2811,6 +2813,13 @@ export async function captureBossReplyAttachmentLongScreenshot(
     }
     const shot = await cropCapturedFrame(response.data, rect);
     if (!(await screenshotHasContent(shot.base64))) {
+      const log = window.__IKUAIZHAO_NATIVE__?.runtimeLog;
+      if (blankAttempt && log?.saveBlankAttachment) {
+        void log.saveBlankAttachment({
+          taskId: String(logContext.taskId || "0"), taskChannelId: String(logContext.taskChannelId || "0"),
+          run: diagnosticRun, attempt: blankAttempt, base64: shot.base64
+        }).catch(() => runtimeEvent("reply", "attachment.blank_image", "FAILED", logContext));
+      }
       const error = new Error(`附件截图为空: ${phaseLabel}`);
       error.code = "ATTACHMENT_SCREENSHOT_BLANK";
       throw error;
@@ -2818,11 +2827,11 @@ export async function captureBossReplyAttachmentLongScreenshot(
     return shot;
   };
 
-  const captureStableSlice = async (rect, phaseLabel, checkActive) => {
+  const captureStableSlice = async (rect, phaseLabel, checkActive, blankAttempt) => {
     checkStopped();
     await sleep(ATTACHMENT_SCREENSHOT_RENDER_SETTLE_MS);
     checkActive();
-    let previous = await captureSlice(rect, phaseLabel);
+    let previous = await captureSlice(rect, phaseLabel, blankAttempt);
     for (
       let attempt = 0;
       attempt < ATTACHMENT_SCREENSHOT_STABLE_ATTEMPTS;
@@ -2830,7 +2839,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
     ) {
       await sleep(ATTACHMENT_SCREENSHOT_STABLE_POLL_MS);
       checkActive();
-      const current = await captureSlice(rect, phaseLabel);
+      const current = await captureSlice(rect, phaseLabel, blankAttempt);
       if (await imagesAreVisuallyEqual(previous.base64, current.base64)) {
         return current;
       }
@@ -2884,6 +2893,13 @@ export async function captureBossReplyAttachmentLongScreenshot(
       frame.innerScrollHeight,
       frame.innerPageCount,
     ]);
+  const layoutChanged = (before, after, phase) => {
+    if (layout(before) === layout(after)) return false;
+    runtimeEvent("reply", "attachment.layout", phase, {
+      ...logContext, changes: attachmentLayoutChanges(before, after)
+    });
+    return true;
+  };
   const waitForMovement = async (before) => {
     const deadline = Date.now() + ATTACHMENT_SCROLL_SETTLE_TIMEOUT_MS;
     let latest = before;
@@ -2893,7 +2909,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       const previous = latest;
       latest = await readFrameState();
       verifyState(latest);
-      if (layout(latest) !== layout(before)) {
+      if (layoutChanged(before, latest, "SCROLL")) {
         throw attachmentError("ATTACHMENT_LAYOUT_CHANGED", "滚动期间附件布局发生变化");
       }
       if (latest.innerScrollTop !== before.innerScrollTop) {
@@ -3024,10 +3040,10 @@ export async function captureBossReplyAttachmentLongScreenshot(
       }
     }
     documentHeight = state.innerScrollHeight;
-    const initialLayout = layout(state);
-    const captureCurrentSlice = async (state, checkActive = checkStopped) => {
+    const initialFrame = state;
+    const captureCurrentSlice = async (state, checkActive = checkStopped, attempt = 1) => {
       verifyState(state);
-      if (layout(state) !== initialLayout) {
+      if (layoutChanged(initialFrame, state, "BEFORE_CAPTURE")) {
         throw attachmentError(
           "ATTACHMENT_LAYOUT_CHANGED",
           "附件布局变化，无法确认已有分片的覆盖范围"
@@ -3055,12 +3071,14 @@ export async function captureBossReplyAttachmentLongScreenshot(
       const shot = await captureStableSlice(
         rect,
         `附件分片 ${slices.length + 1}`,
-        checkActive
+        checkActive,
+        isReplyAttachmentBottomCovered(state, end) ? attempt : 0
       );
       checkActive();
       const after = await readFrameState();
       verifyState(after);
-      if (after.innerScrollTop !== top || layout(after) !== initialLayout) {
+      const changed = layoutChanged(initialFrame, after, "AFTER_CAPTURE");
+      if (after.innerScrollTop !== top || changed) {
         throw attachmentError(
           "ATTACHMENT_CAPTURE_MOVED",
           "截取分片期间附件滚动位置或布局变化"
@@ -3098,7 +3116,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
               };
               const settled = await waitForStableFrameContent(undefined, checkRetry);
               checkRetry();
-              return captureCurrentSlice(settled, checkRetry);
+              return captureCurrentSlice(settled, checkRetry, 2);
             })(),
             new Promise((_, reject) => {
               timer = setTimeout(() => {
@@ -3131,7 +3149,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       if (isReplyAttachmentBottomCovered(after, covered)) {
         const final = await waitForStableFrameContent(after);
         verifyState(final);
-        if (layout(final) !== initialLayout || final.innerScrollTop !== top ||
+        if (layoutChanged(initialFrame, final, "BOTTOM") || final.innerScrollTop !== top ||
             !isReplyAttachmentBottomCovered(final, covered)) {
           throw attachmentError(
             "ATTACHMENT_BOTTOM_UNVERIFIED",

@@ -14,6 +14,7 @@ import {
   isReplyTaskUserStoppedErrorCode,
   isReplyTaskIdentityValid,
   isReplyTaskLeaseActive,
+  isReplyLeaseInterruptedBySuspend,
   mergeReplyCandidateClassifications,
   normalizeMissingActions,
   planUnavailableAttachmentActions,
@@ -64,7 +65,7 @@ const handledInstructionIds = new Set();
 const stoppedReplyLeases = new Set();
 const stoppedReplyLeaseReasons = new Map();
 let executionQueue = Promise.resolve();
-let activeExecution = null;
+let activeReplyIdentity = null;
 
 const ATTACHMENT_POLL_INTERVAL_MS = 2000;
 const ATTACHMENT_POLL_MAX_ATTEMPTS = 60;
@@ -151,6 +152,19 @@ export function stopActiveReplyTask(
       String(errorCode || "BOSS_REPLY_TASK_STOPPED_USER")
     );
   }
+}
+
+export function stopReplyExecutionForSuspend(suspendGeneration) {
+  const identity = activeReplyIdentity;
+  if (!isReplyLeaseInterruptedBySuspend(identity, suspendGeneration)) {
+    runtimeEvent("session", "power.reply_stop", "SKIP", { reason: "NO_ACTIVE_REPLY_LEASE" });
+    return;
+  }
+  stopActiveReplyTask(identity.taskId, identity.taskLeaseEpoch, "SYSTEM_SUSPEND");
+  runtimeEvent("reply", "power.reply_stop", "SET", {
+    taskId: identity.taskId, taskChannelId: identity.taskChannelId,
+    taskLeaseEpoch: identity.taskLeaseEpoch, reason: "SYSTEM_SUSPEND"
+  });
 }
 
 function eventInstructionKey(event, context) {
@@ -899,6 +913,7 @@ async function executeReplyScan(store, event) {
   let terminalStatus = "COMPLETED";
   let terminalError = null;
 
+  activeReplyIdentity = identity;
   store.commit("setAiRecruitTaskLease", {
     taskId: identity.taskId,
     taskLeaseEpoch: identity.taskLeaseEpoch,
@@ -1583,7 +1598,8 @@ async function executeReplyScan(store, event) {
       normalized.code === "SYSTEM_SUSPEND" || isReplyTaskUserStopped(identity) ||
       isReplyTaskUserStoppedErrorCode(normalized.code)
     ) {
-      const reason = powerGeneration() !== identity.powerGeneration ? "SYSTEM_SUSPEND" : "STOPPED_BY_USER";
+      const reason = normalized.code === "SYSTEM_SUSPEND" || powerGeneration() !== identity.powerGeneration
+        ? "SYSTEM_SUSPEND" : "STOPPED_BY_USER";
       terminalStatus = "STOPPED";
       terminalError = null;
       store.commit("setAiRecruitReplyTaskState", {
@@ -1659,7 +1675,7 @@ async function executeReplyScan(store, event) {
       store.commit("finishAiRecruitReplyRun", { state: "COMPLETED" });
     }
     forgetStoppedLease(identity);
-    activeExecution = null;
+    activeReplyIdentity = null;
     logReplyTaskStep("dispatch", "END", identity, {
       status: terminalStatus,
       errorCode: terminalError?.code || "",
@@ -1692,11 +1708,10 @@ export function handleAiRecruitTaskEvent(store, event) {
   executionQueue = executionQueue
     .then(() => {
       if (powerBlocksTasks() || generation !== powerGeneration()) return { handled: false, reason: "SYSTEM_SUSPEND" };
-      activeExecution = executeReplyScan(store, event);
-      return activeExecution;
+      return executeReplyScan(store, event);
     })
     .catch((error) => {
-      activeExecution = null;
+      activeReplyIdentity = null;
       console.error(
         `${REPLY_TASK_LOG_PREFIX} 队列执行异常:`,
         summarizeErrorForLog(error)
@@ -1707,11 +1722,12 @@ export function handleAiRecruitTaskEvent(store, event) {
 }
 
 export function isReplyTaskExecuting() {
-  return Boolean(activeExecution);
+  return Boolean(activeReplyIdentity);
 }
 
 export default {
   handleAiRecruitTaskEvent,
   isReplyTaskExecuting,
   stopActiveReplyTask,
+  stopReplyExecutionForSuspend,
 };

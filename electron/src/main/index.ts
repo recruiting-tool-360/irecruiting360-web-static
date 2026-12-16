@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, Menu } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, Menu, nativeImage } from 'electron'
 import path, { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -6,7 +6,7 @@ import icon128 from '../../resources/icons/128x128.png?asset'
 import iconIco from '../../resources/icons/128x128.png?asset'
 import { registerBossRestrictionLog } from './bossRestrictionLog'
 import { registerSystemPower } from './systemPower'
-import { registerRuntimeLog } from './runtimeLog'
+import { recordRuntimeEvent, registerRuntimeLog } from './runtimeLog'
 import { tabManager, pickChannelForUrl } from './TabManager'
 import {
   registerRecruitBridgeIpc,
@@ -640,8 +640,18 @@ function createMainWindow(): BrowserWindow {
   // 防止页面 <title> 覆盖窗口标题
   mainWindow.on('page-title-updated', (e) => e.preventDefault())
 
-  if (isMac) {
-    app.dock?.setIcon(icon128)
+  // 安装版沿用 macOS 应用包图标，开发模式为 Electron 设置项目图标。
+  if (isMac && !app.isPackaged) {
+    const canvasSize = 128
+    const inset = 13
+    const size = canvasSize - inset * 2
+    const pixels = nativeImage.createFromPath(icon128).resize({ width: size, height: size }).toBitmap()
+    const canvas = Buffer.alloc(canvasSize * canvasSize * 4)
+    for (let y = 0; y < size; y++) {
+      const offset = ((y + inset) * canvasSize + inset) * 4
+      pixels.copy(canvas, offset, y * size * 4, (y + 1) * size * 4)
+    }
+    app.dock?.setIcon(nativeImage.createFromBitmap(canvas, { width: canvasSize, height: canvasSize }))
   }
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
@@ -956,7 +966,15 @@ function registerIpc(): void {
     if (normalizedCover.length === 0 || normalizedCover.includes('boss')) {
       tabManager.ensureBossSingletonTab()
     }
-    return showOverlay(normalized)
+    const collecting = normalized.title === '正在查看渠道权益'
+    const started = Date.now()
+    if (collecting) recordRuntimeEvent({ group: 'collection', step: 'overlay.native', phase: 'START' })
+    const result = await showOverlay(normalized)
+    if (collecting) recordRuntimeEvent({
+      group: 'collection', step: 'overlay.native', phase: result.ready ? 'SUCCESS' : 'FAILED',
+      durationMs: Date.now() - started
+    })
+    return result
   })
   ipcMain.handle('automation:hideOverlay', async (_e, payload: OverlayHidePayload) => {
     return hideOverlay(payload || {})
@@ -1413,7 +1431,10 @@ function setupApplicationMenu(displayName: string): void {
 }
 
 app.whenReady().then(() => {
-  registerRuntimeLog(resolveTargetUrl, () => mainWindow)
+  const diagnosticOrigin = new URL(resolveTargetUrl())
+  const localDev = !app.isPackaged && ['localhost', '127.0.0.1', '[::1]'].includes(diagnosticOrigin.hostname)
+  const qaDiagnostics = diagnosticOrigin.origin === PROD_TARGET_URL_QA2 && (!app.isPackaged || isQa2Build())
+  registerRuntimeLog(resolveTargetUrl, () => mainWindow, localDev || qaDiagnostics)
   registerSystemPower(() => tabManager.getHomeWebContents())
   registerBossRestrictionLog()
   // 用户确认二级修复后，必须在创建 persist:ihr360-main session 之前备份旧分区。

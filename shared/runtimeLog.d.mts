@@ -6,3 +6,4 @@ export function createTaskContext(): {
   update(row: Record<string, unknown>): void
   clear(): void
 }
+export function attachmentLayoutChanges(before: Record<string, unknown>, after: Record<string, unknown>): Record<string, unknown[]>

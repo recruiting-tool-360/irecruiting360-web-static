@@ -58,3 +58,35 @@ test("识别查看人数和职位沟通数的付费上限提示", () => {
     text: "选择购买 聊天加油包 商品需付"
   }), "");
 });
+
+test("权益对比表与结算文案同时出现时识别新版 VIP 购买窗", () => {
+  assert.equal(classifyBossEntitlementDialog({
+    text: "VIP账号 基础权益 每日主动查看 每日沟通总量 商品需付"
+  }), "legacy");
+  assert.equal(classifyBossEntitlementDialog({
+    text: "VIP账号 基础权益 每日主动查看 每日沟通总量"
+  }), "");
+});
+
+test("遮挡复查识别自身就是旧版弹窗的节点", async (t) => {
+  const { probeOccludedEntitlement } = await import("./bossEntitlementDialog.js");
+  const doc = {
+    querySelectorAll: selector => selector === "iframe" ? [] : [dialog],
+    defaultView: { getComputedStyle: () => ({ opacity: "1" }) }
+  };
+  const dialog = {
+    ownerDocument: doc, innerText: "每日沟通总量 商品需付",
+    matches: selector => selector.includes(".business-block-dialog"),
+    querySelector: () => null, getBoundingClientRect: () => ({ width: 100, height: 80 })
+  };
+  let probes = 0;
+  const previous = globalThis.window;
+  globalThis.window = { api: { automation: { evalOnTab: ({ code }) => {
+    probes++;
+    return { ok: true, result: Function("document", "return " + code.trim())(doc) };
+  } } } };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  assert.equal(await probeOccludedEntitlement("tab", { code: "CARD_NOT_FOUND" }), null);
+  assert.equal(probes, 0);
+  assert.equal((await probeOccludedEntitlement("tab", { code: "ELEMENT_OCCLUDED" })).variant, "legacy");
+});

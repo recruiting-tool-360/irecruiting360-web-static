@@ -67,3 +67,22 @@ export default {
   canReportBossFullSnapshot,
   shouldRunBossBusinessDayRefresh
 };
+
+// 登录、采集和会话监听共用串行队列。只记住服务端已确认的发送，失败留给重试。
+export function createSnapshotReporter() {
+  let confirmedKey = null;
+  let generation = 0;
+  return {
+    reset() {
+      generation++;
+      confirmedKey = null;
+    },
+    async send(key, operation) {
+      if (key === confirmedKey) return;
+      const started = generation;
+      const result = await operation();
+      if (result && generation === started) confirmedKey = key;
+      return result;
+    }
+  };
+}

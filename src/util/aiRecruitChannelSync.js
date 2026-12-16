@@ -1,8 +1,9 @@
+import { bossReadinessRetryDelay, waitForBossCollectionPage } from "./automation/bossAutoCollectionReady.js";
 import { runtimeEvent } from "./runtimeLog.js";
 import { reportAiRecruitChannelState } from "src/api/aiRecruit/ClientSessionApi";
 import {
   BOSS_COLLECTION_LOG_PREFIX,
-  ensureBossSnapshot
+  ensureBossSnapshot, isBossEnabled
 } from "src/util/automation/bossSnapshotCollector";
 import {
   buildAiRecruitChannelStatePayload,
@@ -11,6 +12,7 @@ import {
 import { nextAiRecruitChannelStateVersion } from "src/util/aiRecruitChannelStateVersion";
 import {
   canReportBossFullSnapshot,
+  createSnapshotReporter,
   shouldRunBossBusinessDayRefresh,
   shouldReportBossLogout,
   shouldReportBossSnapshot
@@ -88,6 +90,7 @@ function isBossLoggedIn(store) {
 function snapshotFingerprint(store) {
   const data = store?.state?.BossData || {};
   return [
+    data.collectionStartedAt || 0,
     data.account?.capturedAt || 0,
     data.lastFetchedAt || 0,
     data.accountPrivileges?.capturedAt || 0,
@@ -132,6 +135,15 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     return null;
   }
   const client = store.state.AiRecruitClient;
+  if (fullSnapshot && options.reporter) {
+    const key = JSON.stringify([client.clientSessionId, client.sessionEpoch, snapshotFingerprint(store)]);
+    return options.reporter.send(key, () => sendChannelState(store, channelLoginState, fullSnapshot, options));
+  }
+  return sendChannelState(store, channelLoginState, fullSnapshot, options);
+}
+
+async function sendChannelState(store, channelLoginState, fullSnapshot, options) {
+  const client = store.state.AiRecruitClient;
   const channelStateVersion = nextMonotonicVersion(store);
   const jobSnapshotVersion = fullSnapshot ? channelStateVersion : null;
   const payload = buildAiRecruitChannelStatePayload({
@@ -167,9 +179,10 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     }
     if (normalized.code === "SESSION_CONTEXT_CHANGED" && !options.contextRetry) {
       await rebuildClientSessionAfterContextChange(store);
-      return reportChannelState(store, channelLoginState, fullSnapshot, {
-        contextRetry: true
+      await reportChannelState(store, channelLoginState, fullSnapshot, {
+        ...options, contextRetry: true
       });
+      return null; // 新会话自行确认，旧会话的请求未成功。
     }
     throw normalized;
   }
@@ -200,9 +213,9 @@ function reportLogoutOnly(store) {
   );
 }
 
-function reportCurrentSnapshot(store) {
+function reportCurrentSnapshot(store, reporter) {
   if (!canReportFullSnapshot(store)) return Promise.resolve(null);
-  return reportWithRetry(store, () => reportChannelState(store, "LOGGED_IN", true), {
+  return reportWithRetry(store, () => reportChannelState(store, "LOGGED_IN", true, { reporter }), {
     fallbackCode: "CHANNEL_SNAPSHOT_SYNC_FAILED",
     fallbackMessage: "BOSS 账号、职位和权益同步失败"
   });
@@ -215,8 +228,10 @@ function reportCurrentSnapshot(store) {
 export function startAiRecruitChannelSync(store) {
   let stopped = false;
   let taskQueue = Promise.resolve();
-  let lastFingerprint = "";
+  const reporter = createSnapshotReporter();
   let autoCollectionAttempted = false;
+  let readinessCycle = new AbortController();
+  let readinessRetry;
   let lastObservedLogin = null;
   let loginCycleStartedAt = Date.now();
   let reportRetryTimer = null;
@@ -259,8 +274,15 @@ export function startAiRecruitChannelSync(store) {
     const loginChanged = lastObservedLogin !== login;
     const reLoggedIn = loginChanged && lastObservedLogin === false;
     lastObservedLogin = login;
-    if (!login) autoCollectionAttempted = false;
+    if (!login || !isBossEnabled(store)) {
+      readinessCycle.abort();
+      readinessCycle = new AbortController();
+      clearTimeout(readinessRetry);
+      autoCollectionAttempted = false;
+    }
+    const cycle = readinessCycle;
     if (!login || reLoggedIn) {
+      reporter.reset();
       snapshotContextReady = false;
       pendingSnapshotReport = false;
       loginCycleStartedAt = Date.now();
@@ -269,7 +291,7 @@ export function startAiRecruitChannelSync(store) {
     const loginCycleNeedsCollection = Boolean(login && !autoCollectionAttempted);
     const forceCollection =
       AUTO_BOSS_COLLECTION_ENABLED && loginCycleNeedsCollection;
-    if (login) autoCollectionAttempted = true;
+
 
     enqueue(async () => {
       if (stopped) return;
@@ -294,13 +316,45 @@ export function startAiRecruitChannelSync(store) {
         );
       }
       let result = null;
-      if (forceCollection) {
+      if (forceCollection && !autoCollectionAttempted && !cycle.signal.aborted && isBossEnabled(store)) {
+        const started = Date.now();
+        let previous;
+        const state = await waitForBossCollectionPage(cycle.signal, (sample) => {
+          const key = JSON.stringify(sample);
+          if (previous === key) return;
+          previous = key;
+          console.info(BOSS_COLLECTION_LOG_PREFIX, "boss_login_auto 页面检查", sample);
+          runtimeEvent("collection", "collection.auto_ready", "CHECK", {
+            triggerSource: "BOSS_LOGIN_AUTO",
+            state: sample.state,
+            pagePath: sample.path,
+            targetVisible: sample.menuVisible,
+            durationMs: Date.now() - started
+          });
+        });
+        runtimeEvent("collection", "collection.auto_ready", state === "READY" ? "SUCCESS" : "SKIP", {
+          reason: state, durationMs: Date.now() - started
+        });
+        if (cycle.signal.aborted || stopped || !isBossEnabled(store) || !isBossLoggedIn(store)) return;
+        if (state !== "READY") {
+          const delayMs = bossReadinessRetryDelay(state);
+          if (delayMs !== null) {
+            clearTimeout(readinessRetry);
+            readinessRetry = setTimeout(() => {
+              if (!cycle.signal.aborted && !autoCollectionAttempted) syncLogin(isBossLoggedIn(store));
+            }, delayMs);
+          }
+          return;
+        }
+        autoCollectionAttempted = true;
+        clearTimeout(readinessRetry);
         const reason = "boss_login_auto";
         console.info(
           `${BOSS_COLLECTION_LOG_PREFIX} auto trigger reason=${reason} session=${hasSession(store)}`
         );
         result = await ensureBossSnapshot(store, {
           force: true,
+          loginCycleSignal: cycle.signal,
           reason
         });
         snapshotContextReady =
@@ -318,9 +372,8 @@ export function startAiRecruitChannelSync(store) {
         (result?.snapshot || canReportFullSnapshot(store))
       ) {
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
           clearReportRetry();
         } catch {
           pendingSnapshotReport = true;
@@ -351,15 +404,13 @@ export function startAiRecruitChannelSync(store) {
     ) {
       return;
     }
-    const fingerprint = snapshotFingerprint(store);
-    if (!fingerprint || fingerprint === lastFingerprint || !canReportFullSnapshot(store)) return;
+    if (!canReportFullSnapshot(store)) return;
     enqueue(async () => {
-      if (stopped || fingerprint === lastFingerprint) return;
+      if (stopped || !snapshotContextReady || store.state.BossData?.collecting) return;
       try {
-        await reportCurrentSnapshot(store);
+        await reportCurrentSnapshot(store, reporter);
         pendingSnapshotReport = false;
         if (!stopped) {
-          lastFingerprint = fingerprint;
           clearReportRetry();
         }
       } catch {
@@ -428,9 +479,8 @@ export function startAiRecruitChannelSync(store) {
         autoCollectionAttempted = true;
         pendingBusinessDayRefresh = "";
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
           clearReportRetry();
         } catch {
           pendingSnapshotReport = true;
@@ -505,9 +555,8 @@ export function startAiRecruitChannelSync(store) {
         pendingSnapshotReport
       ) {
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
         } catch {
           scheduleReportRetry();
           return;
@@ -527,15 +576,18 @@ export function startAiRecruitChannelSync(store) {
     (login) => syncLogin(login),
     { immediate: true }
   );
+  const stopEnabledWatch = store.watch(
+    () => isBossEnabled(store), () => syncLogin(isBossLoggedIn(store))
+  );
   const stopSnapshotWatch = store.watch(
     () => snapshotFingerprint(store),
     () => syncSnapshot(),
     { immediate: true }
   );
   const stopSessionWatch = store.watch(
-    () => store.state.AiRecruitClient?.clientSessionId,
-    (clientSessionId) => {
-      if (clientSessionId) syncLogin(isBossLoggedIn(store));
+    () => JSON.stringify([store.state.AiRecruitClient?.clientSessionId, store.state.AiRecruitClient?.sessionEpoch]),
+    () => {
+      if (hasSession(store)) syncLogin(isBossLoggedIn(store));
     }
   );
   businessDayRefreshTimer = setInterval(
@@ -545,6 +597,9 @@ export function startAiRecruitChannelSync(store) {
 
   return () => {
     stopped = true;
+    readinessCycle.abort();
+    clearTimeout(readinessRetry);
+    stopEnabledWatch();
     clearReportRetry();
     if (businessDayRefreshTimer) {
       clearInterval(businessDayRefreshTimer);

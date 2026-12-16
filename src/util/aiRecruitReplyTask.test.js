@@ -22,6 +22,7 @@ import {
   isReplyPlanRecoverableStopCode,
   isReplyPlanStoppable,
   isReplyTaskIdentityValid,
+  isReplyLeaseInterruptedBySuspend,
   isReplyTaskLeaseActive,
   isFatalReplyTaskErrorCode,
   isReplyTaskUserStoppedErrorCode,
@@ -918,4 +919,15 @@ test("masked reply identity is stable and does not contain the raw key", () => {
   assert.equal(stableReplyHash(rawKey), stableReplyHash(rawKey));
   assert.equal(first.conversationId.includes(rawKey), false);
   assert.equal(first.candidateRef.includes(rawKey), false);
+});
+
+test("休眠只停止上一代正在执行的精确回复租约，空闲与唤醒后同任务号均跳过", () => {
+  const running = { taskId: 1983, taskChannelId: 2559, clientSessionId: "old", sessionEpoch: 1,
+    taskLeaseEpoch: 6, powerGeneration: 0 };
+  assert.equal(isReplyLeaseInterruptedBySuspend(null, 1), false);
+  assert.equal(isReplyLeaseInterruptedBySuspend({ ...running, taskLeaseEpoch: 0 }, 1), false);
+  assert.equal(isReplyLeaseInterruptedBySuspend(running, 1), true);
+  assert.equal(isReplyLeaseInterruptedBySuspend({
+    ...running, clientSessionId: "new", sessionEpoch: 2, taskLeaseEpoch: 7, powerGeneration: 1
+  }, 1), false);
 });

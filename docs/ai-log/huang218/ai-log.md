@@ -131,3 +131,19 @@
 - 2026-12-14：立即沟通支持连续查找多页收藏牛人，区分查完未找到和加载超时。[验证记录](../../ai_log/huang218/2026-12-14-004-interaction-list-lookup.md)
 
 - 2026-12-14：回复任务支持原位重截和连续部分附件打分。[实现记录](../../ai_log/huang218/2026-12-14-005-reply-partial-attachment.md)
+
+### 2026-12-15 BOSS 自动采集登录确认
+首次自动采集等待 BOSS 账号菜单可见，退出登录或关闭渠道会取消等待。补充页面检查与桌面蒙层耗时日志，冷启动真机复测待完成。
+[详细记录](../../ai_log/huang218/2026-12-15-001-boss-auto-collection-ready.md)
+
+- 2026-12-15 回复附件布局差异与测试环境末页判空截图已接入，待 QA 复现。[诊断记录](../../ai_log/huang218/2026-12-15-002-reply-attachment-diagnostics.md)
+
+- 2026-12-15 空闲合盖跳过回复停止登记，运行中仅停止当轮租约，待桌面合盖复测。[详细记录](../../ai_log/huang218/2026-12-15-003-idle-suspend-reply-lease.md)
+
+- [搜索任务付费弹窗停止](../../ai_log/huang218/2026-12-15-004-search-entitlement-stop.md)
+
+- [权益耗尽时结束推荐任务](../../ai_log/huang218/2026-12-15-005-rights-finish-retry.md)
+
+- [账号中心被遮挡时延后确认账号](../../ai_log/huang218/2026-12-16-001-deferred-account-collection.md)
+
+- [自动采集重复上报](../../ai_log/huang218/2026-12-16-002-channel-state-dedup.md)

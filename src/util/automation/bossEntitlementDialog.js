@@ -70,7 +70,9 @@ export function classifyBossEntitlementDialog({
   const hasLegacyCopy =
     compactText.includes("每日沟通总量") &&
     (compactText.includes("VIP账号") || compactText.includes("商品需付"));
-  if (legacyLayout && hasLegacyCopy) return "legacy";
+  const hasRightsCheckout = ["每日主动查看", "每日沟通总量", "商品需付", "VIP账号"]
+    .every(label => compactText.includes(label));
+  if (hasRightsCheckout || (legacyLayout && hasLegacyCopy)) return "legacy";
   return "";
 }
 
@@ -141,8 +143,8 @@ function buildDetectBossEntitlementDialogScript() {
       var title = normalize(titleEl && titleEl.textContent);
       var rawText = String(dialog.innerText || '').replace(/\\s+/g, ' ').trim();
       var variant = classifyBossEntitlementDialog({
-        currentLayout: !!dialog.querySelector(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)}),
-        legacyLayout: !!dialog.querySelector(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)}),
+        currentLayout: dialog.matches(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)}) || !!dialog.querySelector(${JSON.stringify(CURRENT_LAYOUT_SELECTOR)}),
+        legacyLayout: dialog.matches(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)}) || !!dialog.querySelector(${JSON.stringify(LEGACY_LAYOUT_SELECTOR)}),
         title: title,
         text: rawText
       });
@@ -200,6 +202,17 @@ export async function detectBossEntitlementDialog(
   } while (Date.now() - startedAt <= timeoutMs);
 
   return { ...last, found: false, elapsedMs: Date.now() - startedAt };
+}
+
+/** 点击受遮挡时只读复查。页面不可读时保留原点击错误。 */
+export async function probeOccludedEntitlement(tabId, error) {
+  if (error?.code !== "ELEMENT_OCCLUDED") return null;
+  try {
+    const dialog = await detectBossEntitlementDialog(tabId, { timeoutMs: 900 });
+    return dialog.found ? dialog : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

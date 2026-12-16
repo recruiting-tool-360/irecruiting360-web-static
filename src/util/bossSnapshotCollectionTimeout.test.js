@@ -120,6 +120,13 @@ test("required BOSS stages stop rights collection when account or jobs fail", ()
   );
 });
 
+test("occluded account center allows jobs and independent account rights before the final account check", () => {
+  const deferred = { accountDeferred: true, account: { ok: false }, jobs: { ok: false } };
+  assert.equal(getBossSnapshotStageSkipReason("jobs", deferred), "");
+  assert.equal(getBossSnapshotStageSkipReason("accountPrivileges", deferred), "");
+  assert.equal(getBossSnapshotStageSkipReason("purchasedJobPrivileges", deferred), "jobs_stage_failed");
+});
+
 test("BOSS page ready probe keeps selectors safe and bounded", () => {
   const script = buildBossPageReadyProbeScript({
     readySelectors: [

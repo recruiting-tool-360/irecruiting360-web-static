@@ -27,6 +27,24 @@ function warnName(kind, key) {
   }
 }
 
+// 只允许附件布局的几何数据和容器类名进入导出日志。
+const attachmentLayoutFields = [
+  "captureRect.x", "captureRect.y", "captureRect.width", "captureRect.height",
+  "innerClientHeight", "innerScrollHeight", "innerPageCount", "innerScrollerClass"
+];
+
+export function attachmentLayoutChanges(before, after) {
+  const changes = {};
+  for (const field of attachmentLayoutFields) {
+    const key = field.split(".")[1];
+    const read = frame => (key ? frame?.captureRect?.[key] : frame?.[field]) ?? null;
+    const from = read(before);
+    const to = read(after);
+    if (from !== to) changes[field] = [from, to];
+  }
+  return changes;
+}
+
 export function sanitizeEvent(input, dev = false) {
   const { group, step, phase } = input;
   if (!groups.has(group)) {
@@ -44,6 +62,15 @@ export function sanitizeEvent(input, dev = false) {
     if (ids.has(key)) {
       const normalized = id(value);
       if (normalized !== undefined) row[key] = normalized;
+    } else if (group === "reply" && step === "attachment.layout" && key === "changes" && value) {
+      row.changes = {};
+      for (const field of attachmentLayoutFields) {
+        const pair = value[field];
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const valid = v => v === null || (field === "innerScrollerClass"
+          ? typeof v === "string" && /^[\w .:-]{0,256}$/.test(v) : Number.isFinite(v));
+        if (pair.every(valid)) row.changes[field] = pair;
+      }
     } else if (numbers.has(key)) {
       if (Number.isSafeInteger(value)) row[key] = value;
     } else if (codes.has(key)) {
@@ -68,6 +95,11 @@ export function sanitizeEvent(input, dev = false) {
       if (frameHits.has(value)) row[key] = value;
     } else if (attachmentInput && (key === "outerTag" || key === "innerTag")) {
       row[key] = domTags.has(value) ? value : "OTHER";
+    } else if (step === "collection.auto_ready" && key === "pagePath") {
+      // 仅记录站点路由，不保存查询参数、片段或可识别用户的动态值。
+      if (typeof value === "string" && /^\/(?:web\/(?:[a-z-]+\/)*[a-z-]*)?$/.test(value) && value.length <= 100) row.pagePath = value;
+    } else if (step === "collection.auto_ready" && key === "targetVisible") {
+      if (typeof value === "boolean") row.targetVisible = value;
     } else if (dom && flags.has(key)) {
       if (typeof value === "boolean") row[key] = value;
     } else if (dom && enums.has(key)) {

@@ -68,6 +68,12 @@ export const TASK_STATUS = {
 // 「一个会话只允许一个活跃任务」去重：记录已自动停止过的重复任务 taskId，避免每个 queue tick 重复发 finish
 const _dedupHandledTaskIds = new Set();
 
+// 同一租约恢复时保留权益耗尽的 finish 意图，避免再次执行 BOSS 页面动作。
+function rightsFinishKey(taskId, channelId, lease) {
+  return JSON.stringify(["rightsFinish", taskId.toString(), channelId.toString(),
+    lease.clientSessionId, lease.sessionEpoch, lease.taskLeaseEpoch]);
+}
+
 function hasBossRecommendChannel(task) {
   return (task?.channels || []).some(
     (ch) => ch?.businessChannel === "RECOMMEND" && ch?.channelSubType === "BOSS"
@@ -2148,6 +2154,42 @@ const actions = {
       return;
     }
     commit("dequeue", taskId);
+    const currentLease = buildAiRecruitTaskLeaseContext(task, rootState?.AiRecruitClient || {});
+    for (const channel of task.channels) {
+      if (!channel.taskChannelId) continue;
+      const key = rightsFinishKey(taskId, channel.taskChannelId, currentLease);
+      const pending = sessionStorage.getItem(key);
+      if (!pending) continue;
+      if ([TASK_STATUS.COMPLETED, TASK_STATUS.STOPPED, TASK_STATUS.FAILED, "SKIPPED"].includes(channel.taskChannelStatus)) {
+        sessionStorage.removeItem(key);
+        continue;
+      }
+      commit("setRunning", taskId);
+      const generation = powerGeneration();
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        if (generation !== powerGeneration() || powerBlocksTasks() || state.userStoppedTaskIds?.[String(taskId)]) return;
+        const lease = buildAiRecruitTaskLeaseContext(state.tasksById[taskId] || task, rootState?.AiRecruitClient || {});
+        if (rightsFinishKey(taskId, channel.taskChannelId, lease) !== key) return;
+        const response = await taskApi.postFinishChannel(channel.taskChannelId, { ...JSON.parse(pending), ...lease });
+        const result = assertAiRecruitApiSuccess(response, { fallbackCode: "TASK_FINISH_FAILED", fallbackMessage: "搜索渠道结束确认失败" });
+        sessionStorage.removeItem(key);
+        commit("patchChannel", { taskId, taskChannelId: channel.taskChannelId, patch: {
+          taskChannelStatus: result?.taskChannelStatus || TASK_STATUS.COMPLETED, finishedAt: Date.now()
+        } });
+        if ([TASK_STATUS.COMPLETED, TASK_STATUS.STOPPED, TASK_STATUS.FAILED].includes(result?.taskStatus)) {
+          commit("finishTask", { taskId, taskStatus: result.taskStatus });
+          commit("clearAiRecruitTaskLease", taskId, { root: true });
+        }
+      } catch (err) {
+        console.warn("[SearchTasks] 权益耗尽收尾尚未确认，等待重试 finish", err?.message || err);
+      } finally {
+        if (state.runningTaskId === taskId) commit("setRunning", null);
+      }
+      await dispatch("fetchTaskQueue");
+      void dispatch("resumeFromCurrent");
+      return;
+    }
     const initialChatIdentity = enrichTaskChatIdentity(
       rootGetters?.getChatList,
       task
@@ -2919,7 +2961,7 @@ const actions = {
         // 这里加 per-channel 保险：finish RECOMMEND 之前再 polling 一次 recommendScoreUpdater，
         // **既要等 timer 启动**（推荐流程开始），**也要等 pending 清零**（评分跑完）。
         // 最长 10 分钟兜底，避免推荐通道异常时永远卡死。
-        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" && !runFailed && !precheckBlocked) {
+        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" && !runFailed && !precheckBlocked && finishPayload.errorCode !== "RIGHTS_EXHAUSTED") {
           try {
             const rsuMod = await import("src/utils/recommendScoreUpdater");
             const rsu = rsuMod.default || rsuMod;
@@ -3008,6 +3050,9 @@ const actions = {
             state.tasksById[taskId] || task,
             rootState?.AiRecruitClient || {}
           );
+          const finishKey = finishPayload.errorCode === "RIGHTS_EXHAUSTED"
+            ? rightsFinishKey(taskId, ch.taskChannelId, leaseContext) : null;
+          if (finishKey) sessionStorage.setItem(finishKey, JSON.stringify(finishPayload));
           const response = await taskApi.postFinishChannel(ch.taskChannelId, {
             ...finishPayload,
             ...leaseContext
@@ -3016,6 +3061,7 @@ const actions = {
             fallbackCode: "TASK_FINISH_FAILED",
             fallbackMessage: "搜索渠道结束确认失败"
           });
+          if (finishKey) sessionStorage.removeItem(finishKey);
           if ([TASK_STATUS.COMPLETED, TASK_STATUS.STOPPED, TASK_STATUS.FAILED].includes(finishData?.taskStatus)) {
             commit("patchTask", { taskId, patch: { taskStatus: finishData.taskStatus } });
           }

@@ -117,7 +117,7 @@
       </div>
       <div
         v-else-if="manualContextError"
-        class="rcc-manual-state rcc-manual-state--error"
+        class="rcc-manual-state" :class="{ 'rcc-manual-state--error': manualContextErrorCode !== 'CONFIG_NOT_SYNCED' }"
       >
         <span>{{ manualContextErrorMessage }}</span>
         <button type="button" @click="loadManualSearchContext(true)">重试</button>
@@ -427,6 +427,9 @@ const manualContextWaitingMessage = computed(() => {
   );
 });
 const manualContextErrorMessage = computed(() => {
+  if (manualContextErrorCode.value === "CONFIG_NOT_SYNCED") {
+    return "该职位的招聘配置尚未同步，请稍后重试";
+  }
   if (manualContextErrorCode.value === "CLIENT_SESSION_NOT_READY") {
     return "BOSS 渠道账号、职位和配置尚未同步完成，客户端进入可执行状态后会自动重试";
   }

@@ -197,6 +197,7 @@ export function normalizeBossJob(rawJob, opts = {}) {
   const accountId = asString(
     opts.account?.externalUserId || opts.externalUserId
   );
+  if (rights.bossUid) opts.rightsAccountIds?.add(rights.bossUid);
   if (accountId && rights.bossUid && rights.bossUid !== accountId) {
     throw new BossSnapshotParseError(
       "RIGHTS_UID_MISMATCH",
