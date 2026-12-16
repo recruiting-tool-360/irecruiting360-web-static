@@ -143,3 +143,7 @@
 - [搜索任务付费弹窗停止](../../ai_log/huang218/2026-12-15-004-search-entitlement-stop.md)
 
 - [权益耗尽时结束推荐任务](../../ai_log/huang218/2026-12-15-005-rights-finish-retry.md)
+
+- [账号中心被遮挡时延后确认账号](../../ai_log/huang218/2026-12-16-001-deferred-account-collection.md)
+
+- [自动采集重复上报](../../ai_log/huang218/2026-12-16-002-channel-state-dedup.md)

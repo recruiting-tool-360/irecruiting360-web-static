@@ -722,7 +722,7 @@ export function isBossPageReadySnapshot({
 }
 
 export function getBossSnapshotStageSkipReason(stage, state = {}) {
-  const accountReady = state.account?.ok === true;
+  const accountReady = state.account?.ok === true || state.accountDeferred === true;
   const jobsReady =
     state.jobs?.ok === true && state.jobs?.value?.complete === true;
 
@@ -735,6 +735,8 @@ export function getBossSnapshotStageSkipReason(stage, state = {}) {
     )
   ) {
     if (!accountReady) return "account_stage_failed";
+    // 账号级权益通过独立入口读取，延后确认账号时无需等待完整职位列表。
+    if (stage === BOSS_SNAPSHOT_STAGE.ACCOUNT_PRIVILEGES && state.accountDeferred) return "";
     if (state.jobs?.ok !== true) return "jobs_stage_failed";
     if (!jobsReady) return "jobs_incomplete";
   }
@@ -2440,7 +2442,8 @@ async function collectBossAccount(
   sinceTs,
   apiTimeoutMs,
   pageReadyTimeoutMs,
-  signal
+  signal,
+  { retryOccluded = false } = {}
 ) {
   throwIfAborted(signal);
   const wait = startBossResponseWaitStep(
@@ -2450,7 +2453,9 @@ async function collectBossAccount(
     pageReadyTimeoutMs + apiTimeoutMs + 1000,
     { apiTimeoutMs, pageReadyTimeoutMs }
   );
-  await runBossCollectionStep(
+  // 导航失败时响应监听仍会超时，提前接住拒绝；正常路径继续 await 原 Promise。
+  wait.catch(() => {});
+  const clickAccount = () => runBossCollectionStep(
     "account.click_user_center",
     async () =>
       navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.USER_CENTER, {
@@ -2464,6 +2469,20 @@ async function collectBossAccount(
       path: "/web/chat/user-center",
     }
   );
+  try {
+    await clickAccount();
+  } catch (error) {
+    if (!retryOccluded || error?.code !== "ELEMENT_OCCLUDED") throw error;
+    logBossCollectionStep("account.retry_occluded", "START");
+    await sleep(500);
+    throwIfAborted(signal);
+    try {
+      await clickAccount();
+    } catch (retryError) {
+      if (retryError?.code !== "ELEMENT_OCCLUDED") throw retryError;
+      fail("ACCOUNT_CENTER_STILL_OCCLUDED", "账号中心重试后仍被遮挡");
+    }
+  }
   await runBossCollectionStep(
     "account.wait_page_ready",
     async () =>
@@ -2494,7 +2513,7 @@ async function collectBossJobs(
   apiTimeoutMs,
   pageReadyTimeoutMs,
   signal,
-  { onPurchasedJob } = {}
+  { onPurchasedJob, rightsAccountIds } = {}
 ) {
   let mergedJobs = [];
   let lastPage = 0;
@@ -2567,6 +2586,7 @@ async function collectBossJobs(
       async () =>
         normalizeBossJobPageResponse(response, {
           account,
+          rightsAccountIds,
           capturedAt: Date.now(),
         }),
       { page: pageNumber }
@@ -3136,17 +3156,18 @@ async function runBossSnapshotCollection(store, opts) {
       `${BOSS_COLLECTION_LOG_PREFIX} BOSS tab opened in background tabId=${tabId} activeTabId=${activeTabId}`
     );
 
-    const accountStage = await runStage(ctx, BOSS_SNAPSHOT_STAGE.ACCOUNT, () =>
-      collectBossAccount(
-        tabId,
-        accountSinceTs,
-        apiTimeoutMs,
-        pageReadyTimeoutMs,
-        ctx.signal
-      )
-    );
+    const readAccount = (since, retryOccluded) =>
+      collectBossAccount(tabId, since, apiTimeoutMs, pageReadyTimeoutMs, ctx.signal, { retryOccluded });
+    let accountStage = await runStage(ctx, BOSS_SNAPSHOT_STAGE.ACCOUNT, () => readAccount(accountSinceTs, true));
     throwIfAborted(ctx.signal);
-    if (accountStage.ok) {
+    const accountDeferred = accountStage.error?.code === "ACCOUNT_CENTER_STILL_OCCLUDED";
+    const pendingWrites = [];
+    const rightsAccountIds = new Set();
+    const writeSnapshot = (mutation, value) => {
+      if (accountDeferred) pendingWrites.push([mutation, value]);
+      else commitIfActive(ctx, mutation, value);
+    };
+    const commitAccount = async () => {
       if (accountContextChanged(previousAccount, accountStage.value)) {
         await runBossCollectionStep("account.reset_changed_context", async () =>
           commitIfActive(ctx, "resetBossSnapshotContext")
@@ -3155,12 +3176,17 @@ async function runBossSnapshotCollection(store, opts) {
       await runBossCollectionStep("account.commit_snapshot", async () =>
         commitIfActive(ctx, "setBossSnapshotAccount", accountStage.value)
       );
+    };
+    if (accountStage.ok) await commitAccount();
+    if (accountDeferred) {
+      logBossCollectionStep("account.defer_until_after_rights", "START");
+      ctx.errors = ctx.errors.filter(entry => entry.stage !== BOSS_SNAPSHOT_STAGE.ACCOUNT);
     }
     const validationAccount = accountStage.ok ? accountStage.value : null;
 
     const jobsSkipReason = getBossSnapshotStageSkipReason(
       BOSS_SNAPSHOT_STAGE.JOBS,
-      { account: accountStage }
+      { account: accountStage, accountDeferred }
     );
     let purchasedStage = createSkippedBossStage(
       jobsSkipReason || "not_collected"
@@ -3182,6 +3208,7 @@ async function runBossSnapshotCollection(store, opts) {
           pageReadyTimeoutMs,
           ctx.signal,
           {
+            rightsAccountIds: accountDeferred ? rightsAccountIds : null,
             onPurchasedJob: async (job, { page }) => {
               purchasedJobTrigger = job;
               console.info(
@@ -3204,8 +3231,7 @@ async function runBossSnapshotCollection(store, opts) {
                 await runBossCollectionStep(
                   "purchased.commit_snapshot",
                   async () =>
-                    commitIfActive(
-                      ctx,
+                    writeSnapshot(
                       "setBossSnapshotPurchasedJobPrivileges",
                       purchasedStage.value
                     )
@@ -3220,7 +3246,7 @@ async function runBossSnapshotCollection(store, opts) {
     throwIfAborted(ctx.signal);
     if (jobsStage.ok) {
       await runBossCollectionStep("jobs.commit_snapshot", async () =>
-        commitIfActive(ctx, "setBossSnapshotJobs", {
+        writeSnapshot("setBossSnapshotJobs", {
           data: jobsStage.value.jobs,
           totalSize: jobsStage.value.totalSize,
           fetchedAt: jobsStage.value.capturedAt,
@@ -3286,7 +3312,7 @@ async function runBossSnapshotCollection(store, opts) {
     } else if (!purchasedAttempted) {
       purchasedStage = { ok: true, value: [], skipped: true };
       await runBossCollectionStep("purchased.skip_no_target", async () => {
-        commitIfActive(ctx, "setBossSnapshotPurchasedJobPrivileges", []);
+        writeSnapshot("setBossSnapshotPurchasedJobPrivileges", []);
         markStage(
           ctx,
           BOSS_SNAPSHOT_STAGE.PURCHASED_JOB_PRIVILEGES,
@@ -3304,7 +3330,7 @@ async function runBossSnapshotCollection(store, opts) {
 
     const accountPrivilegesSkipReason = getBossSnapshotStageSkipReason(
       BOSS_SNAPSHOT_STAGE.ACCOUNT_PRIVILEGES,
-      { account: accountStage, jobs: jobsStage }
+      { account: accountStage, jobs: jobsStage, accountDeferred }
     );
     let accountPrivilegesStage = createSkippedBossStage(
       accountPrivilegesSkipReason || "not_collected"
@@ -3333,12 +3359,27 @@ async function runBossSnapshotCollection(store, opts) {
       await runBossCollectionStep(
         "accountPrivileges.commit_snapshot",
         async () =>
-          commitIfActive(
-            ctx,
+          writeSnapshot(
             "setBossSnapshotAccountPrivileges",
             accountPrivilegesStage.value
           )
       );
+    }
+
+    if (accountDeferred) {
+      accountStage = await runStage(ctx, BOSS_SNAPSHOT_STAGE.ACCOUNT, async () => {
+        const account = await readAccount(Date.now(), false);
+        for (const uid of rightsAccountIds) {
+          if (uid !== String(account.externalUserId)) {
+            fail("RIGHTS_UID_MISMATCH", "职位权益与本次采集账号不一致");
+          }
+        }
+        return account;
+      });
+      throwIfAborted(ctx.signal);
+      if (!accountStage.ok) fail(accountStage.error.code, accountStage.error.message);
+      await commitAccount();
+      for (const [mutation, value] of pendingWrites) commitIfActive(ctx, mutation, value);
     }
 
     const requiredStages = [

@@ -12,6 +12,7 @@ import {
 import { nextAiRecruitChannelStateVersion } from "src/util/aiRecruitChannelStateVersion";
 import {
   canReportBossFullSnapshot,
+  createSnapshotReporter,
   shouldRunBossBusinessDayRefresh,
   shouldReportBossLogout,
   shouldReportBossSnapshot
@@ -89,6 +90,7 @@ function isBossLoggedIn(store) {
 function snapshotFingerprint(store) {
   const data = store?.state?.BossData || {};
   return [
+    data.collectionStartedAt || 0,
     data.account?.capturedAt || 0,
     data.lastFetchedAt || 0,
     data.accountPrivileges?.capturedAt || 0,
@@ -133,6 +135,15 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     return null;
   }
   const client = store.state.AiRecruitClient;
+  if (fullSnapshot && options.reporter) {
+    const key = JSON.stringify([client.clientSessionId, client.sessionEpoch, snapshotFingerprint(store)]);
+    return options.reporter.send(key, () => sendChannelState(store, channelLoginState, fullSnapshot, options));
+  }
+  return sendChannelState(store, channelLoginState, fullSnapshot, options);
+}
+
+async function sendChannelState(store, channelLoginState, fullSnapshot, options) {
+  const client = store.state.AiRecruitClient;
   const channelStateVersion = nextMonotonicVersion(store);
   const jobSnapshotVersion = fullSnapshot ? channelStateVersion : null;
   const payload = buildAiRecruitChannelStatePayload({
@@ -168,9 +179,10 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
     }
     if (normalized.code === "SESSION_CONTEXT_CHANGED" && !options.contextRetry) {
       await rebuildClientSessionAfterContextChange(store);
-      return reportChannelState(store, channelLoginState, fullSnapshot, {
-        contextRetry: true
+      await reportChannelState(store, channelLoginState, fullSnapshot, {
+        ...options, contextRetry: true
       });
+      return null; // 新会话自行确认，旧会话的请求未成功。
     }
     throw normalized;
   }
@@ -201,9 +213,9 @@ function reportLogoutOnly(store) {
   );
 }
 
-function reportCurrentSnapshot(store) {
+function reportCurrentSnapshot(store, reporter) {
   if (!canReportFullSnapshot(store)) return Promise.resolve(null);
-  return reportWithRetry(store, () => reportChannelState(store, "LOGGED_IN", true), {
+  return reportWithRetry(store, () => reportChannelState(store, "LOGGED_IN", true, { reporter }), {
     fallbackCode: "CHANNEL_SNAPSHOT_SYNC_FAILED",
     fallbackMessage: "BOSS 账号、职位和权益同步失败"
   });
@@ -216,7 +228,7 @@ function reportCurrentSnapshot(store) {
 export function startAiRecruitChannelSync(store) {
   let stopped = false;
   let taskQueue = Promise.resolve();
-  let lastFingerprint = "";
+  const reporter = createSnapshotReporter();
   let autoCollectionAttempted = false;
   let readinessCycle = new AbortController();
   let readinessRetry;
@@ -270,6 +282,7 @@ export function startAiRecruitChannelSync(store) {
     }
     const cycle = readinessCycle;
     if (!login || reLoggedIn) {
+      reporter.reset();
       snapshotContextReady = false;
       pendingSnapshotReport = false;
       loginCycleStartedAt = Date.now();
@@ -359,9 +372,8 @@ export function startAiRecruitChannelSync(store) {
         (result?.snapshot || canReportFullSnapshot(store))
       ) {
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
           clearReportRetry();
         } catch {
           pendingSnapshotReport = true;
@@ -392,15 +404,13 @@ export function startAiRecruitChannelSync(store) {
     ) {
       return;
     }
-    const fingerprint = snapshotFingerprint(store);
-    if (!fingerprint || fingerprint === lastFingerprint || !canReportFullSnapshot(store)) return;
+    if (!canReportFullSnapshot(store)) return;
     enqueue(async () => {
-      if (stopped || fingerprint === lastFingerprint) return;
+      if (stopped || !snapshotContextReady || store.state.BossData?.collecting) return;
       try {
-        await reportCurrentSnapshot(store);
+        await reportCurrentSnapshot(store, reporter);
         pendingSnapshotReport = false;
         if (!stopped) {
-          lastFingerprint = fingerprint;
           clearReportRetry();
         }
       } catch {
@@ -469,9 +479,8 @@ export function startAiRecruitChannelSync(store) {
         autoCollectionAttempted = true;
         pendingBusinessDayRefresh = "";
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
           clearReportRetry();
         } catch {
           pendingSnapshotReport = true;
@@ -546,9 +555,8 @@ export function startAiRecruitChannelSync(store) {
         pendingSnapshotReport
       ) {
         try {
-          await reportCurrentSnapshot(store);
+          await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
-          lastFingerprint = snapshotFingerprint(store);
         } catch {
           scheduleReportRetry();
           return;
@@ -577,9 +585,9 @@ export function startAiRecruitChannelSync(store) {
     { immediate: true }
   );
   const stopSessionWatch = store.watch(
-    () => store.state.AiRecruitClient?.clientSessionId,
-    (clientSessionId) => {
-      if (clientSessionId) syncLogin(isBossLoggedIn(store));
+    () => JSON.stringify([store.state.AiRecruitClient?.clientSessionId, store.state.AiRecruitClient?.sessionEpoch]),
+    () => {
+      if (hasSession(store)) syncLogin(isBossLoggedIn(store));
     }
   );
   businessDayRefreshTimer = setInterval(

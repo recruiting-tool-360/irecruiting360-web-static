@@ -149,6 +149,15 @@ test("normalizeBossJob keeps unknown status and closed rights safely", () => {
   assert.equal(job.rawRightsSource, BOSS_RAW_RIGHTS_SOURCE.CLOSED);
 });
 
+test("job collection retains rights owners for deferred account validation", () => {
+  const rightsAccountIds = new Set();
+  normalizeBossJob({
+    encryptJobId: "test-job", jobStatus: 0,
+    viewRightsUrl: rightsUrl("/mpa/html/vip/paid_rights_use", "12345"),
+  }, { rightsAccountIds });
+  assert.deepEqual([...rightsAccountIds], ["12345"]);
+});
+
 test("normalizeBossJob rejects a rights uid that differs from the captured account", () => {
   assert.throws(
     () =>
