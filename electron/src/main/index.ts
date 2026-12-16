@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, Menu } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, Menu, nativeImage } from 'electron'
 import path, { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -640,8 +640,18 @@ function createMainWindow(): BrowserWindow {
   // 防止页面 <title> 覆盖窗口标题
   mainWindow.on('page-title-updated', (e) => e.preventDefault())
 
-  if (isMac) {
-    app.dock?.setIcon(icon128)
+  // 安装版沿用 macOS 应用包图标，开发模式为 Electron 设置项目图标。
+  if (isMac && !app.isPackaged) {
+    const canvasSize = 128
+    const inset = 13
+    const size = canvasSize - inset * 2
+    const pixels = nativeImage.createFromPath(icon128).resize({ width: size, height: size }).toBitmap()
+    const canvas = Buffer.alloc(canvasSize * canvasSize * 4)
+    for (let y = 0; y < size; y++) {
+      const offset = ((y + inset) * canvasSize + inset) * 4
+      pixels.copy(canvas, offset, y * size * 4, (y + 1) * size * 4)
+    }
+    app.dock?.setIcon(nativeImage.createFromBitmap(canvas, { width: canvasSize, height: canvasSize }))
   }
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
