@@ -1,6 +1,9 @@
 <template>
   <section v-if="bridge" class="log-export">
     <h4><q-icon name="description" size="16px" />本地运行日志</h4>
+    <p v-if="includedBatch" class="export-warning">
+      本次导出包含最近采集的 {{ includedBatch.jobCount }} 个开放职位的全部未脱敏字段和完整权益链接，仅向授权人员分享。
+    </p>
     <form class="log-range" @submit.prevent="download">
       <div v-for="field in fields" :key="field.key" class="time-field">
         <span>{{ field.label }}</span>
@@ -36,7 +39,8 @@
   </section>
 </template>
 <script setup>
-import { ref, computed, reactive } from "vue";
+import { ref, computed, reactive, watch } from "vue";
+import { getExportBatch, getOpenJobRows, jobDiagnosticInfo } from "src/util/bossJobDiagnostics.js";
 import zhCN from "quasar/lang/zh-CN";
 
 const bridge = window.__IKUAIZHAO_NATIVE__?.runtimeLog;
@@ -49,6 +53,10 @@ function localMinute(ms) {
 }
 const now = Date.now();
 const range = reactive({ from: localMinute(now - 86400000), to: localMinute(now + 60000) });
+let endEdited = false;
+watch(jobDiagnosticInfo, batch => {
+  if (batch && !endEdited) range.to = localMinute(batch.capturedAt + 60000);
+});
 const fields = [{ key: "from", label: "开始时间" }, { key: "to", label: "结束时间" }];
 const draftDate = ref("");
 const draftTime = ref("");
@@ -58,22 +66,36 @@ function beginEdit(key) {
   tab.value = "date";
 }
 function applyEdit(key) {
+  if (key === "to") endEdited = true;
   feedback.value = "";
   range[key] = draftDate.value + "T" + draftTime.value;
 }
 const valid = computed(() => Date.parse(range.to) > Date.parse(range.from));
+const exportFilter = computed(() => ({
+  start: Date.parse(range.from), end: Date.parse(range.to), taskId: ""
+}));
+const includedBatch = computed(() => bridge?.supportsJobBatch && valid.value
+  ? getExportBatch(exportFilter.value) : null);
 async function download() {
   if (!valid.value || busy.value) return;
   busy.value = true;
   feedback.value = "";
   failed.value = false;
   try {
-    const count = await bridge.export({ start: Date.parse(range.from), end: Date.parse(range.to), taskId: "" });
-    if (count !== null) feedback.value = count ? `已导出 ${count} 条运行日志` : "该范围内没有运行日志";
+    const filter = { ...exportFilter.value };
+    const batch = includedBatch.value;
+    if (batch) {
+      filter.jobBatch = { ...batch, rows: getOpenJobRows(batch) };
+    }
+    const count = await bridge.export(filter);
+    if (count === null) return;
+    feedback.value = batch
+      ? `已导出 ${count} 条记录，含 ${batch.jobCount} 个开放职位`
+      : count ? `已导出 ${count} 条运行日志` : "该范围内没有运行日志";
   } catch (error) {
     failed.value = true;
     const message = String(error?.message || "");
-    const reason = ["无权导出运行日志", "导出条件无效", "请选择其他目录", "客户端窗口不可用"]
+    const reason = ["无权导出运行日志", "导出条件无效", "职位导出数据无效", "职位导出条件无效", "请选择其他目录", "客户端窗口不可用"]
       .find((item) => message.endsWith(item));
     feedback.value = reason || (/No handler registered/.test(message)
       ? "客户端未加载日志导出功能，请完全退出并重新启动客户端"
@@ -87,6 +109,7 @@ async function download() {
 </script>
 
 <style scoped>
+.export-warning { margin: 0 0 10px; color: #945300; font-size: 12px; line-height: 1.6; }
 .log-export { container-type: inline-size; margin-bottom: 28px; }
 .log-export h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; color: #404040; font-size: 14px; line-height: 20px; font-weight: 600; }
 .log-export h4 i { color: #15b8a6; }

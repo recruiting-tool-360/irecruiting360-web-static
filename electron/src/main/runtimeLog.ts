@@ -1,4 +1,9 @@
-import { createTaskContext, sanitizeEvent } from '../../../shared/runtimeLog.mjs'
+import {
+  createTaskContext,
+  jobExportLines,
+  sanitizeEvent,
+  type RuntimeLogFilter
+} from '../../../shared/runtimeLog.mjs'
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
@@ -166,24 +171,32 @@ export function registerRuntimeLog(
   ipcMain.handle('runtimeLog:record', (event, input) => {
     if (trusted(event) && input && typeof input === 'object') recordRuntimeEvent(input)
   })
-  ipcMain.handle('runtimeLog:export', async (event, filter) => {
+  ipcMain.handle('runtimeLog:export', async (event, filter: RuntimeLogFilter) => {
     if (!trusted(event)) throw new Error('无权导出运行日志')
-    const { start, end, taskId } = filter
+    const { start, end, taskId } = filter || {}
     if (
       !Number.isFinite(start) ||
       !Number.isFinite(end) ||
       end <= start ||
-      !/^\d{0,20}$/.test(String(taskId))
+      typeof taskId !== 'string' ||
+      !/^\d{0,20}$/.test(taskId)
     )
       throw new Error('导出条件无效')
+    const extra = jobExportLines(filter, app.getVersion())
     const parent = getWindow()
     if (!parent || parent.isDestroyed()) throw new Error('客户端窗口不可用')
     const choice = await dialog.showSaveDialog(parent, {
-      defaultPath: 'i快招运行日志.jsonl',
+      ...(extra.length && {
+        title: '导出日志（含未脱敏职位和完整权益链接）'
+      }),
+      defaultPath: extra.length
+        ? `i快招运行日志-完整-${filter.jobBatch?.collectionId}.jsonl`
+        : 'i快招运行日志.jsonl',
       filters: [{ name: 'JSONL', extensions: ['jsonl'] }]
     })
     if (choice.canceled || !choice.filePath) return null
     if (resolve(choice.filePath).startsWith(resolve(dir()) + sep)) throw new Error('请选择其他目录')
+    if (!trusted(event)) throw new Error('无权导出运行日志')
     await writes
     const temporary = choice.filePath + '.' + randomUUID() + '.tmp'
     const output = await open(temporary, 'wx', 0o600)
@@ -203,6 +216,10 @@ export function registerRuntimeLog(
         })
         if (selected.length) await output.writeFile(selected.join('\n') + '\n')
         count += selected.length
+      }
+      if (extra.length) {
+        await output.writeFile(extra.join(''))
+        count += extra.length
       }
       await output.close()
       await rename(temporary, choice.filePath)

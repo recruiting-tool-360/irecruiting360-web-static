@@ -1,5 +1,10 @@
 # AI 编码摘要索引
 
+## 2026-12-17
+
+- [搜索简历滚动失败与重试诊断](../../ai_log/huang218/2026-12-17-004-search-scroll-diagnostics.md)
+- [新版一次导出开放职位，旧版仅导出普通日志](../../ai_log/huang218/2026-12-17-003-open-job-diagnostics.md)
+
 ## 2026-12-13
 
 - [画像标签编辑与 BOSS 消息导航](../../ai_log/huang218/2026-12-13-001-chat-tags-boss-navigation.md)

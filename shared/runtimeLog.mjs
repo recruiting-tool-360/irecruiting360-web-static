@@ -16,6 +16,16 @@ function id(value) {
   return /^\d{1,20}$/.test(String(value)) ? String(value) : undefined;
 }
 
+// 搜索截图仅接收明确的数值、布尔值和输入模式，禁止整段透传页面诊断对象。
+const captureSteps = new Set(["screenshot.capture", "screenshot.scroll", "screenshot.slice", "candidate.collection"]);
+const captureNumbers = new Set((
+  "collectionBatchNo detailAttempt sliceNo requestedOffset fromScrollTop targetScrollTop " +
+  "actualScrollTop actualDelta minimumProgress scrollerIndex scrollerRange totalHeight " +
+  "inputEventCount frameDepth waitedMs stableReads restoredScrollTop rootShift"
+).split(" "));
+const captureFlags = new Set(["insideScroller", "layoutReady", "viewportReady", "targetReached", "progressed"]);
+const captureModes = new Set(["native", "cdp", "scrollbar-drag", "blocked-by-iframe"]);
+
 const frameHits = new Set(["ATTACHMENT", "OTHER_IFRAME", "TOP_DOCUMENT", "NONE"]);
 const warned = new Set();
 function warnName(kind, key) {
@@ -54,6 +64,7 @@ export function sanitizeEvent(input, dev = false) {
   if (typeof step !== "string" || !/^[a-zA-Z][\w.:-]{0,63}$/.test(step) ||
       typeof phase !== "string" || !/^[A-Z_]{1,32}$/.test(phase)) return null;
   const row = { group, step, phase };
+  const capture = group === "search" && captureSteps.has(step);
   const dom = step === "dom.click" || step === "dom.wait";
   const wheel = group === "reply" && step === "attachment.wheel";
   const attachmentInput = group === "reply" && (step === "attachment.drag" || step === "attachment.wheel");
@@ -79,6 +90,12 @@ export function sanitizeEvent(input, dev = false) {
       // 仅保存遮挡提示中的界面用语，避免写入职位或人员信息。
       const hints = value.match(/正在加载|加载中|请稍候|请稍等|安全验证|点击按钮进行验证|操作频繁|访问频繁|稍后再试|我知道了|知道了|关闭|取消|确认|确定|立即开通|购买|重试|刷新|loading/gi);
       row.blockerText = hints ? hints.join(" ").slice(0, 80) : value ? "[已脱敏]" : "";
+    } else if (capture && captureNumbers.has(key)) {
+      if (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) row[key] = value;
+    } else if (capture && captureFlags.has(key)) {
+      if (typeof value === "boolean") row[key] = value;
+    } else if (capture && key === "inputMode") {
+      if (captureModes.has(value)) row[key] = value;
     } else if (numbers.has(key)) {
       if (Number.isSafeInteger(value)) row[key] = value;
     } else if (codes.has(key)) {
@@ -145,4 +162,27 @@ export function createTaskContext() {
     },
     clear() { active = Object.freeze({}); },
   };
+}
+
+// 仅用于用户主动导出的文件。不得将原始职位交给常规运行日志或自动轮转。
+export function jobExportLines({ start, end, taskId, jobBatch }, version) {
+  if (jobBatch === undefined) return [];
+  const { collectionId, capturedAt, rows } = jobBatch || {};
+  if (taskId || typeof collectionId !== "string" || !/^\d{1,20}$/.test(collectionId) ||
+      !Number.isSafeInteger(capturedAt) || capturedAt < start || capturedAt >= end ||
+      !Array.isArray(rows) || !rows.length) throw new Error("职位导出条件无效");
+  const time = new Date(capturedAt).toISOString();
+  return rows.map((entry, index) => {
+    const { position, raw, reason, rightsSource, rawRightsSource, rightsPagePath } = entry || {};
+    if (position !== index + 1 || !raw || typeof raw !== "object" || Array.isArray(raw) ||
+        ![0, 2, "0", "2"].includes(raw.jobStatus) || !(raw.encryptJobId || raw.encryptId) ||
+        ![reason, rightsSource, rawRightsSource, rightsPagePath].every(value => typeof value === "string")) {
+      throw new Error("职位导出数据无效");
+    }
+    return JSON.stringify({
+      time, version, group: "collection", step: "jobs.raw", phase: "RESULT",
+      collectionId, batchNo: position, jobCount: rows.length, raw, reason,
+      rightsSource, rawRightsSource, rightsPagePath
+    }) + "\n";
+  });
 }

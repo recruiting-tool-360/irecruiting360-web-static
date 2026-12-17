@@ -1,3 +1,4 @@
+import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { ElectronAPI } from '@electron-toolkit/preload'
 
 export interface UniversalRequestArgs {
@@ -630,9 +631,10 @@ export interface SiteNetworkBridge {
 
 export interface IKuaiZhaoNative {
   runtimeLog?: {
+    readonly supportsJobBatch?: boolean
     saveBlankAttachment?(input: { taskId: string; taskChannelId: string; run: number; attempt: number; base64: string }): Promise<void>
     record(event: Record<string, unknown>): Promise<void>
-    export(filter: { start: number; end: number; taskId: string }): Promise<number | null>
+    export(filter: RuntimeLogFilter): Promise<number | null>
   }
   mode: 'electron'
   version: string

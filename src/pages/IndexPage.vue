@@ -1093,8 +1093,7 @@ function base64ToArrayBuffer(base64) {
  * 也不再生成简历 HTML，改为截取详情面板图片交给后端解析/评分。
  * iframe 内 canvas 采用滚动分片截图，拼成长图后上传。
  */
-async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbort) {
-  const logContext = captureRuntimeTask();
+async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbort, logContext) {
   if (!tabId) throw new Error("缺少 BOSS tabId，无法打开候选人详情");
   const automation = window?.api?.automation;
   const ihrBridge = window?.api?.ihrBridge;
@@ -1158,6 +1157,9 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
           openMs: Date.now() - openStartedAt
         });
         if (detailAttempt >= 1 || !retryable) throw error;
+        runtimeEvent("search", "candidate.collection", "RETRY", {
+          ...logContext, detailAttempt: detailAttempt + 1, state: "OPEN_DETAIL", errorCode: error?.code
+        });
 
         try {
           await collectMod.closeBossRecommendDetail(detailTabId);
@@ -1191,7 +1193,9 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
       phase = "capture-screenshot";
       const captureStartedAt = Date.now();
       try {
-        screenshot = await captureBossResumeLongScreenshot(detailTabId, { shouldAbort, logContext });
+        screenshot = await captureBossResumeLongScreenshot(detailTabId, {
+          shouldAbort, logContext: { ...logContext, detailAttempt: detailAttempt + 1 }
+        });
         const captureMs = Date.now() - captureStartedAt;
         console.log("[任务流程] [IndexPage] 详情长图完成", {
           localId: maskLogIdentifier(localId),
@@ -1222,6 +1226,9 @@ async function buildAndUploadBossRecommendResume(geek, localId, tabId, shouldAbo
           error: summarizeErrorForLog(error)
         });
         if (detailAttempt >= 1 || !retryable) throw error;
+        runtimeEvent("search", "candidate.collection", "RETRY", {
+          ...logContext, detailAttempt: detailAttempt + 1, state: "CAPTURE_SCREENSHOT", errorCode: error?.code
+        });
 
         const closeStartedAt = Date.now();
         try {
@@ -2605,11 +2612,16 @@ async function doFetchRecommend(args) {
         if (isUserStopped()) break;
         const key = geekIdentityKey(geek);
         if (key && skippedCollectionKeys.has(key)) continue;
+        const logContext = {
+          ...captureRuntimeTask(_taskIdForPhase, recommendTaskChannelId),
+          collectionBatchNo: collectionBatches, batchNo: scoreBatchNo, candidateIndex: index
+        };
         try {
           const uploaded = await buildAndUploadBossRecommendResume(
-            geek, key || String(index + 1), res.tabId, isUserStopped
+            geek, key || String(index + 1), res.tabId, isUserStopped, logContext
           );
           uploads.set(geek, uploaded);
+          runtimeEvent("search", "candidate.collection", "SUCCESS", logContext);
         } catch (error) {
           if (error?.code === "TASK_STOPPED" || isUserStopped()) throw error;
           if (error?.code === "BOSS_ENTITLEMENT_REQUIRED") {
@@ -2628,9 +2640,7 @@ async function doFetchRecommend(args) {
           if (!error?.collectionCode) throw error;
           if (key) skippedCollectionKeys.add(key);
           runtimeFailure("search", "candidate.collection", error, {
-            taskId: _taskIdForPhase, taskChannelId: recommendTaskChannelId,
-            batchNo: scoreBatchNo, candidateIndex: index,
-            errorCode: error.collectionCode
+            ...logContext, errorCode: error.collectionCode
           });
         }
       }

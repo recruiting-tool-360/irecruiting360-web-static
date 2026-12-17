@@ -146,22 +146,29 @@ export function parseBossRightsPage(viewRightsUrl) {
     rightsH5Url: "",
     rightsPagePath: "",
     bossUid: parseBossBaUid(viewRightsUrl),
+    reason: "VIEW_RIGHTS_URL_MISSING",
   };
   if (!viewRightsUrl) return result;
 
   try {
+    result.reason = "OUTER_URL_INVALID";
     const outer = new URL(viewRightsUrl);
+    result.reason = "H5_URL_MISSING";
     const h5Url = outer.searchParams.get("h5url");
     if (!h5Url) return result;
+    result.reason = "INNER_URL_INVALID";
     const inner = new URL(h5Url);
+    result.reason = "UNSUPPORTED_RIGHTS_PATH";
     result.rightsH5Url = h5Url;
     result.rightsPagePath = inner.pathname;
     if (inner.pathname.includes("/vip/paid_rights_use")) {
       result.rawRightsSource = BOSS_RAW_RIGHTS_SOURCE.PURCHASED;
       result.rightsSource = BOSS_RIGHTS_SOURCE.PURCHASED;
+      result.reason = "PURCHASED";
     } else if (inner.pathname.includes("/vip/privilege/boss")) {
       result.rawRightsSource = BOSS_RAW_RIGHTS_SOURCE.VIP_CREATED;
       result.rightsSource = BOSS_RIGHTS_SOURCE.ACCOUNT_POOL;
+      result.reason = "ACCOUNT_POOL";
     }
   } catch {
     // 无法解析时保持 UNKNOWN，调用方按未知权益处理。
@@ -215,7 +222,7 @@ export function normalizeBossJob(rawJob, opts = {}) {
   const jobName = asString(rawJob.jobName || rawJob.positionName);
   const capturedAt = Number(opts.capturedAt) || Date.now();
 
-  return {
+  const job = {
     externalJobId,
     encryptJobId: externalJobId,
     encryptId: externalJobId,
@@ -247,6 +254,8 @@ export function normalizeBossJob(rawJob, opts = {}) {
     brandName: asString(rawJob.brandName),
     capturedAt,
   };
+  if (isOpen) opts.onOpenJob?.(job, rawJob, rights.reason);
+  return job;
 }
 
 /** 归一化职位列表分页响应。 */

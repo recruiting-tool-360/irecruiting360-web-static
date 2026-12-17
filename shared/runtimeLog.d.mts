@@ -7,3 +7,22 @@ export function createTaskContext(): {
   clear(): void
 }
 export function attachmentLayoutChanges(before: Record<string, unknown>, after: Record<string, unknown>): Record<string, unknown[]>
+
+export interface RuntimeLogFilter {
+  start: number
+  end: number
+  taskId: string
+  jobBatch?: {
+    collectionId: string
+    capturedAt: number
+    rows: Array<{
+      position: number
+      raw: Record<string, unknown>
+      reason: string
+      rightsSource: string
+      rawRightsSource: string
+      rightsPagePath: string
+    }>
+  }
+}
+export function jobExportLines(filter: RuntimeLogFilter, version: string): string[]

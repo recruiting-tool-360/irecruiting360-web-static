@@ -36,7 +36,7 @@ export function runtimeFailure(group, step, error, context = {}) {
   const location = typeof error?.stack === "string" && error.stack.split("\n").slice(1)
     .map((frame) => /:(\d{1,8}):(\d{1,8})\)?$/.exec(frame)).find(Boolean);
   runtimeEvent(group, step, "FAILED", {
-    ...context, errorType, reason, errorCode: error?.code || context.errorCode,
+    ...context, errorType, reason: context.reason || reason, errorCode: error?.code || context.errorCode,
     httpStatus: error?.response?.status,
     line: context.line || (location ? Number(location[1]) : undefined),
     column: context.column || (location ? Number(location[2]) : undefined)

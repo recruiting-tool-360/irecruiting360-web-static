@@ -1,3 +1,4 @@
+import { clearJobDiagnostics } from "./bossJobDiagnostics.js";
 import { bossReadinessRetryDelay, waitForBossCollectionPage } from "./automation/bossAutoCollectionReady.js";
 import { runtimeEvent } from "./runtimeLog.js";
 import { reportAiRecruitChannelState } from "src/api/aiRecruit/ClientSessionApi";
@@ -275,6 +276,7 @@ export function startAiRecruitChannelSync(store) {
     const reLoggedIn = loginChanged && lastObservedLogin === false;
     lastObservedLogin = login;
     if (!login || !isBossEnabled(store)) {
+      clearJobDiagnostics();
       readinessCycle.abort();
       readinessCycle = new AbortController();
       clearTimeout(readinessRetry);
@@ -587,6 +589,7 @@ export function startAiRecruitChannelSync(store) {
   const stopSessionWatch = store.watch(
     () => JSON.stringify([store.state.AiRecruitClient?.clientSessionId, store.state.AiRecruitClient?.sessionEpoch]),
     () => {
+      clearJobDiagnostics();
       if (hasSession(store)) syncLogin(isBossLoggedIn(store));
     }
   );
@@ -597,6 +600,7 @@ export function startAiRecruitChannelSync(store) {
 
   return () => {
     stopped = true;
+    clearJobDiagnostics();
     readinessCycle.abort();
     clearTimeout(readinessRetry);
     stopEnabledWatch();

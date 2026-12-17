@@ -1,3 +1,4 @@
+import { beginJobDiagnostics } from "../bossJobDiagnostics.js";
 import { runtimeEvent } from "../runtimeLog.js";
 /**
  * BOSS 本地快照采集器。
@@ -2604,7 +2605,7 @@ async function collectBossJobs(
   apiTimeoutMs,
   pageReadyTimeoutMs,
   signal,
-  { onPurchasedJob, rightsAccountIds } = {}
+  { onPurchasedJob, rightsAccountIds, onOpenJob } = {}
 ) {
   let openTab = null;
   let mergedJobs = [];
@@ -2707,6 +2708,7 @@ async function collectBossJobs(
         normalizeBossJobPageResponse(response, {
           account,
           rightsAccountIds,
+          onOpenJob,
           capturedAt: Date.now(),
         }),
       { page: pageNumber }
@@ -3218,6 +3220,7 @@ async function runBossSnapshotCollection(store, opts) {
   ) {
     throwIfAborted(ctx.signal);
   }
+  const diagnostics = beginJobDiagnostics(collectionId);
   const startedAt = Date.now();
   let tabId = "";
   let verificationMonitor;
@@ -3328,6 +3331,7 @@ async function runBossSnapshotCollection(store, opts) {
           pageReadyTimeoutMs,
           ctx.signal,
           {
+            onOpenJob: diagnostics.capture,
             rightsAccountIds: accountDeferred ? rightsAccountIds : null,
             onPurchasedJob: async (job, { page }) => {
               purchasedJobTrigger = job;
@@ -3544,6 +3548,9 @@ async function runBossSnapshotCollection(store, opts) {
       errors: ctx.errors,
       skipped: null,
     };
+    if (finished && accountStage.ok && jobsStage.ok && !ctx.signal?.aborted) {
+      diagnostics.finish(jobsStage.value.jobs, jobsStage.value.complete);
+    }
     runtimeEvent("collection", "jobs.collected", "RESULT", { collectionId, jobCount: result.snapshot?.jobs?.length, status });
     logBossSnapshotDetails(store, result, Date.now() - startedAt);
     logBossCollectionStep(

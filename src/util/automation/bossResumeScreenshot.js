@@ -1,3 +1,4 @@
+import { scrollMetrics, scrollOutcome, scrollFailureFields } from "./resumeScrollDiagnostics.js";
 import { attachmentLayoutChanges } from "../../../shared/runtimeLog.mjs";
 import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../runtimeLog.js";
 function measureResumeSlice(options) {
@@ -1242,6 +1243,10 @@ export async function captureBossResumeLongScreenshot(
       throw error;
     }
   };
+  let captureStage = "WAIT_SCROLLER";
+  let sliceNo = 0;
+  const captureContext = () => ({ ...logContext, state: captureStage, sliceNo });
+  runtimeEvent("search", "screenshot.capture", "START", captureContext());
   let scrollerIndex = null;
   const viewportAdjustments = [];
   const frameAdjustments = [];
@@ -1547,6 +1552,8 @@ export async function captureBossResumeLongScreenshot(
         : "RESUME_DETAIL_SCROLLER_NOT_FOUND";
     error.details = {
       waitedMs: Date.now() - startedAt,
+      stableReads,
+      ...resolveBossResumeDetailReadiness(latest),
       latest: stateSummary(latest),
       diagnostics: latest?.diagnostics,
     };
@@ -1759,6 +1766,8 @@ export async function captureBossResumeLongScreenshot(
         scrollOperationError.code = "RESUME_SCROLLER_VERIFICATION_FAILED";
       }
       scrollOperationError.details = {
+        targetScrollTop,
+        inputMode: verificationInputMode,
         phase: "scroll-operation",
         before: stateSummary(before),
         after: stateSummary(after),
@@ -1771,6 +1780,7 @@ export async function captureBossResumeLongScreenshot(
 
     if (verificationError) {
       verificationError.details = {
+        targetScrollTop,
         phase: "scroll",
         direction,
         delta,
@@ -1798,6 +1808,13 @@ export async function captureBossResumeLongScreenshot(
         Number(after?.rootBounds?.top) - Number(before.rootBounds?.top),
       scrollerIndex: before.scrollerIndex,
       scrollerClass: before.scrollerClass,
+    });
+    runtimeEvent("search", "screenshot.scroll", "SUCCESS", {
+      ...captureContext(), ...scrollMetrics(after), actionType: "VERIFY",
+      inputMode: verificationInputMode, fromScrollTop, targetScrollTop,
+      actualDelta: after.scrollTop - fromScrollTop,
+      rootShift: after.rootBounds?.top - before.rootBounds?.top,
+      restoredScrollTop: restored?.scrollTop
     });
     return restored;
   };
@@ -1850,11 +1867,13 @@ export async function captureBossResumeLongScreenshot(
     fromScrollTop,
     targetScrollTop,
     phaseLabel,
-    inputMode,
+    { actionType, input, requestedOffset },
     expectedDirection = 0,
     minimumProgress = 1,
     acceptDirectionalProgress = false
   ) => {
+    const inputMode = input.inputDispatchMode;
+    const target = (input.scrollbarInput || input.scrollInput)?.target;
     const startedAt = Date.now();
     let latest = null;
     do {
@@ -1867,6 +1886,20 @@ export async function captureBossResumeLongScreenshot(
         minimumProgress,
         acceptDirectionalProgress
       );
+      const waitedMs = Date.now() - startedAt;
+      if (progress.accepted || waitedMs >= SCROLL_SETTLE_TIMEOUT_MS) {
+        runtimeEvent("search", "screenshot.scroll", progress.accepted ? "SUCCESS" : "TIMEOUT", {
+          ...captureContext(), ...scrollMetrics(latest),
+          actionType, inputMode, inputEventCount: input.inputEventCount,
+          frameDepth: target?.frameDepth, insideScroller: target?.insideScroller,
+          requestedOffset, fromScrollTop, targetScrollTop, actualDelta: progress.delta,
+          minimumProgress, waitedMs, progressed: progress.progressed,
+          targetReached: progress.targetReached,
+          reason: inputMode === "blocked-by-iframe" ? "IFRAME_BLOCKED"
+            : progress.accepted ? (progress.targetReached ? "TARGET_REACHED" : "DIRECTIONAL_PROGRESS")
+            : scrollOutcome(progress.delta, expectedDirection, minimumProgress)
+        });
+      }
       if (progress.accepted) {
         console.log("[任务流程] [BOSS简历长图] 滚动位置已确认 ✓", {
           phaseLabel,
@@ -1886,7 +1919,7 @@ export async function captureBossResumeLongScreenshot(
         });
         return latest;
       }
-      if (Date.now() - startedAt >= SCROLL_SETTLE_TIMEOUT_MS) break;
+      if (waitedMs >= SCROLL_SETTLE_TIMEOUT_MS) break;
       await sleep(SCROLL_SETTLE_POLL_MS);
     } while (true);
     return latest || (await read());
@@ -1910,6 +1943,10 @@ export async function captureBossResumeLongScreenshot(
         reason: `${phaseLabel}-scrollbar-priority`,
       });
     } catch (error) {
+      runtimeEvent("search", "screenshot.scroll", "FAILED", {
+        ...captureContext(), ...scrollMetrics(before), actionType: "PRIORITY_DRAG",
+        fromScrollTop, requestedOffset, reason: "DRAG_ERROR", errorCode: error?.code
+      });
       priorityScrollbarError = error;
       console.warn("[任务流程] [BOSS简历长图] 滚动条优先拖动失败，回退滚轮", {
         phaseLabel,
@@ -1945,7 +1982,7 @@ export async function captureBossResumeLongScreenshot(
         fromScrollTop,
         scrollbarInput.toScrollTop,
         phaseLabel,
-        priorityScrollbarState.inputDispatchMode || "scrollbar-drag",
+        { actionType: "PRIORITY_DRAG", input: priorityScrollbarState, requestedOffset },
         priorityDirection,
         priorityMinimumProgress,
         true
@@ -1987,12 +2024,20 @@ export async function captureBossResumeLongScreenshot(
 
     const wheelBlocked = normal.inputDispatchMode === "blocked-by-iframe";
     let alternate = null;
+    if (wheelBlocked) {
+      runtimeEvent("search", "screenshot.scroll", "SKIPPED", {
+        ...captureContext(), ...scrollMetrics(normal), actionType: "WHEEL",
+        inputMode: normal.inputDispatchMode, reason: "IFRAME_BLOCKED",
+        frameDepth: normal.scrollInput.target?.frameDepth, insideScroller: false,
+        requestedOffset, fromScrollTop, targetScrollTop: normal.scrollInput.toScrollTop
+      });
+    }
     if (!wheelBlocked) {
       latest = await waitForScrollTarget(
         fromScrollTop,
         normal.scrollInput.toScrollTop,
         phaseLabel,
-        normal.inputDispatchMode || "wheel",
+        { actionType: "WHEEL", input: normal, requestedOffset },
         expectedDirection,
         minimumProgress
       );
@@ -2028,7 +2073,7 @@ export async function captureBossResumeLongScreenshot(
         fromScrollTop,
         alternate.scrollInput.toScrollTop,
         phaseLabel,
-        alternate.inputDispatchMode || "wheel-alternate",
+        { actionType: "ALTERNATE_WHEEL", input: alternate, requestedOffset },
         expectedDirection,
         minimumProgress
       );
@@ -2067,7 +2112,7 @@ export async function captureBossResumeLongScreenshot(
         fromScrollTop,
         scrollbarTarget,
         phaseLabel,
-        dragState.inputDispatchMode || "scrollbar-drag",
+        { actionType: "FALLBACK_DRAG", input: dragState, requestedOffset },
         expectedDirection,
         minimumProgress,
         true
@@ -2086,6 +2131,12 @@ export async function captureBossResumeLongScreenshot(
       }
     }
 
+    if (!dragState?.scrollbarInput) {
+      runtimeEvent("search", "screenshot.scroll", "SKIPPED", {
+        ...captureContext(), ...scrollMetrics(dragState), actionType: "FALLBACK_DRAG",
+        fromScrollTop, requestedOffset, targetScrollTop: scrollbarTarget, reason: "NO_DRAG_INPUT"
+      });
+    }
     const finalProgress = evaluateScrollProgress(
       latest,
       fromScrollTop,
@@ -2204,7 +2255,7 @@ export async function captureBossResumeLongScreenshot(
       checkStopped();
       const shot = await captureSlice(state.rect, phaseLabel);
       const { base64 } = shot;
-      runtimeEvent("search", "screenshot.slice", "CAPTURED", { ...logContext, lastScrollTop: Math.round(state.scrollTop), scrollHeight: Math.round(state.scrollHeight), clientHeight: Math.round(state.clientHeight) });
+      runtimeEvent("search", "screenshot.slice", "CAPTURED", { ...captureContext(), lastScrollTop: Math.round(state.scrollTop), scrollHeight: Math.round(state.scrollHeight), clientHeight: Math.round(state.clientHeight) });
       console.log("[任务流程] [BOSS简历长图] 分片截图返回", {
         phaseLabel,
         captureMode: shot.captureMode || "unknown",
@@ -2289,10 +2340,13 @@ export async function captureBossResumeLongScreenshot(
       console.warn(
         "[任务流程] [BOSS简历长图] 首屏不可截取，开始恢复详情视口"
       );
+      captureStage = "REVEAL_TOP";
       initialProbe = await revealResumeDetailViewport(initialProbe);
       await scrollToContentOffset(0, "首屏回顶");
     }
+    captureStage = "FIRST_PROBE";
     const initial = await captureStableSlice(INITIAL_RENDER_TIMEOUT_MS, "首屏");
+    captureStage = "VERIFY_SCROLLER";
     await verifyResumeDetailScroller();
     await sleep(180);
     if (initialScrollTop === null) initialScrollTop = initial.state.scrollTop;
@@ -2300,10 +2354,13 @@ export async function captureBossResumeLongScreenshot(
       console.log(
         `[任务流程] [BOSS简历长图] 恢复首屏起点前先回到顶部 scrollTop=${initialScrollTop}`
       );
+      captureStage = "RESET_TOP";
       await scrollToContentOffset(0, "首屏重置");
       await captureStableSlice(INITIAL_RENDER_TIMEOUT_MS, "首屏重置后");
     }
     for (let index = 0; index < MAX_RESUME_SLICES; index++) {
+      captureStage = "SLICE";
+      sliceNo = index + 1;
       const phaseLabel = `分片 ${index + 1}`;
       console.log("[任务流程] [BOSS简历长图] 准备滚动并截图", {
         phaseLabel,
@@ -2319,6 +2376,7 @@ export async function captureBossResumeLongScreenshot(
             missingTop: slice.state.contentTop,
           });
           await revealResumeDetailViewport(slice.state);
+          captureStage = "REALIGN_TOP";
           await scrollToContentOffset(0, "首片重新定位");
           return captureStableSlice(SLICE_RENDER_TIMEOUT_MS, "首片重新截图");
         });
@@ -2340,6 +2398,7 @@ export async function captureBossResumeLongScreenshot(
         });
         if (!adjusted?.viewportAdjustment) break;
         bottomAdjustAttempt++;
+        captureStage = "BOTTOM_ADJUST";
         await scrollToContentOffset(Math.max(0, covered - 80), `${phaseLabel} 回退修正`);
         slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, `${phaseLabel} 回退修正后`);
         state = slice.state;
@@ -2445,8 +2504,13 @@ export async function captureBossResumeLongScreenshot(
           throw new Error("RESUME_HEIGHT_CHANGED");
         }
         checkStopped();
+        captureStage = "STITCH";
         const result = await stitchResumeSlices(slices, covered);
         checkStopped();
+        runtimeEvent("search", "screenshot.capture", "SUCCESS", {
+          ...captureContext(), ...scrollMetrics(last), durationMs: Date.now() - captureStartedAt,
+          coveredHeight: covered, sliceCount: result.sliceCount
+        });
         console.log("[任务流程] [BOSS简历长图] 拼接完成 ✓", {
           width: result.width,
           height: result.height,
@@ -2461,7 +2525,11 @@ export async function captureBossResumeLongScreenshot(
     }
     throw new Error("简历分片达到上限，未覆盖全文，已取消上传");
   } catch (error) {
-    runtimeFailure("search", "screenshot.capture", error, { ...logContext, durationMs: Date.now() - captureStartedAt, coveredHeight: covered, sliceCount: slices.length, errorCode: "RESUME_CAPTURE_FAILED" });
+    runtimeFailure("search", "screenshot.capture", error, {
+      ...captureContext(), ...scrollFailureFields(error),
+      durationMs: Date.now() - captureStartedAt, coveredHeight: covered,
+      sliceCount: slices.length, errorCode: "RESUME_CAPTURE_FAILED"
+    });
     console.warn("[任务流程] [BOSS简历长图] 截图流程失败 ✗", {
       tabId,
       elapsedMs: Date.now() - captureStartedAt,
