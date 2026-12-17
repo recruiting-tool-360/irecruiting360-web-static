@@ -16,6 +16,7 @@ import {
   BOSS_RAW_RIGHTS_SOURCE,
   BOSS_RIGHTS_SOURCE,
   BossSnapshotParseError,
+  applyBossProxyAccountPool,
   isBossJobListComplete,
   mergeBossJobs,
   shouldContinueBossJobPagination,
@@ -340,6 +341,7 @@ function buildPurchasedPrivilegeIndex(items) {
 function formatLogQuota(privilege, scope) {
   if (!privilege) return "";
   const used = privilege.privilegeUsedCount ?? privilege.used;
+  if (privilege.unlimited) return `${scope} ${used ?? "?"}/不限`;
   const total = privilege.privilegeCount ?? privilege.total;
   const remaining =
     privilege.privilegeRemainingCount ?? privilege.remaining;
@@ -434,7 +436,7 @@ function logBossSnapshotDetails(store, result, durationMs) {
       countType: item.countType ?? null,
       name: item.name || "",
       used: item.used ?? null,
-      total: item.total ?? null,
+      total: item.unlimited ? "不限" : item.total ?? null,
       remaining: item.remaining ?? null,
       usedCountText: item.usedCountText || "",
     }))
@@ -510,7 +512,9 @@ function logBossSnapshotDetails(store, result, durationMs) {
       const jobName = normalizeJobDisplayName(
         job.jobName || job.positionName
       );
-      const purchasedJob = purchasedPrivilegeIndex.get(jobName)?.[0] || null;
+      const purchasedJob = job.rightsSource === BOSS_RIGHTS_SOURCE.PURCHASED
+        ? purchasedPrivilegeIndex.get(jobName)?.[0]
+        : null;
       const jobViewPrivilege = resolvePurchasedJobPrivilege(
         purchasedJob,
         "viewPrivilege",
@@ -2605,7 +2609,7 @@ async function collectBossJobs(
   apiTimeoutMs,
   pageReadyTimeoutMs,
   signal,
-  { onPurchasedJob, rightsAccountIds, onOpenJob } = {}
+  { onPurchasedJob, rightsAccountIds, onOpenJob, proxyJobs } = {}
 ) {
   let openTab = null;
   let mergedJobs = [];
@@ -2708,6 +2712,7 @@ async function collectBossJobs(
         normalizeBossJobPageResponse(response, {
           account,
           rightsAccountIds,
+          proxyJobs,
           onOpenJob,
           capturedAt: Date.now(),
         }),
@@ -3286,6 +3291,7 @@ async function runBossSnapshotCollection(store, opts) {
     const accountDeferred = accountStage.error?.code === "ACCOUNT_CENTER_STILL_OCCLUDED";
     const pendingWrites = [];
     const rightsAccountIds = new Set();
+    const proxyJobs = new WeakSet();
     const writeSnapshot = (mutation, value) => {
       if (accountDeferred) pendingWrites.push([mutation, value]);
       else commitIfActive(ctx, mutation, value);
@@ -3314,7 +3320,6 @@ async function runBossSnapshotCollection(store, opts) {
     let purchasedStage = createSkippedBossStage(
       jobsSkipReason || "not_collected"
     );
-    let purchasedJobTrigger = null;
     let jobsStage = createSkippedBossStage(jobsSkipReason);
     if (jobsSkipReason) {
       await skipBossSnapshotStage(
@@ -3332,9 +3337,9 @@ async function runBossSnapshotCollection(store, opts) {
           ctx.signal,
           {
             onOpenJob: diagnostics.capture,
+            proxyJobs,
             rightsAccountIds: accountDeferred ? rightsAccountIds : null,
             onPurchasedJob: async (job, { page }) => {
-              purchasedJobTrigger = job;
               console.info(
                 `${BOSS_COLLECTION_LOG_PREFIX} collecting purchased rights ` +
                   `page=${page} job=${job.jobName}`
@@ -3368,45 +3373,18 @@ async function runBossSnapshotCollection(store, opts) {
       );
     }
     throwIfAborted(ctx.signal);
-    if (jobsStage.ok) {
-      await runBossCollectionStep("jobs.commit_snapshot", async () =>
-        writeSnapshot("setBossSnapshotJobs", {
-          data: jobsStage.value.jobs,
-          totalSize: jobsStage.value.totalSize,
-          fetchedAt: jobsStage.value.capturedAt,
-          complete: jobsStage.value.complete,
-        })
-      );
-    }
 
-    let rightsTargets = {
-      rightsJobs: [],
-      purchasedJobs: [],
-      purchasedJobTrigger: purchasedJobTrigger,
-    };
+    let purchasedJobs = [];
     if (jobsStage.ok) {
-      rightsTargets = await runBossCollectionStep(
+      purchasedJobs = await runBossCollectionStep(
         "rights.select_targets",
-        async () => {
-          const rightsJobs = findBossRightsJobTargets(jobsStage.value.jobs);
-          const purchasedJobs = findBossPurchasedJobTargets(rightsJobs);
-          return {
-            rightsJobs,
-            purchasedJobs,
-            purchasedJobTrigger: purchasedJobTrigger,
-          };
-        }
+        async () => findBossPurchasedJobTargets(jobsStage.value.jobs)
       );
     } else {
       logBossCollectionStep("rights.select_targets", "SKIP", {
         reason: "jobs_stage_failed",
       });
     }
-    const { rightsJobs, purchasedJobs } = rightsTargets;
-    console.info(
-      `${BOSS_COLLECTION_LOG_PREFIX} rights targets total=${rightsJobs.length} ` +
-        `accountPool=${rightsJobs.length - purchasedJobs.length} purchased=${purchasedJobs.length}`
-    );
     const purchasedAttempted =
       jobsStage.ok && jobsStage.value?.purchasedCollectionAttempted === true;
     if (jobsSkipReason) {
@@ -3479,7 +3457,30 @@ async function runBossSnapshotCollection(store, opts) {
       );
     }
     throwIfAborted(ctx.signal);
+    if (jobsStage.ok && jobsStage.value.complete && accountPrivilegesStage.ok) {
+      applyBossProxyAccountPool(jobsStage.value.jobs, proxyJobs, accountPrivilegesStage.value);
+    }
+    if (jobsStage.ok) {
+      const rightsJobs = findBossRightsJobTargets(jobsStage.value.jobs);
+      console.info(
+        `${BOSS_COLLECTION_LOG_PREFIX} rights targets total=${rightsJobs.length} ` +
+          `accountPool=${rightsJobs.length - purchasedJobs.length} purchased=${purchasedJobs.length}`
+      );
+      await runBossCollectionStep("jobs.commit_snapshot", async () =>
+        writeSnapshot("setBossSnapshotJobs", {
+          data: jobsStage.value.jobs,
+          totalSize: jobsStage.value.totalSize,
+          fetchedAt: jobsStage.value.capturedAt,
+          complete: jobsStage.value.complete,
+        })
+      );
+    }
     if (accountPrivilegesStage.ok) {
+      const view = accountPrivilegesStage.value.view;
+      runtimeEvent("collection", "accountPrivileges.view", "RESULT", {
+        collectionId,
+        status: view?.unlimited ? "UNLIMITED" : view?.total == null ? "UNKNOWN" : "LIMITED"
+      });
       await runBossCollectionStep(
         "accountPrivileges.commit_snapshot",
         async () =>

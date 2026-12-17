@@ -1,6 +1,12 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-02
+最后更新：2026-12-17
+
+## 代理职位共享账号权益与不限查看额度
+
+仅对开放、`proxyJob` 和 `proxyType` 均为 1（数字或对应字符串）、`viewRightsUrl` 为空或缺失的职位，在本次职位分页完整、账号沟通总量与已用量为非负整数且可信度为 EXACT 时设置 `rightsSource=ACCOUNT_POOL` 和 `channelExt.boss.proxyAccountPool=true`。原始 `rawRightsSource=UNKNOWN`。这是一条产品规则，不推断代理标记的渠道官方含义。无效链接、新路径、普通无链接职位和无可用采集数据的代理职位保持 UNKNOWN。零沟通额度保持为零。
+
+账号查看项（countType 1）的 limit 或 usedCount 明确包含「不限」或「无限制」时，`channelExt.boss.accountPrivileges.viewQuota.unlimited=true`，保留已用量，总额和剩余量为 null。单纯零值和缺失不产生该标记。运行日志 `accountPrivileges.view` 的状态为 UNLIMITED、LIMITED 或 UNKNOWN。
 
 ## AI 寻聘职位画像当前版本
 

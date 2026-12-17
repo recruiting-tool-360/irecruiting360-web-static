@@ -3,7 +3,7 @@ import {
   BOSS_AI_RECRUIT_ADAPTER,
   assertAiRecruitAdapterCompatible
 } from "./aiRecruitChannelAdapter.js";
-import { BOSS_JOB_STATUS } from "./automation/bossSnapshotNormalizer.js";
+import { BOSS_JOB_STATUS, BOSS_RIGHTS_SOURCE } from "./automation/bossSnapshotNormalizer.js";
 
 const BOSS = AI_RECRUIT_CHANNEL_CODE.BOSS;
 
@@ -90,6 +90,7 @@ function buildJobPayload(job, purchased, jobSnapshotVersion) {
       boss: {
         rawJobStatus: job?.jobStatus ?? null,
         rawRightsSource: text(job?.rawRightsSource || "UNKNOWN"),
+        ...(job?.proxyAccountPool ? { proxyAccountPool: true } : {}),
         viewQuota: quotaPayload(view),
         jobPriceTypeDescList: Array.isArray(purchased?.jobPriceTypeDescList)
           ? purchased.jobPriceTypeDescList
@@ -141,7 +142,9 @@ export function buildAiRecruitChannelStatePayload(options = {}) {
     .map((job) =>
       buildJobPayload(
         job,
-        purchased.get(text(job?.jobName || job?.positionName)),
+        job?.rightsSource === BOSS_RIGHTS_SOURCE.PURCHASED
+          ? purchased.get(text(job?.jobName || job?.positionName))
+          : undefined,
         jobSnapshotVersion
       )
     )
@@ -175,6 +178,7 @@ export function buildAiRecruitChannelStatePayload(options = {}) {
           accountPrivileges: {
             viewQuota: {
               usedCount: numberOrNull(viewPrivilege?.used),
+              ...(viewPrivilege?.unlimited ? { unlimited: true } : {}),
               totalCount: numberOrNull(viewPrivilege?.total),
               remainingCount: numberOrNull(viewPrivilege?.remaining)
             },
