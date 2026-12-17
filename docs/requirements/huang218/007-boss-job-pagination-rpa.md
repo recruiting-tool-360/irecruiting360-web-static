@@ -155,3 +155,11 @@ iframeSrc=/web/frame/job_v2/list
 - 新增 iframe + open shadow root 的 `scrollIntoView` 夹具，验证按钮从 `top=2617` 回到可视区。
 
 本轮验证：`node --check` 通过；`node --test src/util/bossJobActionTarget.test.js` 10/10 通过；定向 ESLint 和 `git diff --check` 通过。真实 VIP 账号仍需重新手动采集确认第 1/2 页合并 40 条职位。
+
+## 2026-12-17 职位翻页遮挡处理
+
+BOSS 权益采集翻页前间隔 150ms 确认页码和按钮位置、尺寸稳定。点击被遮挡后每 500ms 重新定位，最多等待 5 秒。jobs.next_page_occluded 记录页码、遮挡 class 和白名单提示词。
+
+## 2026-12-17 优先采集开放职位
+
+权益采集优先选择「开放中」，按 type=5 和当前页码匹配职位响应。已选中时复用本轮导航后的响应，未找到标签时沿用全部职位流程。

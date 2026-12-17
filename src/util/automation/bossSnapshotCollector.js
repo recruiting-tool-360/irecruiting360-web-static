@@ -627,10 +627,11 @@ async function runStage(ctx, stage, fn) {
   }
 }
 
-function startBossResponseWait(pattern, sinceTs, timeoutMs) {
+function startBossResponseWait(pattern, sinceTs, timeoutMs, query) {
   return getSiteNetworkBridge().waitForResponse({
     siteKey: BOSS_SITE_KEY,
     urlPattern: pattern,
+    ...(query && { query }),
     timeoutMs,
     sinceTs,
   });
@@ -652,7 +653,7 @@ export function startBossResponseWaitStep(
   logBossCollectionStep(step, "START", logDetails);
   try {
     const wait = Promise.resolve(
-      startBossResponseWait(pattern, sinceTs, timeoutMs)
+      startBossResponseWait(pattern, sinceTs, timeoutMs, details.query)
     );
     logBossCollectionStep(step, "SUCCESS", {
       ...logDetails,
@@ -2372,14 +2373,21 @@ async function scrollBossPaginationIntoView(tabId, state, signal) {
   return afterScroll;
 }
 
+function paginationStable(previous, current) {
+  return previous?.found && previous.visible && !previous.disabled &&
+    current?.found && current.visible && !current.disabled &&
+    ["page", "x", "y", "width", "height"].every(key => previous[key] === current[key]);
+}
+
 async function waitForBossJobNextPage(tabId, signal, timeoutMs = 10000) {
   const startedAt = Date.now();
   let state = null;
   let scrollAttempts = 0;
   while (Date.now() - startedAt < timeoutMs) {
     throwIfAborted(signal);
+    const previous = state;
     state = await readBossPaginationProbe(tabId);
-    if (state?.found && state.visible && state.disabled !== true) return state;
+    if (paginationStable(previous, state)) return state;
     if (state?.found && state.visible !== true && state.disabled !== true && scrollAttempts < 12) {
       state = await scrollBossPaginationIntoView(tabId, state, signal);
       scrollAttempts += 1;
@@ -2394,10 +2402,11 @@ async function waitForBossJobNextPage(tabId, signal, timeoutMs = 10000) {
   if (state?.found && !state.visible) {
     fail("JOB_NEXT_PAGE_NOT_VISIBLE", "BOSS job next page button is not visible");
   }
+  if (state?.found) fail("JOB_NEXT_PAGE_UNSTABLE", "BOSS job next page did not stabilize");
   fail("JOB_NEXT_PAGE_NOT_FOUND", "BOSS job next page button was not found");
 }
 
-async function triggerJobListNextPage(tabId, signal) {
+export async function triggerJobListNextPage(tabId, signal) {
   throwIfAborted(signal);
   const nextPage = await runBossCollectionStep(
     "jobs.find_next_page",
@@ -2408,24 +2417,49 @@ async function triggerJobListNextPage(tabId, signal) {
       `totalSize=${nextPage.totalSize ?? "?"} pageSize=${nextPage.pageSize ?? "?"} ` +
       `disabled=${nextPage.disabled}`
   );
-  const selectors = [nextPage.selector, BOSS_JOB_NEXT_PAGE_SELECTOR].filter(
-    (selector, index, list) => selector && list.indexOf(selector) === index
-  );
-  let clicked = null;
-  for (const selector of selectors) {
-    clicked = await runBossCollectionStep(
-      "jobs.click_next_page",
-      async () =>
-        getAutomationBridge().clickOnTab({
-          tabId,
-          selector,
-          requireVisible: true,
-          pressHoldMs: 70,
-        }),
-      { selector, page: nextPage.page ?? null }
-    );
-    if (clicked?.ok) break;
+  let state = nextPage;
+  let clicked;
+  let deadline;
+  while (true) {
+    throwIfAborted(signal);
+    const selectors = [...new Set([state.selector, BOSS_JOB_NEXT_PAGE_SELECTOR].filter(Boolean))];
+    for (const selector of selectors) {
+      throwIfAborted(signal);
+      if (deadline && Date.now() >= deadline) fail("ELEMENT_OCCLUDED", "BOSS job next page remained covered");
+      clicked = await getAutomationBridge().clickOnTab({
+        tabId,
+        selector,
+        requireVisible: true,
+        pressHoldMs: 70,
+      });
+      if (clicked?.ok || clicked?.error?.code === "ELEMENT_OCCLUDED") break;
+    }
+    if (clicked?.ok || clicked?.error?.code !== "ELEMENT_OCCLUDED") break;
+
+    deadline ??= Date.now() + 5000;
+    const hit = /hit=\w+\.(.*?) text="(.*)"$/.exec(clicked.error.message || "");
+    runtimeEvent("collection", "jobs.next_page_occluded", "CHECK", {
+      collectionId,
+      page: state.page,
+      blockerClass: hit?.[1],
+      blockerText: hit?.[2],
+      errorCode: "ELEMENT_OCCLUDED",
+    });
+    let previous;
+    do {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) fail("ELEMENT_OCCLUDED", "BOSS job next page remained covered");
+      await sleep(Math.min(500, remaining));
+      throwIfAborted(signal);
+      previous = state;
+      state = await readBossPaginationProbe(tabId);
+      if (Date.now() >= deadline) fail("ELEMENT_OCCLUDED", "BOSS job next page remained covered");
+      if (state?.page != null && nextPage.page != null && state.page > nextPage.page) return;
+    } while (!paginationStable(previous, state));
   }
+  logBossCollectionStep("jobs.click_next_page", clicked?.ok ? "SUCCESS" : "FAILED", {
+    error: clicked?.error && { code: clicked.error.code },
+  });
   if (!clicked?.ok) {
     fail(
       clicked?.error?.code || "JOB_NEXT_PAGE_CLICK_FAILED",
@@ -2507,6 +2541,63 @@ async function collectBossAccount(
   );
 }
 
+export function probeBossOpenJobsTab(doc = document, depth = 0) {
+  const tabs = doc.querySelectorAll(".top-filter .base-tabs .tab-item");
+  for (const tab of tabs) {
+    if (tab.textContent.trim() !== "开放中" || !tab.getClientRects().length) continue;
+    tab.setAttribute("data-ikz-open-jobs", "true");
+    return { active: tab.classList.contains("active") };
+  }
+  if (depth < 2) {
+    for (const frame of doc.querySelectorAll("iframe")) {
+      if (!frame.contentDocument || !frame.getClientRects().length) continue;
+      const match = probeBossOpenJobsTab(frame.contentDocument, depth + 1);
+      if (match) return match;
+    }
+  }
+  return null;
+}
+
+async function findBossOpenJobsTab(tabId, signal) {
+  const deadline = Date.now() + 3000;
+  const code = '(' + probeBossOpenJobsTab.toString() + ')()';
+  do {
+    throwIfAborted(signal);
+    const probe = await getAutomationBridge().evalOnTab({ tabId, code });
+    if (!probe?.ok) fail(probe?.error?.code || "EVAL_FAILED", "BOSS 职位筛选栏检测失败");
+    if (probe.result) return probe.result;
+    await sleep(200);
+  } while (Date.now() < deadline);
+  return null;
+}
+
+export function matchesBossOpenJobsPage(url, page) {
+  try {
+    const { pathname, searchParams } = new URL(url);
+    return pathname === BOSS_API.JOBS && searchParams.get("type") === "5" &&
+      searchParams.get("page") === String(page);
+  } catch {
+    return false;
+  }
+}
+
+// 旧客户端仅支持 URL 子串监听，跳过晚到的其他筛选响应，沿用原超时预算。
+async function waitForOpenJobsPage(wait, page, sinceTs, timeoutMs, signal) {
+  const deadline = Date.now() + timeoutMs;
+  let result = await raceWithAbort(wait, signal);
+  while (result?.ok && !matchesBossOpenJobsPage(result.data?.url, page)) {
+    throwIfAborted(signal);
+    const remaining = deadline - Date.now();
+    const receivedAt = result.data?.receivedAt;
+    if (remaining <= 0 || !(receivedAt > sinceTs)) {
+      return { ok: false, code: "TIMEOUT", message: "未收到开放中职位列表" };
+    }
+    sinceTs = receivedAt;
+    result = await raceWithAbort(startBossResponseWait(BOSS_API.JOBS, sinceTs, remaining), signal);
+  }
+  return result;
+}
+
 async function collectBossJobs(
   tabId,
   account,
@@ -2515,6 +2606,7 @@ async function collectBossJobs(
   signal,
   { onPurchasedJob, rightsAccountIds } = {}
 ) {
+  let openTab = null;
   let mergedJobs = [];
   let lastPage = 0;
   let totalSize = null;
@@ -2532,38 +2624,61 @@ async function collectBossJobs(
     const isFirstPage = iteration === 0;
     const pageNumber = iteration + 1;
     const sinceTs = Date.now();
+    let response;
+    if (isFirstPage) {
+      await runBossCollectionStep(
+        "jobs.navigate_list",
+        async () =>
+          navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.JOBS, {
+            force: true,
+            timeoutMs: pageReadyTimeoutMs,
+            signal,
+          }),
+        { page: pageNumber, path: "/web/chat/job/list" }
+      );
+      await runBossCollectionStep(
+        "jobs.wait_page_ready",
+        async () =>
+          waitForBossPageReady(
+            tabId,
+            "/web/chat/job/list",
+            pageReadyTimeoutMs,
+            signal
+          ),
+        { page: pageNumber, path: "/web/chat/job/list", timeoutMs: pageReadyTimeoutMs }
+      );
+      openTab = await runBossCollectionStep("jobs.find_open_tab", () =>
+        findBossOpenJobsTab(tabId, signal)
+      );
+    }
+    throwIfAborted(signal);
+    // 已选中或旧布局时，从导航开始时间回查客户端缓存，避免漏掉首屏。
+    const clickOpen = isFirstPage && openTab && !openTab.active;
+    const listenSince = clickOpen ? Date.now() : sinceTs;
     const wait = startBossResponseWaitStep(
       "jobs.listen_page",
       BOSS_API.JOBS,
-      sinceTs,
+      listenSince,
       pageReadyTimeoutMs + apiTimeoutMs + 1000,
-      { page: pageNumber, apiTimeoutMs, pageReadyTimeoutMs }
+      {
+        page: pageNumber,
+        apiTimeoutMs,
+        pageReadyTimeoutMs,
+        ...(openTab && { query: { type: "5", page: String(pageNumber) } }),
+      }
     );
-    let response;
     try {
-      if (isFirstPage) {
-        await runBossCollectionStep(
-          "jobs.navigate_list",
-          async () =>
-            navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.JOBS, {
-              force: true,
-              timeoutMs: pageReadyTimeoutMs,
-              signal,
-            }),
-          { page: pageNumber, path: "/web/chat/job/list" }
-        );
-        await runBossCollectionStep(
-          "jobs.wait_page_ready",
-          async () =>
-            waitForBossPageReady(
-              tabId,
-              "/web/chat/job/list",
-              pageReadyTimeoutMs,
-              signal
-            ),
-          { page: pageNumber, path: "/web/chat/job/list", timeoutMs: pageReadyTimeoutMs }
-        );
-      } else {
+      if (clickOpen) {
+        await runBossCollectionStep("jobs.click_open_tab", async () => {
+          const click = await getAutomationBridge().clickOnTab({
+            tabId,
+            selector: '[data-ikz-open-jobs="true"]',
+            requireVisible: true,
+            pressHoldMs: 70,
+          });
+          if (!click?.ok) fail(click?.error?.code || "JOB_TAB_CLICK_FAILED", "点击开放中失败");
+        });
+      } else if (!isFirstPage) {
         await runBossCollectionStep(
           "jobs.trigger_next_page",
           async () => triggerJobListNextPage(tabId, signal),
@@ -2573,7 +2688,12 @@ async function collectBossJobs(
       response = await runBossCollectionStep(
         "jobs.wait_page_response",
         async () =>
-          waitForBossResponseWithin(wait, BOSS_API.JOBS, apiTimeoutMs, signal),
+          waitForBossResponseWithin(
+            openTab ? waitForOpenJobsPage(wait, pageNumber, listenSince, apiTimeoutMs, signal) : wait,
+            BOSS_API.JOBS,
+            apiTimeoutMs,
+            signal
+          ),
         { page: pageNumber, api: BOSS_API.JOBS, timeoutMs: apiTimeoutMs }
       );
     } catch (error) {

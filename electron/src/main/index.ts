@@ -938,7 +938,7 @@ function registerIpc(): void {
     'siteNetwork:waitForResponse',
     async (
       _e,
-      opts: { siteKey: string; urlPattern: string; timeoutMs?: number; sinceTs?: number }
+      opts: Parameters<typeof siteNetworkWait>[0]
     ) => siteNetworkWait(opts)
   )
   ipcMain.handle(
