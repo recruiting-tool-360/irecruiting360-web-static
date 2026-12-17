@@ -1,3 +1,4 @@
+import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import { redactSensitiveLogData } from '../main/util/logRedaction'
@@ -939,12 +940,13 @@ const siteNetwork = {
  */
 const native = {
   runtimeLog: {
+    supportsJobBatch: true,
     ...(canMutateRuntimeConfig ? {
       saveBlankAttachment: (input: { taskId: string; taskChannelId: string; run: number; attempt: number; base64: string }) =>
         ipcRenderer.invoke('runtimeLog:saveBlankAttachment', input)
     } : {}),
     record: (event: Record<string, unknown>) => ipcRenderer.invoke('runtimeLog:record', event),
-    export: (filter: { start: number; end: number; taskId: string }) => ipcRenderer.invoke('runtimeLog:export', filter)
+    export: (filter: RuntimeLogFilter) => ipcRenderer.invoke('runtimeLog:export', filter)
   },
   mode: 'electron' as const,
   version: process.env.npm_package_version ?? '0.0.0',

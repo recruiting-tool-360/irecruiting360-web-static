@@ -196,6 +196,10 @@ Electron 招聘站点 cookie、header 和登录态由独立站点 partition/sess
 
 ## 2026-12-10 本地运行日志
 
+2026-12-17 搜索截图诊断沿用本地 JSONL。任务与渠道内，`collectionBatchNo` 从 1 开始，独立于评分 `batchNo`，`candidateIndex` 从 0 开始，`detailAttempt` 从 1 开始。`candidate.collection RETRY` 记录刚失败的尝试。截图事件的 `state` 标识阶段，`sliceNo` 为 0 表示尚未进入正式分片，`sliceCount` 只计已收集分片。
+
+`screenshot.scroll` 的 `actionType` 区分校验、优先拖动、滚轮、换落点和回退拖动。位置与高度单位为像素，`requestedOffset` 是内容偏移，`targetScrollTop` 是容器目标。`actualDelta` 带方向，`waitedMs` 为本次等待时长。拖动达到有效位移时可能成功但 `targetReached=false`。单次超时后可能恢复，最终以 `screenshot.capture` 结果为准。新增字段仅对搜索截图和采集事件开放，不传递原始诊断对象。
+
 运行事件包含 UTC 毫秒时间、进程序号、应用版本、流程、步骤和阶段，以及允许的任务编号、采集编号、动作状态和计数。
 
 本地 dom.click 通过进程内 clickId 关联定位和事件观测。pointTag 是命中测试的标签，actualTag 是捕获到的点击事件目标标签。domChange 表示点击后 500 毫秒内同一文档是否发生 DOM 变动；无法观测记 UNKNOWN。回复任务 dom.wait 超时仅记录能确认的布尔状态和耗时。
@@ -203,3 +207,9 @@ Electron 招聘站点 cookie、header 和登录态由独立站点 partition/sess
 任务归属字段是 taskId 与 taskChannelId。多渠道任务按实际启动的渠道建立上下文；无法确认归属的异常允许缺省。log.dropped 的 droppedCount 统计当前主进程自上次成功补记以来因队列容量或文件写入失败丢失的事件数。
 
 system.power 事件的 phase 为 LOCK_SCREEN、UNLOCK_SCREEN、SUSPEND 或 RESUME。session 分组下 power.recovery / END / HEARTBEAT_CONFIRMED 表示唤醒后的新会话已确认心跳。
+
+## 2026-12-17 开放职位诊断
+
+JSONL 运行事件 collection/jobs.rights/RESULT 的 collectionId、batchNo（从 1 开始）对应追加的 jobs.raw 行。后者包含整行 raw、reason、rightsSource、rawRightsSource 和 rightsPagePath。reason 区分 VIEW_RIGHTS_URL_MISSING、OUTER_URL_INVALID、H5_URL_MISSING、INNER_URL_INVALID、UNSUPPORTED_RIGHTS_PATH、PURCHASED 和 ACCOUNT_POOL。
+
+RuntimeLogFilter 在 start、end、taskId 之外支持可选 jobBatch，含 collectionId、capturedAt 和 rows。仅在支持此能力、无任务筛选且时间命中左闭右开范围时附带。每条 raw 保留接口原始对象，外层元数据由共享格式化函数构造。
