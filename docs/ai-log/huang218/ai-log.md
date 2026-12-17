@@ -2,6 +2,7 @@
 
 ## 2026-12-17
 
+- [代理职位共享账号权益与不限查看额度](../../ai_log/huang218/2026-12-17-005-proxy-account-pool.md)
 - [搜索简历滚动失败与重试诊断](../../ai_log/huang218/2026-12-17-004-search-scroll-diagnostics.md)
 - [新版一次导出开放职位，旧版仅导出普通日志](../../ai_log/huang218/2026-12-17-003-open-job-diagnostics.md)
 

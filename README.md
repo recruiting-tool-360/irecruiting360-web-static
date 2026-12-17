@@ -68,6 +68,10 @@ npm run build
 - 招聘站自动化协议：[docs/automation-protocol.md](docs/automation-protocol.md)
 - 构建、签名与发版：[docs/build-and-package.md](docs/build-and-package.md)
 
+### BOSS 代理职位与查看权益
+
+更新 Web 后重新采集。开放代理职位在两个代理标记均为 1、没有权益链接且本批沟通额度有效时按账号池处理，日志原因是 `PROXY_JOB_ACCOUNT_POOL_FALLBACK`。查看上限需要 BOSS 明示「不限」，可在 `accountPrivileges.view` 记录中核对。招聘助手展示新标签和不限上限需要同时更新招聘聚合接口及前端。
+
 ### 桌面运行日志
 
 排查搜索简历重复截图时，导出覆盖任务时段的运行日志，按 `taskId`、`taskChannelId` 筛选。按 `collectionBatchNo` 和 `candidateIndex` 查看同一轮中的同一项，`detailAttempt` 增加表示重开详情。`FIRST_PROBE` 和正式首片可能都在顶部。查看 `screenshot.scroll` 的输入和位移，再看 `screenshot.capture` 最终结果及 `candidate.collection` 是否重试。完整滚动字段需要同步升级 Web 和桌面端。

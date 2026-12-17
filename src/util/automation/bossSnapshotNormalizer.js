@@ -254,8 +254,32 @@ export function normalizeBossJob(rawJob, opts = {}) {
     brandName: asString(rawJob.brandName),
     capturedAt,
   };
+  // 仅保留本次采集的候选对象引用，等同一批账号权益返回再确定归属。
+  if (
+    isOpen &&
+    (rawJob.viewRightsUrl == null || rawJob.viewRightsUrl === "") &&
+    [1, "1"].includes(rawJob.proxyJob) &&
+    [1, "1"].includes(rawJob.proxyType)
+  ) {
+    opts.proxyJobs?.add(job);
+  }
   if (isOpen) opts.onOpenJob?.(job, rawJob, rights.reason);
   return job;
+}
+
+/** 只在写入 Vuex 前处理本批合并后的开放代理职位，保留 BOSS 原始分类。 */
+export function applyBossProxyAccountPool(jobs, proxyJobs, accountPrivileges) {
+  if (accountPrivileges?.quotaConfidence !== "EXACT") return;
+  const { communicationQuotaTotal, communicationQuotaUsed } = accountPrivileges;
+  if (![communicationQuotaTotal, communicationQuotaUsed].every(
+    value => Number.isSafeInteger(value) && value >= 0
+  )) return;
+  for (const job of jobs) {
+    if (proxyJobs.has(job) && job.rightsSource === BOSS_RIGHTS_SOURCE.UNKNOWN) {
+      job.rightsSource = BOSS_RIGHTS_SOURCE.ACCOUNT_POOL;
+      job.proxyAccountPool = true;
+    }
+  }
 }
 
 /** 归一化职位列表分页响应。 */
@@ -325,9 +349,13 @@ export function parseBossDisplayCount(value) {
 
 function normalizeAccountPrivilegeItem(item) {
   const used = parseBossDisplayCount(item?.used);
-  const total = parseBossDisplayCount(item?.limit);
+  // 查看权益的展示文案可能为“已用 4 个（不限）”。0 和字段缺失本身都不代表不限。
+  const unlimited = asNumber(item?.countType) === 1 &&
+    [item?.limit, item?.usedCount].some(text => /不限|无限制/.test(asString(text)));
+  const total = unlimited ? null : parseBossDisplayCount(item?.limit);
   return {
     countType: asNumber(item?.countType),
+    ...(unlimited ? { unlimited: true } : {}),
     name: asString(item?.name),
     used,
     total,

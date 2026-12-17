@@ -2,6 +2,8 @@
 
 最后更新：2026-12-17
 
+- 已实现，待联调 [代理职位与不限查看权益](../../requirements/huang218/065-proxy-account-pool.md)。
+
 - 已补充搜索简历截图滚动诊断，待新版 Windows 客户端复现并核对实际输入和位移。
 - Web 和 Electron 已实现日志与开放职位一次保存，旧版只保存普通日志。待 Windows 升级包和真实 BOSS 多页数据验证。
 

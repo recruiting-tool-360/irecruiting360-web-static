@@ -31,12 +31,13 @@ export function beginJobDiagnostics(
         const entry = captured.get(job);
         if (!entry) return null;
         const position = index + 1;
+        const reason = job.proxyAccountPool ? "PROXY_JOB_ACCOUNT_POOL_FALLBACK" : entry.reason;
         runtimeEvent("collection", "jobs.rights", "RESULT", {
           collectionId, batchNo: position, jobCount: open.length,
-          state: "OPEN", status: job.rightsSource, reason: entry.reason
+          state: "OPEN", status: job.rightsSource, reason
         });
         return {
-          position, raw: entry.raw, reason: entry.reason,
+          position, raw: entry.raw, reason,
           rightsSource: job.rightsSource, rawRightsSource: job.rawRightsSource,
           rightsPagePath: job.rightsPagePath
         };
