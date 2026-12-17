@@ -881,6 +881,7 @@ const siteNetwork = {
    */
   waitForResponse: (opts: {
     siteKey: string
+    query?: Record<string, string>
     urlPattern: string
     timeoutMs?: number
     /** 仅接受 receivedAt > sinceTs 的响应（一般传 tab 打开前的 Date.now()） */

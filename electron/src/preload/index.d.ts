@@ -610,6 +610,8 @@ export interface SiteNetworkBridge {
   /** 等下一条匹配的响应；先扫缓存命中即返回，没命中挂等到 timeoutMs */
   waitForResponse(opts: {
     siteKey: string
+    /** 指定后按完整路径和查询参数值匹配 */
+    query?: Record<string, string>
     urlPattern: string
     timeoutMs?: number
     /** 仅接受 receivedAt > sinceTs 的响应（一般传 tab 打开前 Date.now()） */

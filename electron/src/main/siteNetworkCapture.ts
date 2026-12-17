@@ -66,6 +66,7 @@ interface SiteBucket {
 interface Waiter {
   /** 完整 substring 匹配该值的响应即可命中 */
   urlPattern: string
+  query?: Record<string, string>
   /** 仅匹配 receivedAt > sinceTs 的响应；undefined 则不限 */
   sinceTs?: number
   /** 命中后调用 */
@@ -368,11 +369,22 @@ function pushToBucket(bucket: SiteBucket, resp: CapturedResponse): void {
   while (bucket.cache.length > bucket.cap) bucket.cache.shift()
 }
 
+function matchesResponseUrl(url: string, pattern: string, query?: Record<string, string>): boolean {
+  if (!url.includes(pattern)) return false
+  if (!query) return true
+  try {
+    const { pathname, searchParams } = new URL(url)
+    return pathname === pattern && Object.entries(query).every(([key, value]) => searchParams.get(key) === value)
+  } catch {
+    return false
+  }
+}
+
 function wakeWaiters(bucket: SiteBucket, resp: CapturedResponse): void {
   if (bucket.waiters.length === 0) return
   const remaining: Waiter[] = []
   for (const w of bucket.waiters) {
-    const matchUrl = resp.url.indexOf(w.urlPattern) !== -1
+    const matchUrl = matchesResponseUrl(resp.url, w.urlPattern, w.query)
     const matchSince = w.sinceTs === undefined || resp.receivedAt > w.sinceTs
     if (matchUrl && matchSince) {
       clearTimeout(w.timer)
@@ -405,6 +417,7 @@ function wakeWaiters(bucket: SiteBucket, resp: CapturedResponse): void {
  */
 export async function waitForResponse(opts: {
   siteKey: string
+  query?: Record<string, string>
   urlPattern: string
   timeoutMs?: number
   sinceTs?: number
@@ -425,7 +438,7 @@ export async function waitForResponse(opts: {
   // 1) 先扫缓存（从最新到最旧）
   for (let i = bucket.cache.length - 1; i >= 0; i--) {
     const c = bucket.cache[i]
-    if (c.url.indexOf(urlPattern) === -1) continue
+    if (!matchesResponseUrl(c.url, urlPattern, opts.query)) continue
     if (sinceTs !== undefined && c.receivedAt <= sinceTs) continue
     return { ok: true, data: c }
   }
@@ -454,6 +467,7 @@ export async function waitForResponse(opts: {
     }, timeoutMs)
     const waiter: Waiter = {
       urlPattern,
+      query: opts.query,
       sinceTs,
       timer,
       resolve: (data) => resolve({ ok: true, data }),

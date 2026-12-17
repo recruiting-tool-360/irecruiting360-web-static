@@ -71,6 +71,14 @@ export function sanitizeEvent(input, dev = false) {
           ? typeof v === "string" && /^[\w .:-]{0,256}$/.test(v) : Number.isFinite(v));
         if (pair.every(valid)) row.changes[field] = pair;
       }
+    } else if (group === "collection" && step === "jobs.next_page_occluded" && key === "page") {
+      if (Number.isSafeInteger(value)) row.page = value;
+    } else if (group === "collection" && step === "jobs.next_page_occluded" && typeof value === "string" && key === "blockerClass") {
+      if (/^[\w .:-]{0,120}$/.test(value)) row.blockerClass = value.replace(/\d{6,}/g, "_");
+    } else if (group === "collection" && step === "jobs.next_page_occluded" && typeof value === "string" && key === "blockerText") {
+      // 仅保存遮挡提示中的界面用语，避免写入职位或人员信息。
+      const hints = value.match(/正在加载|加载中|请稍候|请稍等|安全验证|点击按钮进行验证|操作频繁|访问频繁|稍后再试|我知道了|知道了|关闭|取消|确认|确定|立即开通|购买|重试|刷新|loading/gi);
+      row.blockerText = hints ? hints.join(" ").slice(0, 80) : value ? "[已脱敏]" : "";
     } else if (numbers.has(key)) {
       if (Number.isSafeInteger(value)) row[key] = value;
     } else if (codes.has(key)) {
