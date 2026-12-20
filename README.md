@@ -2,6 +2,10 @@
 
 i 快招智能招聘助手的前端与桌面客户端工程。Web SPA 负责招聘搜索、AI 对话与画像、简历任务、反馈结果和客户端唤起；Electron 客户端负责桌面壳层、招聘站点标签、登录态桥接、自动化和客户端更新。
 
+## 职位快照版本
+
+`POST /ai-recruit/client/channel-state` 的完整列表由 i快招后端按渠道账号签发 `jobSnapshotVersion` 和每个职位的 `channelJobSnapshotId`。Web 只提交会话内的 `channelStateVersion` 与原始采集信息。旧客户端传入的两个快照字段会被忽略。先升级所有后端节点，再发布 Web。
+
 ## 技术栈
 
 - Web：Quasar 2、Vue 3、Vuex 4、Vue Router 4、Axios、SSE、Vite、Tailwind CSS。

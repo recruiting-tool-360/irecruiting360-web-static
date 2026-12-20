@@ -146,13 +146,11 @@ async function reportChannelState(store, channelLoginState, fullSnapshot, option
 async function sendChannelState(store, channelLoginState, fullSnapshot, options) {
   const client = store.state.AiRecruitClient;
   const channelStateVersion = nextMonotonicVersion(store);
-  const jobSnapshotVersion = fullSnapshot ? channelStateVersion : null;
   const payload = buildAiRecruitChannelStatePayload({
     session: client,
     channelLoginState,
     snapshot: fullSnapshot ? store.getters.getBossSnapshot : null,
     channelStateVersion,
-    jobSnapshotVersion,
     occurredAt: new Date().toISOString()
   });
   const collectionId = fullSnapshot ? store.getters.getBossSnapshot?.collectionStartedAt : null;
@@ -196,8 +194,7 @@ async function sendChannelState(store, channelLoginState, fullSnapshot, options)
     channelAccountId: data.channelAccountId || client.channelAccountId,
     channelLoginState: data.channelLoginState || channelLoginState,
     channelStateVersion: data.channelStateVersion || channelStateVersion,
-    jobSnapshotVersion:
-      data.jobSnapshotVersion || (fullSnapshot ? jobSnapshotVersion : client.jobSnapshotVersion),
+    jobSnapshotVersion: data.jobSnapshotVersion ?? client.jobSnapshotVersion,
     lastError: null
   });
   return data;

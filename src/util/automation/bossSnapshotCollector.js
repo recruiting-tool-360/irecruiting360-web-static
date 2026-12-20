@@ -16,7 +16,6 @@ import {
   BOSS_RAW_RIGHTS_SOURCE,
   BOSS_RIGHTS_SOURCE,
   BossSnapshotParseError,
-  applyBossProxyAccountPool,
   isBossJobListComplete,
   mergeBossJobs,
   shouldContinueBossJobPagination,
@@ -2609,7 +2608,7 @@ async function collectBossJobs(
   apiTimeoutMs,
   pageReadyTimeoutMs,
   signal,
-  { onPurchasedJob, rightsAccountIds, onOpenJob, proxyJobs } = {}
+  { onPurchasedJob, rightsAccountIds, onOpenJob } = {}
 ) {
   let openTab = null;
   let mergedJobs = [];
@@ -2712,7 +2711,7 @@ async function collectBossJobs(
         normalizeBossJobPageResponse(response, {
           account,
           rightsAccountIds,
-          proxyJobs,
+          openJobsOnly: Boolean(openTab),
           onOpenJob,
           capturedAt: Date.now(),
         }),
@@ -3291,7 +3290,6 @@ async function runBossSnapshotCollection(store, opts) {
     const accountDeferred = accountStage.error?.code === "ACCOUNT_CENTER_STILL_OCCLUDED";
     const pendingWrites = [];
     const rightsAccountIds = new Set();
-    const proxyJobs = new WeakSet();
     const writeSnapshot = (mutation, value) => {
       if (accountDeferred) pendingWrites.push([mutation, value]);
       else commitIfActive(ctx, mutation, value);
@@ -3337,7 +3335,6 @@ async function runBossSnapshotCollection(store, opts) {
           ctx.signal,
           {
             onOpenJob: diagnostics.capture,
-            proxyJobs,
             rightsAccountIds: accountDeferred ? rightsAccountIds : null,
             onPurchasedJob: async (job, { page }) => {
               console.info(
@@ -3457,9 +3454,6 @@ async function runBossSnapshotCollection(store, opts) {
       );
     }
     throwIfAborted(ctx.signal);
-    if (jobsStage.ok && jobsStage.value.complete && accountPrivilegesStage.ok) {
-      applyBossProxyAccountPool(jobsStage.value.jobs, proxyJobs, accountPrivilegesStage.value);
-    }
     if (jobsStage.ok) {
       const rightsJobs = findBossRightsJobTargets(jobsStage.value.jobs);
       console.info(

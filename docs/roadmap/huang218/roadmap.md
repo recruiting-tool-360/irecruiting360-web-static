@@ -1,8 +1,10 @@
 # irecruiting360-web-static：路线图
 
-最后更新：2026-12-17
+最后更新：2026-12-18
 
-- 已实现，待联调 [代理职位与不限查看权益](../../requirements/huang218/065-proxy-account-pool.md)。
+- 已实现服务端签发职位快照版本，待 QA2 跨设备及新旧客户端联调。
+
+- [开放职位默认账号池](../../requirements/huang218/066-boss-default-account-pool.md) 已实现，待真机核对购买职位、账号额度和旧布局。保留 065 的不限查看权益展示。
 
 - 已补充搜索简历截图滚动诊断，待新版 Windows 客户端复现并核对实际输入和位移。
 - Web 和 Electron 已实现日志与开放职位一次保存，旧版只保存普通日志。待 Windows 升级包和真实 BOSS 多页数据验证。

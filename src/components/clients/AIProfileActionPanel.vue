@@ -12,7 +12,7 @@
     - 用原生 select / input 而非 Quasar 组件，避免 Quasar 默认重样式破坏视觉
 
   数据过滤：
-    - BossData.jobList 里只展示 jobStatus 为 0 或 2 的开放职位，3=已关闭 直接过滤
+    - BossData.jobList 里优先按快照标准状态展示开放职位，旧列表兼容 0/2
 -->
 <template>
   <div class="ai-panel">

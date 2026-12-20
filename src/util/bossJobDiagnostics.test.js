@@ -44,7 +44,7 @@ test("导出只含最终开放职位原始行，日志经过两次过滤后可�
     assert.equal(JSON.stringify(jobs).includes("private"), false);
     assert.deepEqual(logs, ["H5_URL_MISSING", "VIEW_RIGHTS_URL_MISSING"].map((reason, i) => ({
       group: "collection", step: "jobs.rights", phase: "RESULT", collectionId: "123",
-      batchNo: i + 1, jobCount: 2, state: "OPEN", status: "UNKNOWN", reason
+      batchNo: i + 1, jobCount: 2, state: "OPEN", status: "ACCOUNT_POOL", reason
     })));
   } finally {
     delete globalThis.window;
@@ -125,4 +125,22 @@ test("旧版客户端只记录普通权益事件，不保留可导出的原始�
     delete globalThis.window;
     clearJobDiagnostics();
   }
+});
+
+test("开放中原始状态与桌面导出校验冲突时保留普通日志，不附加残缺批次", t => {
+  const events = [];
+  const previous = globalThis.window;
+  globalThis.window = { __IKUAIZHAO_NATIVE__: { runtimeLog: { record: e => events.push(e) } } };
+  t.after(() => {
+    globalThis.window = previous;
+    clearJobDiagnostics();
+  });
+  const batch = beginJobDiagnostics(123, true);
+  const data = [{ encryptId: "a", jobStatus: 0 }, { encryptId: "b", jobStatus: 3 }];
+  const { jobs } = normalizeBossJobPageResponse({ zpData: { data } }, {
+    openJobsOnly: true, onOpenJob: batch.capture
+  });
+  batch.finish(jobs, true);
+  assert.equal(jobDiagnosticInfo.value, null);
+  assert.deepEqual(events.map(event => event.status), ["ACCOUNT_POOL", "ACCOUNT_POOL"]);
 });

@@ -31,7 +31,7 @@ export function beginJobDiagnostics(
         const entry = captured.get(job);
         if (!entry) return null;
         const position = index + 1;
-        const reason = job.proxyAccountPool ? "PROXY_JOB_ACCOUNT_POOL_FALLBACK" : entry.reason;
+        const { reason } = entry;
         runtimeEvent("collection", "jobs.rights", "RESULT", {
           collectionId, batchNo: position, jobCount: open.length,
           state: "OPEN", status: job.rightsSource, reason
@@ -43,6 +43,8 @@ export function beginJobDiagnostics(
         };
       });
       if (!supportsJobBatch || !complete || !result.length || result.includes(null)) return;
+      // 桌面端 jobExportLines 只允许原始状态 0/2。整批不兼容时仍可导出普通日志。
+      if (result.some(row => ![0, 2, "0", "2"].includes(row.raw?.jobStatus))) return;
       rows = result;
       jobDiagnosticInfo.value = {
         collectionId: String(collectionId), capturedAt: Date.now(), jobCount: rows.length

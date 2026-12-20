@@ -1,5 +1,11 @@
 # AI 编码摘要索引
 
+## 2026-12-18
+
+- [服务端签发职位快照版本](../../ai_log/huang218/2026-12-18-002-server-job-snapshot.md)，本地验证通过，待联调。
+
+- [开放中列表状态与默认账号池](../../ai_log/huang218/2026-12-18-001-boss-default-account-pool.md)
+
 ## 2026-12-17
 
 - [代理职位共享账号权益与不限查看额度](../../ai_log/huang218/2026-12-17-005-proxy-account-pool.md)

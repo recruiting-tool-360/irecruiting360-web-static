@@ -65,7 +65,7 @@ function quotaPayload(privilege) {
   };
 }
 
-function buildJobPayload(job, purchased, jobSnapshotVersion) {
+function buildJobPayload(job, purchased) {
   const externalJobId = text(job?.externalJobId || job?.encryptJobId);
   const normalizedJobStatus = text(job?.normalizedJobStatus || "UNKNOWN");
   if (!externalJobId || normalizedJobStatus !== BOSS_JOB_STATUS.OPEN) return null;
@@ -77,7 +77,6 @@ function buildJobPayload(job, purchased, jobSnapshotVersion) {
   );
   const view = jobPrivilege(purchased, "viewPrivilege", "查看", "view");
   return {
-    channelJobSnapshotId: `${externalJobId}:${jobSnapshotVersion}`,
     externalJobId,
     jobName: text(job?.jobName || job?.positionName),
     normalizedJobStatus,
@@ -90,7 +89,6 @@ function buildJobPayload(job, purchased, jobSnapshotVersion) {
       boss: {
         rawJobStatus: job?.jobStatus ?? null,
         rawRightsSource: text(job?.rawRightsSource || "UNKNOWN"),
-        ...(job?.proxyAccountPool ? { proxyAccountPool: true } : {}),
         viewQuota: quotaPayload(view),
         jobPriceTypeDescList: Array.isArray(purchased?.jobPriceTypeDescList)
           ? purchased.jobPriceTypeDescList
@@ -110,7 +108,6 @@ export function buildAiRecruitChannelStatePayload(options = {}) {
     channelLoginState,
     snapshot,
     channelStateVersion,
-    jobSnapshotVersion,
     occurredAt = new Date().toISOString()
   } = options;
 
@@ -144,15 +141,13 @@ export function buildAiRecruitChannelStatePayload(options = {}) {
         job,
         job?.rightsSource === BOSS_RIGHTS_SOURCE.PURCHASED
           ? purchased.get(text(job?.jobName || job?.positionName))
-          : undefined,
-        jobSnapshotVersion
+          : undefined
       )
     )
     .filter(Boolean);
 
   payload.externalUserId = text(account.externalUserId);
   payload.externalCompanyId = text(account.externalCompanyId);
-  payload.jobSnapshotVersion = numberOrNull(jobSnapshotVersion);
   payload.adapterVersion = adapter.adapterVersion;
   payload.extSchemaVersion = adapter.extSchemaVersion;
   payload.snapshot = {

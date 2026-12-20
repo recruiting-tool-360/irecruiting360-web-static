@@ -100,6 +100,9 @@ test("builds a full BOSS snapshot without raw sensitive URLs", () => {
     }
   });
 
+  assert.equal(payload.channelStateVersion, 100);
+  assert.equal("jobSnapshotVersion" in payload, false);
+  assert.equal("channelJobSnapshotId" in payload.snapshot.jobs[0], false);
   assert.equal(payload.clientSessionId, "session-1");
   assert.equal(payload.channelLoginState, "LOGGED_IN");
   assert.equal(payload.snapshot.account.communicationQuotaTotal, 10);
@@ -184,6 +187,15 @@ test("channel-state only sends open jobs", () => {
   );
   assert.equal(JSON.stringify(payload).includes("closed-job"), false);
   assert.equal(JSON.stringify(payload).includes("unknown-job"), false);
+});
+
+test("empty full snapshot leaves version allocation to server", () => {
+  const payload = buildAiRecruitChannelStatePayload({
+    session, channelLoginState: "LOGGED_IN", channelStateVersion: 104,
+    snapshot: { account: {}, jobs: [] }
+  });
+  assert.deepEqual(payload.snapshot.jobs, []);
+  assert.equal("jobSnapshotVersion" in payload, false);
 });
 
 test("logout event does not carry an old snapshot", () => {
