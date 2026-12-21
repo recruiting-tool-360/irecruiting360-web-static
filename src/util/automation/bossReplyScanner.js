@@ -1,3 +1,4 @@
+import { replyScrollMetrics } from "./resumeScrollDiagnostics.js";
 import { captureRuntimeTask, runtimeEvent } from "../runtimeLog.js";
 import {
   BOSS_REPLY_ATTACHMENT_BUTTON_SELECTOR,
@@ -23,23 +24,23 @@ import {
   resolveOnlineResumeScrollProgress,
   stableReplyHash,
   validateBossGeekInfo,
-} from "src/util/aiRecruitReplyTask";
+} from "../aiRecruitReplyTask.js";
 import {
   BOSS_ENTITLEMENT_REQUIRED,
   closeBossEntitlementDialog,
   detectBossEntitlementDialog,
-} from "src/util/automation/bossEntitlementDialog";
+} from "./bossEntitlementDialog.js";
 import {
   BOSS_NAVIGATION_TARGET,
   ensureBossMainTab,
   navigateBossMenuTarget,
-} from "src/util/automation/bossMenuNavigation";
-import { waitReplyOperationInterval } from "src/util/automation/bossReplyHumanize";
+} from "./bossMenuNavigation.js";
+import { waitReplyOperationInterval } from "./bossReplyHumanize.js";
 import {
   maskLogIdentifier,
   sanitizeLogUrl,
   summarizeErrorForLog,
-} from "src/util/logRedaction";
+} from "../logRedaction.js";
 
 const REPLY_LOG_PREFIX = "[任务流程] [AI寻聘回复任务]";
 const TARGET_ATTRIBUTE = "data-ai-recruit-reply-target";
@@ -2410,7 +2411,7 @@ async function waitForOnlineResumeScrollProgress(
 async function scrollOnlineResumeOnce(
   tabId,
   state,
-  { random = Math.random, beforeOperation = null } = {}
+  { random = Math.random, beforeOperation = null, context } = {}
 ) {
   const rect = state?.rect || {};
   const width = Math.max(1, Number(rect.width) || 0);
@@ -2429,10 +2430,38 @@ async function scrollOnlineResumeOnce(
     await beforeOperation();
   }
   const before = await readOnlineResumeScrollState(tabId);
+  let startedAt;
+  let inputMode;
+  function record(phase, fields = {}) {
+    runtimeEvent("reply", "candidate.online_resume.scroll", phase, {
+      ...context, inputMode, requestedDeltaY: deltaY, ...fields,
+    });
+  }
+  function start(mode) {
+    inputMode = mode;
+    startedAt = Date.now();
+    record("START");
+  }
+  function failed(errorCode) {
+    record("FAILED", { errorCode, durationMs: Date.now() - startedAt });
+  }
+  async function verify(inputEventCount) {
+    const { after, progress } = await waitForOnlineResumeScrollProgress(
+      tabId, before, { beforeOperation }
+    );
+    record(progress.scrolled ? "SUCCESS" : "TIMEOUT", {
+      ...replyScrollMetrics(before, after, progress),
+      inputEventCount, durationMs: Date.now() - startedAt,
+      errorCode: before?.errorCode || after?.errorCode,
+    });
+    return progress;
+  }
+
   let nativeError = "";
   let cdpError = "";
 
   if (automation?.mouseWheel) {
+    start("native-wheel");
     try {
       const wheel = await automation.mouseWheel({
         tabId,
@@ -2442,12 +2471,9 @@ async function scrollOnlineResumeOnce(
       });
       if (!wheel?.ok) {
         nativeError = wheel?.error?.code || "NATIVE_MOUSE_WHEEL_FAILED";
+        failed(nativeError);
       } else {
-        const { progress } = await waitForOnlineResumeScrollProgress(
-          tabId,
-          before,
-          { beforeOperation }
-        );
+        const progress = await verify(wheel.data?.eventCount);
         if (progress.scrolled) {
           return {
             scrolled: true,
@@ -2461,12 +2487,14 @@ async function scrollOnlineResumeOnce(
         nativeError = "NATIVE_MOUSE_WHEEL_NO_PROGRESS";
       }
     } catch (error) {
+      failed(error?.code || "SCROLL_INPUT_FAILED");
       if (isFatalReplyTaskErrorCode(error?.code)) throw error;
       nativeError = String(error?.code || "NATIVE_MOUSE_WHEEL_FAILED");
     }
   }
 
   if (automation?.sendCdp) {
+    start("cdp-wheel");
     try {
       if (typeof beforeOperation === "function") {
         await beforeOperation();
@@ -2510,11 +2538,7 @@ async function scrollOnlineResumeOnce(
           await sleep(ONLINE_RESUME_CDP_WHEEL_STEP_INTERVAL_MS);
         }
       }
-      const { progress } = await waitForOnlineResumeScrollProgress(
-        tabId,
-        before,
-        { beforeOperation }
-      );
+      const progress = await verify(eventCount);
       if (progress.scrolled) {
         return {
           scrolled: true,
@@ -2529,11 +2553,13 @@ async function scrollOnlineResumeOnce(
       }
       cdpError = "CDP_MOUSE_WHEEL_NO_PROGRESS";
     } catch (error) {
+      failed(error?.code || "SCROLL_INPUT_FAILED");
       if (isFatalReplyTaskErrorCode(error?.code)) throw error;
       cdpError = String(error?.code || "CDP_MOUSE_WHEEL_FAILED");
     }
   }
 
+  start("dom-fallback");
   try {
     if (typeof beforeOperation === "function") {
       await beforeOperation();
@@ -2542,11 +2568,7 @@ async function scrollOnlineResumeOnce(
       tabId,
       buildScrollOnlineResumeScript(deltaY)
     );
-    const { progress } = await waitForOnlineResumeScrollProgress(
-      tabId,
-      before,
-      { beforeOperation }
-    );
+    const progress = await verify();
     return {
       ...fallback,
       scrolled: progress.scrolled,
@@ -2558,6 +2580,7 @@ async function scrollOnlineResumeOnce(
       reason: progress.scrolled ? "" : fallback?.reason || "NO_VERIFIED_SCROLL",
     };
   } catch (error) {
+    failed(error?.code || "SCROLL_INPUT_FAILED");
     if (isFatalReplyTaskErrorCode(error?.code)) throw error;
     return {
       scrolled: false,
@@ -2710,6 +2733,12 @@ export async function viewBossOnlineResume({
 
     const dwellMs = randomOnlineResumeDwellMs(random);
     const scrollCount = 3 + Math.floor(sampleRandomUnit(random) * 4);
+    const scrollContext = {
+      taskId: logContext.taskId, taskChannelId: logContext.taskChannelId,
+      taskLeaseEpoch: logContext.taskLeaseEpoch, candidateIndex: logContext.candidateIndex,
+      dwellMs, scrollCount,
+    };
+    runtimeEvent("reply", "candidate.online_resume.scroll", "PLAN", scrollContext);
     const startedAt = Date.now();
     let scrollResult = null;
     let didScroll = false;
@@ -2737,6 +2766,7 @@ export async function viewBossOnlineResume({
       }
       dialogSeen = true;
       scrollResult = await scrollOnlineResumeOnce(tabId, state, {
+        context: { ...scrollContext, scrollIndex: index + 1 },
         random,
         beforeOperation,
       });

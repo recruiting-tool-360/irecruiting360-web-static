@@ -1260,6 +1260,31 @@ export async function captureBossResumeLongScreenshot(
     }
     return result.result;
   };
+  let scrollIndex = 0;
+  async function recordInput(input, dispatch) {
+    const context = {
+      ...captureContext(), scrollIndex: ++scrollIndex,
+      actionType: input.startY != null ? "DRAG" : "WHEEL",
+      fromScrollTop: input.fromScrollTop, targetScrollTop: input.toScrollTop,
+      requestedDeltaY: input.deltaY,
+    };
+    const startedAt = Date.now();
+    runtimeEvent("search", "screenshot.scroll", "START", context);
+    try {
+      const result = await dispatch();
+      runtimeEvent("search", "screenshot.scroll", "DISPATCHED", {
+        ...context, inputMode: result.inputMode, inputEventCount: result.eventCount,
+        durationMs: Date.now() - startedAt
+      });
+      return result;
+    } catch (error) {
+      runtimeEvent("search", "screenshot.scroll", "FAILED", {
+        ...context, errorCode: error?.code, reason: "INPUT_FAILED",
+        durationMs: Date.now() - startedAt
+      });
+      throw error;
+    }
+  }
   const dispatchWheel = async ({ x, y, deltaY, reason }) => {
     checkStopped();
     let nativeError = null;
@@ -1291,6 +1316,10 @@ export async function captureBossResumeLongScreenshot(
         };
       } catch (error) {
         nativeError = error;
+        runtimeEvent("search", "screenshot.scroll", "FAILED", {
+          ...captureContext(), scrollIndex, actionType: "WHEEL", inputMode: "native",
+          requestedDeltaY: deltaY, errorCode: error?.code, reason: "NATIVE_WHEEL_FAILED"
+        });
         console.warn(
           "[任务流程] [BOSS简历长图] 原生滚轮发送失败，改用分步 CDP",
           {
@@ -1415,7 +1444,9 @@ export async function captureBossResumeLongScreenshot(
           }
         );
       } else {
-        const dispatch = await dispatchWheel(result.result.scrollInput);
+        const dispatch = await recordInput(result.result.scrollInput,
+          () => dispatchWheel(result.result.scrollInput));
+        result.result.scrollIndex = scrollIndex;
         result.result.inputDispatchMode = dispatch.inputMode;
         result.result.inputEventCount = dispatch.eventCount;
         console.log("[任务流程] [BOSS简历长图] 简历滚动输入已发送", {
@@ -1429,9 +1460,9 @@ export async function captureBossResumeLongScreenshot(
       }
     }
     if (result.result?.scrollbarInput) {
-      const dispatch = await dispatchScrollbarDrag(automation, tabId, checkStopped,
-        result.result.scrollbarInput
-      );
+      const dispatch = await recordInput(result.result.scrollbarInput,
+        () => dispatchScrollbarDrag(automation, tabId, checkStopped, result.result.scrollbarInput));
+      result.result.scrollIndex = scrollIndex;
       result.result.inputDispatchMode = dispatch.inputMode;
       result.result.inputEventCount = dispatch.eventCount;
       console.log("[任务流程] [BOSS简历长图] 简历滚动条输入已发送", {
@@ -1890,7 +1921,7 @@ export async function captureBossResumeLongScreenshot(
       if (progress.accepted || waitedMs >= SCROLL_SETTLE_TIMEOUT_MS) {
         runtimeEvent("search", "screenshot.scroll", progress.accepted ? "SUCCESS" : "TIMEOUT", {
           ...captureContext(), ...scrollMetrics(latest),
-          actionType, inputMode, inputEventCount: input.inputEventCount,
+          actionType, inputMode, scrollIndex: input.scrollIndex, inputEventCount: input.inputEventCount,
           frameDepth: target?.frameDepth, insideScroller: target?.insideScroller,
           requestedOffset, fromScrollTop, targetScrollTop, actualDelta: progress.delta,
           minimumProgress, waitedMs, progressed: progress.progressed,

@@ -1,6 +1,14 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-18
+最后更新：2026-12-21
+
+## 简历滚动事件
+
+搜索 screenshot.scroll 按截图尝试递增 scrollIndex，记录 START 和 DISPATCHED，沿用已有的位移确认和校验结果。回复 candidate.online_resume.scroll 的 PLAN 保存 dwellMs 和 scrollCount，每轮从 1 编号，按 inputMode 记录 START、SUCCESS、TIMEOUT 或 FAILED。durationMs 单位为毫秒，requestedDeltaY 和 actualDelta 单位为像素。回复取本轮首个变化容器的位移，changedCount 为变化容器数。无可比较采样时省略位移。候选人序号从 0 开始。
+
+## 职位响应导出
+
+jobBatch 新增可选 pages、complete，rows 可在有响应时为空。每页追加 jobs.response，包含 collectionId、请求页 page、type、原始 JSON 正文 bodyJson、原始数组长度 rawCount、解析数 normalizedCount、整批开放明细数 jobCount 和列表完整标记 complete。缺失或非数组时 rawCount 为 null，空数组为 0。解析未完成时 normalizedCount 为 null。channel.state 的 REQUEST 记录实际构造的上报条数，RESPONSE 记录服务端返回条数。
 
 ## 渠道职位快照协议
 

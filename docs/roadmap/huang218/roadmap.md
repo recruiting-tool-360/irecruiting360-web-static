@@ -1,6 +1,12 @@
 # irecruiting360-web-static：路线图
 
-最后更新：2026-12-18
+最后更新：2026-12-21
+
+- [招聘授权约束自动采集](../../requirements/huang218/071-boss-collection-auth.md) 已完成本地验证，待 QA2 联调。
+
+- [搜索和回复简历滚动日志](../../requirements/huang218/069-resume-scroll-log.md) 已接入，待 QA2 新版客户端验证。
+
+- [职位列表原始响应导出](../../requirements/huang218/068-job-list-response-export.md) 已实现，待新版客户端在 QA2 验证。
 
 - 已实现服务端签发职位快照版本，待 QA2 跨设备及新旧客户端联调。
 

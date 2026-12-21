@@ -1,3 +1,4 @@
+import { createBossCollectionAuthorization } from "./bossCollectionAuthorization.js";
 import { clearJobDiagnostics } from "./bossJobDiagnostics.js";
 import { bossReadinessRetryDelay, waitForBossCollectionPage } from "./automation/bossAutoCollectionReady.js";
 import { runtimeEvent } from "./runtimeLog.js";
@@ -158,6 +159,11 @@ async function sendChannelState(store, channelLoginState, fullSnapshot, options)
     Number(store.state.AiRecruitClient.sessionEpoch) === payload.sessionEpoch;
   let data;
   try {
+    if (Array.isArray(payload.snapshot?.jobs)) {
+      runtimeEvent("collection", "channel.state", "REQUEST", {
+        collectionId, jobCount: payload.snapshot.jobs.length
+      });
+    }
     const response = await reportAiRecruitChannelState(payload);
     data = assertAiRecruitApiSuccess(response, {
       fallbackCode: "CHANNEL_STATE_SYNC_FAILED",
@@ -223,7 +229,7 @@ function reportCurrentSnapshot(store, reporter) {
  * 监听 BOSS 登录态和本地快照。退出登录时立即上报退出态；登录成功时等当前
  * 登录周期完成采集，并在账号、完整职位和账号权益齐备后上报全量 channel-state。
  */
-export function startAiRecruitChannelSync(store) {
+export function startAiRecruitChannelSync(store, startup = Promise.resolve()) {
   let stopped = false;
   let taskQueue = Promise.resolve();
   const reporter = createSnapshotReporter();
@@ -267,6 +273,52 @@ export function startAiRecruitChannelSync(store) {
     return taskQueue;
   };
 
+  let startupComplete = false;
+  const eligible = () => startupComplete && !stopped && hasSession(store) &&
+    !store.getters.getIhrAuthModalVisible;
+  const authorization = createBossCollectionAuthorization({
+    eligible,
+    readStatus: () => window.api?.ihrBridge?.getAccessTokenStatus?.(),
+    onChange(valid) {
+      if (stopped) return;
+      runtimeEvent("collection", "collection.authorization", valid ? "READY" : "BLOCKED");
+      if (valid) {
+        if (isBossLoggedIn(store)) syncLogin(true);
+        return;
+      }
+      readinessCycle.abort();
+      readinessCycle = new AbortController();
+      clearTimeout(readinessRetry);
+      autoCollectionAttempted = false;
+      pendingSnapshotReport = false;
+      snapshotContextReady = false;
+      loginCycleStartedAt = Date.now();
+      reporter.reset();
+      clearJobDiagnostics();
+    }
+  });
+
+  const canCollect = cycle => !cycle.signal.aborted && authorization.ready() &&
+    isBossEnabled(store) && isBossLoggedIn(store);
+
+  // 两个自动入口共用同一取消周期，授权失效后即使旧采集迟到也不再应用。
+  const collect = async (cycle, reason) => {
+    if (!canCollect(cycle) || !(await authorization.verify()) || !canCollect(cycle)) return null;
+    const collectionDate = currentBusinessDate();
+    autoCollectionAttempted = true;
+    clearTimeout(readinessRetry);
+    const result = await ensureBossSnapshot(store, {
+      force: true, loginCycleSignal: cycle.signal, reason
+    });
+    if (!canCollect(cycle)) return null;
+    snapshotContextReady = result?.status === "SUCCESS" && Boolean(result?.snapshot);
+    if (snapshotContextReady && collectionDate === currentBusinessDate()) {
+      observedBusinessDate = collectionDate;
+      pendingBusinessDayRefresh = "";
+    }
+    return result;
+  };
+
   const syncLogin = (login) => {
     if (stopped) return;
     const loginChanged = lastObservedLogin !== login;
@@ -291,7 +343,6 @@ export function startAiRecruitChannelSync(store) {
     const forceCollection =
       AUTO_BOSS_COLLECTION_ENABLED && loginCycleNeedsCollection;
 
-
     enqueue(async () => {
       if (stopped) return;
       const currentLogin = lastObservedLogin;
@@ -305,7 +356,7 @@ export function startAiRecruitChannelSync(store) {
           return;
         }
       }
-      if (!currentLogin || stopped) {
+      if (!currentLogin || stopped || !canCollect(cycle)) {
         if (!pendingSnapshotReport) clearReportRetry();
         return;
       }
@@ -316,6 +367,7 @@ export function startAiRecruitChannelSync(store) {
       }
       let result = null;
       if (forceCollection && !autoCollectionAttempted && !cycle.signal.aborted && isBossEnabled(store)) {
+        if (!(await authorization.verify()) || !canCollect(cycle)) return;
         const started = Date.now();
         let previous;
         const state = await waitForBossCollectionPage(cycle.signal, (sample) => {
@@ -334,7 +386,7 @@ export function startAiRecruitChannelSync(store) {
         runtimeEvent("collection", "collection.auto_ready", state === "READY" ? "SUCCESS" : "SKIP", {
           reason: state, durationMs: Date.now() - started
         });
-        if (cycle.signal.aborted || stopped || !isBossEnabled(store) || !isBossLoggedIn(store)) return;
+        if (!canCollect(cycle)) return;
         if (state !== "READY") {
           const delayMs = bossReadinessRetryDelay(state);
           if (delayMs !== null) {
@@ -345,19 +397,8 @@ export function startAiRecruitChannelSync(store) {
           }
           return;
         }
-        autoCollectionAttempted = true;
-        clearTimeout(readinessRetry);
-        const reason = "boss_login_auto";
-        console.info(
-          `${BOSS_COLLECTION_LOG_PREFIX} auto trigger reason=${reason} session=${hasSession(store)}`
-        );
-        result = await ensureBossSnapshot(store, {
-          force: true,
-          loginCycleSignal: cycle.signal,
-          reason
-        });
-        snapshotContextReady =
-          result?.status === "SUCCESS" && Boolean(result?.snapshot);
+        result = await collect(cycle, "boss_login_auto");
+        if (!result || !canCollect(cycle)) return;
       }
       if (stopped) return;
       if (
@@ -383,6 +424,7 @@ export function startAiRecruitChannelSync(store) {
   };
 
   const syncSnapshot = () => {
+    if (!authorization.ready()) return;
     const bossData = store.state.BossData || {};
     if (
       !snapshotContextReady &&
@@ -405,7 +447,7 @@ export function startAiRecruitChannelSync(store) {
     }
     if (!canReportFullSnapshot(store)) return;
     enqueue(async () => {
-      if (stopped || !snapshotContextReady || store.state.BossData?.collecting) return;
+      if (!authorization.ready() || !snapshotContextReady || store.state.BossData?.collecting) return;
       try {
         await reportCurrentSnapshot(store, reporter);
         pendingSnapshotReport = false;
@@ -429,6 +471,8 @@ export function startAiRecruitChannelSync(store) {
     if (
       stopped ||
       !pendingBusinessDayRefresh ||
+      !authorization.ready() ||
+      !autoCollectionAttempted ||
       businessDayRefreshInFlight ||
       Date.now() - businessDayRefreshAttemptedAt < BUSINESS_DAY_REFRESH_RETRY_MS
     ) {
@@ -447,13 +491,14 @@ export function startAiRecruitChannelSync(store) {
       return;
     }
 
+    const cycle = readinessCycle;
     const refreshDate = pendingBusinessDayRefresh;
     businessDayRefreshAttemptedAt = Date.now();
     businessDayRefreshInFlight = true;
     enqueue(async () => {
       try {
         if (
-          stopped ||
+          !canCollect(cycle) || pendingBusinessDayRefresh !== refreshDate ||
           !shouldRunBossBusinessDayRefresh({
             dueBusinessDate: pendingBusinessDayRefresh,
             currentBusinessDate: currentBusinessDate(),
@@ -469,14 +514,8 @@ export function startAiRecruitChannelSync(store) {
         console.info(
           `${BOSS_COLLECTION_LOG_PREFIX} business-day refresh trigger date=${refreshDate}`
         );
-        const result = await ensureBossSnapshot(store, { force: true, reason });
-        snapshotContextReady =
-          result?.status === "SUCCESS" && Boolean(result?.snapshot);
-        if (!snapshotContextReady || !canReportFullSnapshot(store)) {
-          return;
-        }
-        autoCollectionAttempted = true;
-        pendingBusinessDayRefresh = "";
+        const result = await collect(cycle, reason);
+        if (!result || !canCollect(cycle) || !snapshotContextReady || !canReportFullSnapshot(store)) return;
         try {
           await reportCurrentSnapshot(store, reporter);
           pendingSnapshotReport = false;
@@ -570,6 +609,28 @@ export function startAiRecruitChannelSync(store) {
     });
   };
 
+  // 响应授权失败、弹窗和会话关闭，不能等到下一次心跳才停止页面操作。
+  const stopAuthWatch = store.watch(
+    () => hasSession(store) && !store.getters.getIhrAuthModalVisible,
+    available => {
+      if (!available) authorization.invalidate();
+      else if (startupComplete) void authorization.verify();
+    },
+    { flush: "sync" }
+  );
+  // 复用心跳时机发现同一客户端会话内的令牌更新，无需轮询招聘接口。
+  const stopHeartbeatWatch = store.watch(
+    () => store.state.AiRecruitClient?.lastHeartbeatAt,
+    () => { if (eligible()) void authorization.verify(); }
+  );
+  void startup.then(() => {
+    if (stopped) return;
+    startupComplete = true;
+    void authorization.verify();
+  }, () => {
+    if (!stopped) runtimeEvent("collection", "collection.authorization", "FAILED");
+  });
+
   const stopLoginWatch = store.watch(
     () => isBossLoggedIn(store),
     (login) => syncLogin(login),
@@ -587,7 +648,7 @@ export function startAiRecruitChannelSync(store) {
     () => JSON.stringify([store.state.AiRecruitClient?.clientSessionId, store.state.AiRecruitClient?.sessionEpoch]),
     () => {
       clearJobDiagnostics();
-      if (hasSession(store)) syncLogin(isBossLoggedIn(store));
+      if (hasSession(store) && (!isBossLoggedIn(store) || authorization.ready())) syncLogin(isBossLoggedIn(store));
     }
   );
   businessDayRefreshTimer = setInterval(
@@ -597,6 +658,9 @@ export function startAiRecruitChannelSync(store) {
 
   return () => {
     stopped = true;
+    stopAuthWatch();
+    stopHeartbeatWatch();
+    authorization.stop();
     clearJobDiagnostics();
     readinessCycle.abort();
     clearTimeout(readinessRetry);

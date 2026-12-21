@@ -1,9 +1,6 @@
 <template>
   <section v-if="bridge" class="log-export">
     <h4><q-icon name="description" size="16px" />本地运行日志</h4>
-    <p v-if="includedBatch" class="export-warning">
-      本次导出包含最近采集的 {{ includedBatch.jobCount }} 个开放职位的全部未脱敏字段和完整权益链接，仅向授权人员分享。
-    </p>
     <form class="log-range" @submit.prevent="download">
       <div v-for="field in fields" :key="field.key" class="time-field">
         <span>{{ field.label }}</span>
@@ -40,7 +37,7 @@
 </template>
 <script setup>
 import { ref, computed, reactive, watch } from "vue";
-import { getExportBatch, getOpenJobRows, jobDiagnosticInfo } from "src/util/bossJobDiagnostics.js";
+import { getExportBatch, getJobExportData, jobDiagnosticInfo } from "src/util/bossJobDiagnostics.js";
 import zhCN from "quasar/lang/zh-CN";
 
 const bridge = window.__IKUAIZHAO_NATIVE__?.runtimeLog;
@@ -85,12 +82,12 @@ async function download() {
     const filter = { ...exportFilter.value };
     const batch = includedBatch.value;
     if (batch) {
-      filter.jobBatch = { ...batch, rows: getOpenJobRows(batch) };
+      filter.jobBatch = getJobExportData(batch);
     }
     const count = await bridge.export(filter);
     if (count === null) return;
     feedback.value = batch
-      ? `已导出 ${count} 条记录，含 ${batch.jobCount} 个开放职位`
+      ? `已导出 ${count} 条记录，含 ${batch.pageCount} 页职位响应、${batch.jobCount} 个开放职位`
       : count ? `已导出 ${count} 条运行日志` : "该范围内没有运行日志";
   } catch (error) {
     failed.value = true;
