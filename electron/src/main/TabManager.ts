@@ -186,22 +186,6 @@ class TabManager {
   /** 页面/WC 失效监听，供自动化 runner 中止仍持有旧 Page 的任务。 */
   private tabInvalidatedListeners = new Set<(event: TabInvalidatedEvent) => void>()
 
-  /**
-   * ★ 后台视图聚焦守卫（修复"后台监视 tab reload 时整个客户端窗口被弹到最前抢焦点"）。
-   *
-   * 现象：BOSS 常驻登录监视是 active 之外的 background WebContentsView，每 3 分钟 reload 一次职位管理页。
-   *   reload 后 BOSS 页面里的 autofocus 输入框 / 页面 `focus()` 会让这个后台子视图获得焦点，
-   *   在 macOS 上**激活整个 app** → 客户端窗口跳到最前，打断用户在其它程序里的操作；
-   *   随后 mainWindow 'focus' 又触发 LeftMenu 刷新职位（日志里的 ihrBridge 拉职位即此）。
-   *
-   * 对策：我们**主动**触发后台 tab 加载（spawnSiteTab hidden / reloadBossMonitor）前，
-   *   记一个守卫窗口 + 加载前 app 是否本就在前台。若加载前 app 在后台、而守卫窗口内窗口被
-   *   "顶"到前台（只可能是这个后台加载导致），则立即 blur
-   *   把焦点还回用户原来的程序。加载前 app 本就在前台（用户正在用）→ 不动，保证正常交互。
-   */
-  private backgroundLoadGuardUntil = 0
-  private backgroundLoadAppWasActive = false
-
   /** BOSS 登录态监视的默认页（职位管理 shell 页） */
   private static readonly BOSS_MONITOR_URL = 'https://www.zhipin.com/web/chat/job/list'
 
@@ -441,8 +425,6 @@ class TabManager {
       this.order.push(id)
     }
 
-    // 隐藏 tab 加载：开启聚焦守卫（reload 后页面可能 autofocus 把隐藏视图 + 整个 app 顶到前台）
-    if (isHidden) this.markBackgroundLoadStart()
     const tabWc = this.getUsableTabWebContents(tab)
     if (!tabWc) {
       this.queueTabInvalidation(tab, 'webcontents-missing-after-site-create')
@@ -616,8 +598,15 @@ class TabManager {
     }
   }
 
+  /** 定时监视只在用户位于主窗口时加载页面，避免站点自动聚焦打断其它应用输入。 */
+  canLoadBossMonitor(): boolean {
+    const win = this.mainWindow
+    return !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused()
+  }
+
   /** 监视用：BOSS 空闲时 reload 职位管理页（让站点重新鉴权 → 失效会跳登录页） */
   reloadBossMonitor(): void {
+    if (!this.canLoadBossMonitor()) return
     const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null
     if (!tab) {
       this.ensureBossSingletonTab()
@@ -658,8 +647,6 @@ class TabManager {
       )
       return
     }
-    // 后台监视 reload：开启聚焦守卫，防止 reload 后 BOSS 页面 autofocus 把窗口顶到前台抢焦点
-    this.markBackgroundLoadStart()
     void tabWc.loadURL(TabManager.BOSS_MONITOR_URL)
   }
 
@@ -677,32 +664,6 @@ class TabManager {
     return () => {
       this.tabInvalidatedListeners.delete(cb)
     }
-  }
-
-  /**
-   * 标记"即将主动触发一次后台视图加载"——开启聚焦守卫窗口，并记下加载前 app 是否在前台。
-   * 在 spawnSiteTab(hidden) / reloadBossMonitor 调 loadURL 之前调用。
-   */
-  private markBackgroundLoadStart(): void {
-    const focused = !!(
-      this.mainWindow &&
-      !this.mainWindow.isDestroyed() &&
-      this.mainWindow.isFocused()
-    )
-    this.backgroundLoadAppWasActive = focused
-    // 10s 守卫窗口：覆盖 reload 后页面异步 autofocus / 站点 JS 调 focus() 的时延
-    this.backgroundLoadGuardUntil = Date.now() + 10_000
-  }
-
-  /**
-   * mainWindow 'focus' 时调用：判断这次聚焦是否是"后台视图加载把 app 顶到前台"的非法聚焦。
-   * 是 → 返回 true（调用方应立即 blur 并跳过职位刷新等副作用），并消费掉本次守卫（只判一次）。
-   */
-  shouldRejectFocusFromBackgroundLoad(): boolean {
-    const within = Date.now() < this.backgroundLoadGuardUntil
-    const illegitimate = within && !this.backgroundLoadAppWasActive
-    if (within) this.backgroundLoadGuardUntil = 0 // 消费：本次加载只拦一次，避免误伤后续真实用户聚焦
-    return illegitimate
   }
 
   /**

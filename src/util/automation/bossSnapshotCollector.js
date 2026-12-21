@@ -16,7 +16,6 @@ import {
   BOSS_RAW_RIGHTS_SOURCE,
   BOSS_RIGHTS_SOURCE,
   BossSnapshotParseError,
-  applyBossProxyAccountPool,
   isBossJobListComplete,
   mergeBossJobs,
   shouldContinueBossJobPagination,
@@ -2609,7 +2608,7 @@ async function collectBossJobs(
   apiTimeoutMs,
   pageReadyTimeoutMs,
   signal,
-  { onPurchasedJob, rightsAccountIds, onOpenJob, proxyJobs } = {}
+  { onPurchasedJob, rightsAccountIds, onOpenJob, onJobPage } = {}
 ) {
   let openTab = null;
   let mergedJobs = [];
@@ -2706,18 +2705,20 @@ async function collectBossJobs(
       throw error;
     }
     throwIfAborted(signal);
+    const diagnosticPage = onJobPage?.(response, pageNumber);
     const pageData = await runBossCollectionStep(
       "jobs.normalize_page",
       async () =>
         normalizeBossJobPageResponse(response, {
           account,
           rightsAccountIds,
-          proxyJobs,
+          openJobsOnly: Boolean(openTab),
           onOpenJob,
           capturedAt: Date.now(),
         }),
       { page: pageNumber }
     );
+    if (diagnosticPage) diagnosticPage.normalizedCount = pageData.jobs.length;
     if (pageData.page != null && pageData.page <= lastPage) {
       fail(
         "JOB_PAGE_NOT_ADVANCING",
@@ -3291,7 +3292,6 @@ async function runBossSnapshotCollection(store, opts) {
     const accountDeferred = accountStage.error?.code === "ACCOUNT_CENTER_STILL_OCCLUDED";
     const pendingWrites = [];
     const rightsAccountIds = new Set();
-    const proxyJobs = new WeakSet();
     const writeSnapshot = (mutation, value) => {
       if (accountDeferred) pendingWrites.push([mutation, value]);
       else commitIfActive(ctx, mutation, value);
@@ -3337,7 +3337,7 @@ async function runBossSnapshotCollection(store, opts) {
           ctx.signal,
           {
             onOpenJob: diagnostics.capture,
-            proxyJobs,
+            onJobPage: diagnostics.capturePage,
             rightsAccountIds: accountDeferred ? rightsAccountIds : null,
             onPurchasedJob: async (job, { page }) => {
               console.info(
@@ -3457,9 +3457,6 @@ async function runBossSnapshotCollection(store, opts) {
       );
     }
     throwIfAborted(ctx.signal);
-    if (jobsStage.ok && jobsStage.value.complete && accountPrivilegesStage.ok) {
-      applyBossProxyAccountPool(jobsStage.value.jobs, proxyJobs, accountPrivilegesStage.value);
-    }
     if (jobsStage.ok) {
       const rightsJobs = findBossRightsJobTargets(jobsStage.value.jobs);
       console.info(
@@ -3549,8 +3546,13 @@ async function runBossSnapshotCollection(store, opts) {
       errors: ctx.errors,
       skipped: null,
     };
-    if (finished && accountStage.ok && jobsStage.ok && !ctx.signal?.aborted) {
-      diagnostics.finish(jobsStage.value.jobs, jobsStage.value.complete);
+    if (finished && accountStage.ok && !ctx.signal?.aborted) {
+      if (jobsStage.ok) {
+        diagnostics.finish(jobsStage.value.jobs, jobsStage.value.complete);
+      } else if (["MISSING_ZP_DATA", "JOB_LIST_INCOMPLETE", "JOB_ID_MISSING"].includes(jobsStage.error?.code)) {
+        // 只为响应结构异常保留诊断，账号校验失败、风控或取消时不导出。
+        diagnostics.finish([], false);
+      }
     }
     runtimeEvent("collection", "jobs.collected", "RESULT", { collectionId, jobCount: result.snapshot?.jobs?.length, status });
     logBossSnapshotDetails(store, result, Date.now() - startedAt);

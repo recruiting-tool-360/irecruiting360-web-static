@@ -4,22 +4,42 @@ import { runtimeEvent } from "./runtimeLog.js";
 // 原始行只保存在当前页面的私有内存中，组件和 Vuex 只需知道导出批次。
 export const jobDiagnosticInfo = shallowRef(null);
 let rows = [];
+let pages = [];
 let generation = 0;
 
 export function clearJobDiagnostics() {
   generation++;
   rows = [];
+  pages = [];
   jobDiagnosticInfo.value = null;
 }
 
 export function beginJobDiagnostics(
   collectionId,
-  supportsJobBatch = globalThis.window?.__IKUAIZHAO_NATIVE__?.runtimeLog?.supportsJobBatch === true
+  supportsJobBatch = globalThis.window?.__IKUAIZHAO_NATIVE__?.runtimeLog?.supportsJobBatch === true,
+  supportsJobListResponses = globalThis.window?.__IKUAIZHAO_NATIVE__?.runtimeLog?.supportsJobListResponses === true
 ) {
   clearJobDiagnostics();
   const current = generation;
   const captured = new WeakMap();
+  const responses = [];
   return {
+    // 在业务解析前保留响应正文，不传递 URL、请求头、Cookie 或其他网络元数据。
+    capturePage(response, page) {
+      if (current !== generation || !supportsJobBatch || !supportsJobListResponses) return;
+      const bodyJson = response?.bodyJson;
+      if (!bodyJson || typeof bodyJson !== "object") return;
+      let type = null;
+      try {
+        const value = new URL(response.url).searchParams.get("type");
+        if (value && /^\d{1,6}$/.test(value)) type = value;
+      } catch {
+        // 旧监听器可能没有 URL，诊断数据不能阻断采集。
+      }
+      const entry = { page, type, bodyJson, normalizedCount: null };
+      responses.push(entry);
+      return entry;
+    },
     capture(job, raw, reason) {
       if (current === generation) captured.set(job, { raw: supportsJobBatch ? raw : undefined, reason });
     },
@@ -31,21 +51,27 @@ export function beginJobDiagnostics(
         const entry = captured.get(job);
         if (!entry) return null;
         const position = index + 1;
-        const reason = job.proxyAccountPool ? "PROXY_JOB_ACCOUNT_POOL_FALLBACK" : entry.reason;
+        const { reason } = entry;
         runtimeEvent("collection", "jobs.rights", "RESULT", {
           collectionId, batchNo: position, jobCount: open.length,
           state: "OPEN", status: job.rightsSource, reason
         });
         return {
-          position, raw: entry.raw, reason,
+          position, raw: entry.raw, reason, normalizedJobStatus: job.normalizedJobStatus,
           rightsSource: job.rightsSource, rawRightsSource: job.rawRightsSource,
           rightsPagePath: job.rightsPagePath
         };
       });
-      if (!supportsJobBatch || !complete || !result.length || result.includes(null)) return;
-      rows = result;
+      if (!supportsJobBatch) return;
+      const details = complete && !result.includes(null) ? result : [];
+      if (!responses.length && !details.length) return;
+      // 旧壳拒绝未知原始状态，不能让它连普通运行日志也无法保存。
+      if (!supportsJobListResponses && details.some(row => ![0, 2, "0", "2"].includes(row.raw?.jobStatus))) return;
+      rows = details;
+      pages = responses.slice();
       jobDiagnosticInfo.value = {
-        collectionId: String(collectionId), capturedAt: Date.now(), jobCount: rows.length
+        collectionId: String(collectionId), capturedAt: Date.now(), jobCount: rows.length,
+        pageCount: pages.length, complete
       };
     }
   };
@@ -60,4 +86,9 @@ export function getExportBatch({ start, end, taskId }) {
 export function getOpenJobRows(batch) {
   if (!batch || batch !== jobDiagnosticInfo.value) throw new Error("STALE_BATCH");
   return rows;
+}
+
+export function getJobExportData(batch) {
+  const currentRows = getOpenJobRows(batch);
+  return { ...batch, rows: currentRows, ...(pages.length ? { pages } : {}) };
 }

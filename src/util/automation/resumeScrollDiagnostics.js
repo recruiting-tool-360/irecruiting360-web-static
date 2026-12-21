@@ -55,3 +55,22 @@ export function scrollFailureFields(error) {
   }
   return fields;
 }
+
+// 同一轮可依次尝试多种输入。位移均相对本轮初始采样，不能把不同容器的位移相加。
+export function replyScrollMetrics(before, after, progress) {
+  const changes = progress?.changedTargets || [];
+  const changed = changes[0];
+  const fields = { changedCount: changes.length, scrolled: Boolean(changed) };
+  if (changed) {
+    return {
+      ...fields, fromScrollTop: changed.from, actualScrollTop: changed.to,
+      actualDelta: changed.delta
+    };
+  }
+  const measured = before?.targets?.some(item =>
+    after?.targets?.some(next => next.key === item.key)
+  );
+  return measured
+    ? { ...fields, actualDelta: 0, reason: "NO_MOVEMENT" }
+    : { ...fields, reason: "NO_MEASUREMENT" };
+}

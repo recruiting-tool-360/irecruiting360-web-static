@@ -1,3 +1,4 @@
+import { viewBossOnlineResume } from "./automation/bossReplyScanner.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { captureBossResumeLongScreenshot } from "./automation/bossResumeScreenshot.js";
@@ -115,4 +116,92 @@ test("停止任务保留停止码，不误报滚动失败", async t => {
     { code: "TASK_STOPPED" });
   assert.equal(rows.at(-1).errorCode, "TASK_STOPPED");
   assert.equal(rows.some(row => row.step === "screenshot.scroll"), false);
+});
+
+test("回复在线简历每轮保留输入、回退与实测位移，导出不含 DOM 和候选人内容", async t => {
+  let now = 0;
+  let top = 0;
+  let round = 0;
+  let visible = true;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (done, ms) => { now += ms; done(); });
+  const rows = setup(t, {
+    clickOnTab: async ({ selector }) => {
+      visible = selector !== "close";
+      return { ok: true };
+    },
+    evalOnTab: async ({ code }) => {
+      let result = { found: false };
+      if (code.includes("resume-btn-online")) result = { found: true, visible: true, selector: "open" };
+      else if (code.includes(".close-btn") && !code.includes("detectBossEntitlementDialog")) {
+        result = { found: true, selector: "close" };
+      } else if (code.includes("contentVisible")) {
+        result = { dialogVisible: visible, contentVisible: visible };
+      } else if (code.includes("buildElementKey")) {
+        result = { targets: [{ key: "private", scrollTop: top }] };
+      }
+      return { ok: true, result };
+    },
+    mouseWheel: async () => {
+      round++;
+      if (round === 2) throw Object.assign(new Error("private"), { code: "WHEEL_ERROR" });
+      if (round === 1) top += 123.5;
+      return { ok: true, data: { eventCount: 3 } };
+    },
+    sendCdp: async ({ params }) => {
+      if (round === 2 && params.type === "mouseWheel") top += params.deltaY;
+      return { ok: true };
+    }
+  });
+  await viewBossOnlineResume({ tabId: 1, random: () => 0, logContext: { ...context, jobName: "private" } });
+  const logs = rows.filter(row => row.step === "candidate.online_resume.scroll");
+  assert.equal(logs[0].phase, "PLAN");
+  assert.equal(logs[0].dwellMs, 4000);
+  assert.equal(logs[0].scrollCount, 3);
+  assert.equal(logs.filter(row => row.phase === "START").length, 6);
+  assert.deepEqual(logs.filter(row => !["PLAN", "START"].includes(row.phase))
+    .map(row => [row.scrollIndex, row.inputMode, row.phase, row.actualDelta]), [
+    [1, "native-wheel", "SUCCESS", 123.5],
+    [2, "native-wheel", "FAILED", undefined],
+    [2, "cdp-wheel", "SUCCESS", 320],
+    [3, "native-wheel", "TIMEOUT", 0],
+    [3, "cdp-wheel", "TIMEOUT", 0],
+    [3, "dom-fallback", "TIMEOUT", 0]
+  ]);
+  assert.equal(logs.at(-1).reason, "NO_MOVEMENT");
+  assert.equal(logs.at(-1).candidateIndex, 0);
+  assert.equal(logs.at(-1).taskId, context.taskId);
+  assert.doesNotMatch(JSON.stringify(rows), /private/);
+});
+
+test("搜索滚轮发出后中断仍能关联输入方式和请求位移", async t => {
+  let stopped = false, visible = false;
+  const rows = setup(t, {
+    captureTab: assert.fail,
+    mouseWheel: async () => {
+      stopped = true;
+      return { ok: true, data: { eventCount: 6 } };
+    },
+    evalOnTab: async ({ code }) => {
+      const options = JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
+      if (options.action === "revealDetail") visible = true;
+      const result = {
+        ok: true, scrollerClass: "resume-detail-wrap", scrollerIndex: 0, scrollTop: 661, scrollHeight: 3000,
+        clientHeight: 740, scrollerRange: 2260, readiness: { layoutReady: true, viewportReady: visible }
+      };
+      if (options.action === "scroll") {
+        result.scrollInput = { fromScrollTop: 661, toScrollTop: 0, deltaY: -661 };
+      }
+      return { ok: true, result };
+    }
+  });
+  await assert.rejects(captureBossResumeLongScreenshot(1, {
+    logContext: context, shouldAbort: () => stopped
+  }), { code: "TASK_STOPPED" });
+  const inputs = rows.filter(row => row.step === "screenshot.scroll");
+  assert.deepEqual(inputs.map(row => row.phase), ["START", "DISPATCHED"]);
+  assert.equal(inputs[1].scrollIndex, 1);
+  assert.equal(inputs[1].requestedDeltaY, -661);
+  assert.equal(inputs[1].inputMode, "native");
+  assert.equal(inputs[1].inputEventCount, 6);
 });

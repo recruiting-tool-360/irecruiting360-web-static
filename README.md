@@ -2,6 +2,10 @@
 
 i 快招智能招聘助手的前端与桌面客户端工程。Web SPA 负责招聘搜索、AI 对话与画像、简历任务、反馈结果和客户端唤起；Electron 客户端负责桌面壳层、招聘站点标签、登录态桥接、自动化和客户端更新。
 
+## 职位快照版本
+
+`POST /ai-recruit/client/channel-state` 的完整列表由 i快招后端按渠道账号签发 `jobSnapshotVersion` 和每个职位的 `channelJobSnapshotId`。Web 只提交会话内的 `channelStateVersion` 与原始采集信息。旧客户端传入的两个快照字段会被忽略。先升级所有后端节点，再发布 Web。
+
 ## 技术栈
 
 - Web：Quasar 2、Vue 3、Vuex 4、Vue Router 4、Axios、SSE、Vite、Tailwind CSS。
@@ -74,9 +78,11 @@ npm run build
 
 ### 桌面运行日志
 
+搜索查看 `screenshot.scroll`，回复在线简历查看 `candidate.online_resume.scroll`。按任务、渠道和候选人序号筛选，结合 `scrollIndex` 关联同一轮输入。搜索的 DISPATCHED 只表示输入已发出，实际位移看结果的 `actualDelta`。回复的 PLAN 记录目标停留毫秒数和计划轮数，同一轮不同 `inputMode` 表示发生回退。普通及完整日志均支持，需配套新版 Web 和桌面端。
+
 排查搜索简历重复截图时，导出覆盖任务时段的运行日志，按 `taskId`、`taskChannelId` 筛选。按 `collectionBatchNo` 和 `candidateIndex` 查看同一轮中的同一项，`detailAttempt` 增加表示重开详情。`FIRST_PROBE` 和正式首片可能都在顶部。查看 `screenshot.scroll` 的输入和位移，再看 `screenshot.capture` 最终结果及 `candidate.collection` 是否重试。完整滚动字段需要同步升级 Web 和桌面端。
 
-在「设置功能 → BOSS 权益采集」完成采集后，从「本地运行日志」选择包含本次采集的时间范围并点击「导出日志」。支持 runtimeLog.supportsJobBatch 的客户端一次保存「i快招运行日志-完整-采集编号.jsonl」，包含桌面日志、权益解析结果和最近一批开放职位原始行。文件含未脱敏字段和完整权益链接，仅向授权人员分享。没有对应批次时只导出普通日志。2.1.0 等旧版客户端仅导出普通日志。重新采集、重载页面、退出登录或切换会话后旧批次失效。
+在「设置功能 → BOSS 权益采集」采集后，从「本地运行日志」选择覆盖采集完成时间的范围，点击「导出日志」。新版 Web 和支持 runtimeLog.supportsJobListResponses 的 Electron 配合，收到列表 JSON 后可保存「i快招运行日志-完整-采集编号.jsonl」。即使开放职位数为零也可查看 jobs.response 的 bodyJson。jobs.raw 仅列出归一化开放明细。完整响应可能含未脱敏职位和权益链接，仅向授权人员分享。原始数据不进普通运行日志，重采、页面重载、退出或切换会话后失效。仅支持 supportsJobBatch 的旧版按原协议导出兼容明细，更早版本只导出普通日志。
 
 新版客户端默认在本机应用日志目录的 `runtime` 子目录保存脱敏 JSONL。打开「设置功能 → 本地运行日志」，按本机时间范围导出。空闲时的登录态变化、权益采集及异常可按时间查询。每个分片最多 5 MiB，本地保留约 7 天，总量上限 100 MiB。
 

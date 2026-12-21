@@ -41,9 +41,12 @@ export function normalizeBossJobId(value) {
 
 /**
  * BOSS「我的职位」是否处于开放招聘状态。
- * 兼容历史 jobStatus=0 与新数据 jobStatus=2。
+ * 优先使用快照标准状态，旧列表回退到 jobStatus 0/2。
  */
 export function isBossJobOpen(jobOrStatus) {
+  if (jobOrStatus?.normalizedJobStatus) {
+    return jobOrStatus.normalizedJobStatus === "OPEN";
+  }
   const status =
     jobOrStatus && typeof jobOrStatus === "object"
       ? jobOrStatus.jobStatus

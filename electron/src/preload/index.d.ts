@@ -632,6 +632,7 @@ export interface SiteNetworkBridge {
 export interface IKuaiZhaoNative {
   runtimeLog?: {
     readonly supportsJobBatch?: boolean
+    readonly supportsJobListResponses?: boolean
     saveBlankAttachment?(input: { taskId: string; taskChannelId: string; run: number; attempt: number; base64: string }): Promise<void>
     record(event: Record<string, unknown>): Promise<void>
     export(filter: RuntimeLogFilter): Promise<number | null>

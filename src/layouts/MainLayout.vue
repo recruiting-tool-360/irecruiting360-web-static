@@ -477,7 +477,7 @@ onMounted(() => {
       }`
   );
   if (inClient) {
-    void ensureAiRecruitClientSession({ store }).catch((error) => {
+    const sessionReady = ensureAiRecruitClientSession({ store }).catch((error) => {
       console.warn(
         "[MainLayout] AI 寻聘客户端会话恢复失败:",
         summarizeErrorForLog(error)
@@ -495,14 +495,14 @@ onMounted(() => {
     // ★ 已经能进到主页（MainLayout）→ 若 accessToken 有效，关掉可能残留的 i 人事授权弹框
     //   解决"client-launcher 打开后偶发授权弹框不关闭"：之前某次后台 ihrBridge 调用返回
     //   NOT_LOGGED_IN 把弹框设 true，但进主页后没人关它。
-    void closeIhrAuthModalIfTokenValid("mainlayout_mounted");
+    const authChecked = closeIhrAuthModalIfTokenValid("mainlayout_mounted");
 
     // ★ BOSS 常驻登录态监视：开了 BOSS 渠道时，main 创建一个可见的 background BOSS
     //   主签加载「我的职位列表」页（不切走 i快招），**只读导航 URL** 判定登录失效，
     //   登录恢复时更新 channelConf.BOSS.login，并由 AI 寻聘同步流程自动触发快照采集。
     //   详见 src/util/automation/bossResidentWatcher.js
     unbindBossResident = startBossResidentWatcher(store);
-    unbindAiRecruitChannel = startAiRecruitChannelSync(store);
+    unbindAiRecruitChannel = startAiRecruitChannelSync(store, Promise.all([sessionReady, authChecked]));
 
     // ★ 51job 登录态轮询：启用了 51job 渠道就每 10s 探测登录态。
     //   详见 src/util/automation/job51LoginWatcher.js

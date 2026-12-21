@@ -1271,6 +1271,8 @@ async function executeReplyScan(store, event) {
             tabId,
             logContext: {
               ...logContext,
+              candidateIndex,
+              taskLeaseEpoch: identity.taskLeaseEpoch,
               jobName,
               conversationId: maskLogIdentifier(
                 internalConversation.conversationId

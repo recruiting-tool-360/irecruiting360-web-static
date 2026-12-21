@@ -199,7 +199,9 @@ export function normalizeBossJob(rawJob, opts = {}) {
     );
   }
 
-  const normalizedJobStatus = normalizeBossJobStatus(rawJob.jobStatus);
+  const normalizedJobStatus = opts.openJobsOnly
+    ? BOSS_JOB_STATUS.OPEN
+    : normalizeBossJobStatus(rawJob.jobStatus);
   const rights = parseBossRightsPage(rawJob.viewRightsUrl);
   const accountId = asString(
     opts.account?.externalUserId || opts.externalUserId
@@ -216,9 +218,12 @@ export function normalizeBossJob(rawJob, opts = {}) {
   const rawRightsSource = isOpen
     ? rights.rawRightsSource
     : BOSS_RAW_RIGHTS_SOURCE.CLOSED;
-  const rightsSource = isOpen
-    ? rights.rightsSource
-    : BOSS_RIGHTS_SOURCE.UNKNOWN;
+  // 保留原始解析结果用于诊断，开放职位只有明确购买时才使用独立权益。
+  const rightsSource = !isOpen
+    ? BOSS_RIGHTS_SOURCE.UNKNOWN
+    : rights.rightsSource === BOSS_RIGHTS_SOURCE.PURCHASED
+      ? BOSS_RIGHTS_SOURCE.PURCHASED
+      : BOSS_RIGHTS_SOURCE.ACCOUNT_POOL;
   const jobName = asString(rawJob.jobName || rawJob.positionName);
   const capturedAt = Number(opts.capturedAt) || Date.now();
 
@@ -254,32 +259,8 @@ export function normalizeBossJob(rawJob, opts = {}) {
     brandName: asString(rawJob.brandName),
     capturedAt,
   };
-  // 仅保留本次采集的候选对象引用，等同一批账号权益返回再确定归属。
-  if (
-    isOpen &&
-    (rawJob.viewRightsUrl == null || rawJob.viewRightsUrl === "") &&
-    [1, "1"].includes(rawJob.proxyJob) &&
-    [1, "1"].includes(rawJob.proxyType)
-  ) {
-    opts.proxyJobs?.add(job);
-  }
   if (isOpen) opts.onOpenJob?.(job, rawJob, rights.reason);
   return job;
-}
-
-/** 只在写入 Vuex 前处理本批合并后的开放代理职位，保留 BOSS 原始分类。 */
-export function applyBossProxyAccountPool(jobs, proxyJobs, accountPrivileges) {
-  if (accountPrivileges?.quotaConfidence !== "EXACT") return;
-  const { communicationQuotaTotal, communicationQuotaUsed } = accountPrivileges;
-  if (![communicationQuotaTotal, communicationQuotaUsed].every(
-    value => Number.isSafeInteger(value) && value >= 0
-  )) return;
-  for (const job of jobs) {
-    if (proxyJobs.has(job) && job.rightsSource === BOSS_RIGHTS_SOURCE.UNKNOWN) {
-      job.rightsSource = BOSS_RIGHTS_SOURCE.ACCOUNT_POOL;
-      job.proxyAccountPool = true;
-    }
-  }
 }
 
 /** 归一化职位列表分页响应。 */

@@ -941,6 +941,7 @@ const siteNetwork = {
 const native = {
   runtimeLog: {
     supportsJobBatch: true,
+    supportsJobListResponses: true,
     ...(canMutateRuntimeConfig ? {
       saveBlankAttachment: (input: { taskId: string; taskChannelId: string; run: number; attempt: number; base64: string }) =>
         ipcRenderer.invoke('runtimeLog:saveBlankAttachment', input)

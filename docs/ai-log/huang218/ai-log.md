@@ -1,5 +1,21 @@
 # AI 编码摘要索引
 
+## 2026-12-21
+
+- [后台登录监视焦点保护](../../ai_log/huang218/2026-12-21-005-boss-monitor-focus.md) 记录定时刷新、页签恢复和登录监听的验证结果。
+
+- [招聘授权与自动采集](../../ai_log/huang218/2026-12-21-004-boss-collection-auth.md)，验证过期中止、恢复去重与跨天。
+
+- [搜索和回复简历滚动日志](../../ai_log/huang218/2026-12-21-002-resume-scroll-log.md)，验证轮次、降级、无位移、停止和本地导出。
+
+- [职位列表响应诊断](../../ai_log/huang218/2026-12-21-001-job-list-response-export.md)，已验证空列表导出和普通日志隔离。
+
+## 2026-12-18
+
+- [服务端签发职位快照版本](../../ai_log/huang218/2026-12-18-002-server-job-snapshot.md)，本地验证通过，待联调。
+
+- [开放中列表状态与默认账号池](../../ai_log/huang218/2026-12-18-001-boss-default-account-pool.md)
+
 ## 2026-12-17
 
 - [代理职位共享账号权益与不限查看额度](../../ai_log/huang218/2026-12-17-005-proxy-account-pool.md)

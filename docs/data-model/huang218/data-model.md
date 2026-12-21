@@ -1,10 +1,22 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-17
+最后更新：2026-12-21
 
-## 代理职位共享账号权益与不限查看额度
+## 简历滚动事件
 
-仅对开放、`proxyJob` 和 `proxyType` 均为 1（数字或对应字符串）、`viewRightsUrl` 为空或缺失的职位，在本次职位分页完整、账号沟通总量与已用量为非负整数且可信度为 EXACT 时设置 `rightsSource=ACCOUNT_POOL` 和 `channelExt.boss.proxyAccountPool=true`。原始 `rawRightsSource=UNKNOWN`。这是一条产品规则，不推断代理标记的渠道官方含义。无效链接、新路径、普通无链接职位和无可用采集数据的代理职位保持 UNKNOWN。零沟通额度保持为零。
+搜索 screenshot.scroll 按截图尝试递增 scrollIndex，记录 START 和 DISPATCHED，沿用已有的位移确认和校验结果。回复 candidate.online_resume.scroll 的 PLAN 保存 dwellMs 和 scrollCount，每轮从 1 编号，按 inputMode 记录 START、SUCCESS、TIMEOUT 或 FAILED。durationMs 单位为毫秒，requestedDeltaY 和 actualDelta 单位为像素。回复取本轮首个变化容器的位移，changedCount 为变化容器数。无可比较采样时省略位移。候选人序号从 0 开始。
+
+## 职位响应导出
+
+jobBatch 新增可选 pages、complete，rows 可在有响应时为空。每页追加 jobs.response，包含 collectionId、请求页 page、type、原始 JSON 正文 bodyJson、原始数组长度 rawCount、解析数 normalizedCount、整批开放明细数 jobCount 和列表完整标记 complete。缺失或非数组时 rawCount 为 null，空数组为 0。解析未完成时 normalizedCount 为 null。channel.state 的 REQUEST 记录实际构造的上报条数，RESPONSE 记录服务端返回条数。
+
+## 渠道职位快照协议
+
+`channelStateVersion` 用于会话内请求排序和去重。`jobSnapshotVersion` 是服务端受理完整列表的递增版本，空数组也签发，缺少 jobs 时不推进。采集时间另看 occurredAt。下游 `channelJobSnapshotId` 为渠道职位 ID 加冒号和版本，超过 64 字符时使用名称型 UUID 替代前缀，externalJobId 保持原值。
+
+## BOSS 开放职位权益与不限查看额度
+
+「开放中」列表的 normalizedJobStatus 统一为 OPEN，旧版列表按 jobStatus 0/2 判定。开放职位仅内层路径包含 /vip/paid_rights_use 时使用 PURCHASED，其余使用 ACCOUNT_POOL。保留原始 jobStatus、rawRightsSource 和诊断原因，不再生成 proxyAccountPool。额度可信度独立计算，零额度仍为零。
 
 账号查看项（countType 1）的 limit 或 usedCount 明确包含「不限」或「无限制」时，`channelExt.boss.accountPrivileges.viewQuota.unlimited=true`，保留已用量，总额和剩余量为 null。单纯零值和缺失不产生该标记。运行日志 `accountPrivileges.view` 的状态为 UNLIMITED、LIMITED 或 UNKNOWN。
 

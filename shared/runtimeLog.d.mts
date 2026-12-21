@@ -15,7 +15,15 @@ export interface RuntimeLogFilter {
   jobBatch?: {
     collectionId: string
     capturedAt: number
+    complete?: boolean
+    pages?: Array<{
+      page: number
+      type: string | null
+      normalizedCount: number | null
+      bodyJson: object
+    }>
     rows: Array<{
+      normalizedJobStatus?: 'OPEN'
       position: number
       raw: Record<string, unknown>
       reason: string
