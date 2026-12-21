@@ -22,7 +22,7 @@ import { tabManager } from './TabManager'
 import type { WebContents } from 'electron'
 import { sanitizeLogUrl, summarizeErrorForLog } from './util/logRedaction'
 
-/** 监视用：空闲 BOSS 单例 tab 隔多久 reload 一次职位管理页（让站点重新鉴权）。3 分钟，等同用户偶尔刷新。 */
+/** 监视用：主窗口聚焦时，空闲 BOSS 单例 tab 隔多久 reload 一次职位管理页（让站点重新鉴权）。3 分钟，等同用户偶尔刷新。 */
 const RELOAD_MS = 3 * 60 * 1000
 
 /** 轮询读 URL 间隔（30s）：兜底捕捉站点自身跳转（不发任何请求）。 */
@@ -97,8 +97,8 @@ function poll(): void {
     if (!tabManager.isReady()) return
     const url = tabManager.getBossTabUrl()
     if (!url) {
-      // 单例不在了（被销毁 / 还没建）→ 确保监视 tab 存在
-      tabManager.ensureBossSingletonTab()
+      // 后台只读 URL，缺失时等回到前台后的下一次轮询再恢复。
+      if (tabManager.canLoadBossMonitor()) tabManager.ensureBossSingletonTab()
       return
     }
     onBossUrl(url)

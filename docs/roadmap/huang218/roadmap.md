@@ -2,6 +2,8 @@
 
 最后更新：2026-12-21
 
+- [后台登录监视焦点保护](../../requirements/huang218/072-boss-monitor-focus.md) 已通过模拟测试，待 macOS 实机验证。
+
 - [招聘授权约束自动采集](../../requirements/huang218/071-boss-collection-auth.md) 已完成本地验证，待 QA2 联调。
 
 - [搜索和回复简历滚动日志](../../requirements/huang218/069-resume-scroll-log.md) 已接入，待 QA2 新版客户端验证。
