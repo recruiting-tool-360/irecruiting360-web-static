@@ -1122,6 +1122,34 @@ class TabManager {
     tab.attached = false
   }
 
+  resumeTarget(
+    id: string,
+    point: { x: number; startY: number; endY: number }
+  ): Electron.WebContents | null {
+    const tab = this.tabs.get(id)
+    if (!tab?.attached || tab.hidden || tab.channel !== 'boss') return null
+    const wc = this.getUsableTabWebContents(tab)
+    if (!wc || !/^https:\/\/(?:[a-z0-9-]+\.)*zhipin\.com\//i.test(wc.getURL())) return null
+    const { width, height } = tab.view.getBounds()
+    if (
+      !(
+        point.x >= 0 &&
+        point.x < width &&
+        point.startY >= 0 &&
+        point.startY < height &&
+        point.endY >= 0 &&
+        point.endY < height
+      )
+    )
+      return null
+    return wc
+  }
+
+  restoreResumeBounds(id: string): void {
+    const tab = this.tabs.get(id)
+    if (tab?.channel === 'boss' && tab.attached && tab.locked && !tab.hidden) this.updateBounds()
+  }
+
   private updateBounds(): void {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return
     let bounds: Electron.Rectangle

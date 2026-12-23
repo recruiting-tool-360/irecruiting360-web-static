@@ -2,6 +2,10 @@
 
 最后更新：2026-12-23
 
+## 搜索简历截图 IPC
+
+取帧可携带 repaint、restoreViewport、deadline。resumeDrag 传入 tabId、operationId、x、startY、endY、steps、deadline，截止时间使用 Unix 毫秒。结果包含 ok、code、stage、durationMs、eventCount、safe。cancelResumeDrag 按标签和操作编号取消。运行状态不持久化，日志仅记录受限的状态、操作耗时、空帧数和窗口标记。
+
 ## 画像月薪统一为元
 
 卡片和编辑框共用月薪解析，兼容万、千、K、元、单边及混合单位。保留薪数后缀，不改原始消息。等值比较使用元，历史未知格式保留原文。

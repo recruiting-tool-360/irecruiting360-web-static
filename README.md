@@ -1,5 +1,7 @@
 # irecruiting360-web-static
 
+[搜索简历后台重绘与拖动保护](docs/requirements/huang218/090-resume-frame-input.md) 需要配套发布 Web 与 Electron。旧客户端沿用分步输入，无法主动重绘或在主进程取消拖动。
+
 [多轮权重确认与主动展示画像](docs/requirements/huang218/083-chat-profile.md) 聊天接口新增 `showProfileCard` 和 `profileDraft`，允许用户直接查看职位画像。前后端配套发布，无数据库迁移。
 
 [职位画像相同内容不升版](docs/requirements/huang218/081-profile-equality.md) JobProfileCard 按维度、有效分值、展示内容和选项比较。ChatCard 在保存或搜索时识别与同一正式版本相同的草稿，跳过招聘发布。手动改回正式值时同步会话。

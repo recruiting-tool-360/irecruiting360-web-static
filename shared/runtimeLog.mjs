@@ -17,13 +17,13 @@ function id(value) {
 }
 
 // 搜索截图仅接收明确的数值、布尔值和输入模式，禁止整段透传页面诊断对象。
-const captureSteps = new Set(["screenshot.capture", "screenshot.scroll", "screenshot.slice", "candidate.collection"]);
+const captureSteps = new Set(["screenshot.frame", "screenshot.input", "screenshot.capture", "screenshot.scroll", "screenshot.slice", "candidate.collection"]);
 const captureNumbers = new Set((
-  "collectionBatchNo detailAttempt sliceNo requestedOffset fromScrollTop targetScrollTop " +
+  "mainDurationMs frameAttempt emptyFrameCount collectionBatchNo detailAttempt sliceNo requestedOffset fromScrollTop targetScrollTop " +
   "actualScrollTop actualDelta minimumProgress scrollerIndex scrollerRange totalHeight " +
   "inputEventCount frameDepth waitedMs stableReads restoredScrollTop rootShift"
 ).split(" "));
-const captureFlags = new Set(["insideScroller", "layoutReady", "viewportReady", "targetReached", "progressed"]);
+const captureFlags = new Set(["inputSafe", "tabActive", "windowMinimized", "repaintRequested", "insideScroller", "layoutReady", "viewportReady", "targetReached", "progressed"]);
 const captureModes = new Set(["native", "cdp", "scrollbar-drag", "blocked-by-iframe"]);
 
 const replyScrollModes = new Set(["native-wheel", "cdp-wheel", "dom-fallback"]);

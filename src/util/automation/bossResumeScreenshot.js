@@ -1,3 +1,4 @@
+import { captureError, runResumeDrag, withinDeadline } from "./resumeCaptureGuard.js";
 import { scrollMetrics, scrollOutcome, scrollFailureFields } from "./resumeScrollDiagnostics.js";
 import { attachmentLayoutChanges } from "../../../shared/runtimeLog.mjs";
 import { captureRuntimeTask, runtimeEvent, runtimeFailure } from "../runtimeLog.js";
@@ -798,7 +799,7 @@ const ATTACHMENT_SCROLL_STEP_PERCENT = 70;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-23-recommend-tail-v26";
+  "2026-12-23-recommend-repaint-v27";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-10-attachment-scrollbar-v6";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
@@ -1153,12 +1154,16 @@ export async function stitchResumeSlices(slices, totalHeight) {
   }
 }
 
-async function dispatchScrollbarDrag(automation, tabId, checkStopped, input) {
-  if (!automation.sendCdp) throw new Error("当前客户端不支持滚动条拖动");
+async function dispatchScrollbarDrag(automation, tabId, checkStopped, input, guard) {
+  const deadline = Math.min(guard?.deadline ?? Infinity, Date.now() + 5000);
   const { x, startY, endY, reason, fromScrollTop, toScrollTop, steps: requestedSteps } = input;
   const send = async (params, release = false) => {
     if (!release) checkStopped();
-    const result = await automation.sendCdp({ tabId, method: "Input.dispatchMouseEvent", params });
+    const invoke = () => automation.sendCdp({ tabId, method: "Input.dispatchMouseEvent", params });
+    const result = guard ? await withinDeadline(invoke,
+      release ? Date.now() + 1000 : Math.min(deadline, Date.now() + 3000),
+      release ? "INPUT_UNCONFIRMED" : "CDP_INPUT_TIMEOUT") : await invoke();
+    if (guard && release && !result?.ok) throw captureError("INPUT_UNCONFIRMED");
     if (!result?.ok) throw new Error(result?.error?.message || "滚动条拖动失败");
   };
   const steps = Math.max(
@@ -1168,6 +1173,10 @@ async function dispatchScrollbarDrag(automation, tabId, checkStopped, input) {
       Math.round(Number(requestedSteps) || CDP_SCROLLBAR_DRAG_STEPS)
     )
   );
+  if (guard && automation.resumeDrag && automation.cancelResumeDrag) {
+    return runResumeDrag(automation, tabId, { x, startY, endY, steps }, deadline, checkStopped, guard.log);
+  }
+  if (!automation.sendCdp) throw new Error("当前客户端不支持滚动条拖动");
   // Hover the native scrollbar first so overlay scrollbars have time to appear.
   await send({
     type: "mouseMoved",
@@ -1178,20 +1187,23 @@ async function dispatchScrollbarDrag(automation, tabId, checkStopped, input) {
     pointerType: "mouse",
   });
   await sleep(160);
-  await send({
-    type: "mousePressed",
-    x,
-    y: startY,
-    button: "left",
-    buttons: 1,
-    clickCount: 1,
-    pointerType: "mouse",
-  });
+  checkStopped();
+  if (guard && Date.now() >= deadline) throw captureError("DRAG_TIMEOUT");
+  let y = startY;
   try {
+    await send({
+      type: "mousePressed",
+      x,
+      y: startY,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+      pointerType: "mouse",
+    });
     await sleep(60);
 
     for (let index = 1; index <= steps; index += 1) {
-      const y = Math.round(startY + (endY - startY) * (index / steps));
+      y = Math.round(startY + (endY - startY) * (index / steps));
       await send({
         type: "mouseMoved",
         x,
@@ -1206,7 +1218,7 @@ async function dispatchScrollbarDrag(automation, tabId, checkStopped, input) {
     await send({
       type: "mouseReleased",
       x,
-      y: endY,
+      y,
       button: "left",
       buttons: 0,
       clickCount: 1,
@@ -1249,6 +1261,10 @@ export async function captureBossResumeLongScreenshot(
       throw error;
     }
   };
+  let targetDeadline = Infinity;
+  let sliceDeadline = Infinity;
+  let inputUnsafe = false;
+  const fatalInput = (error) => ["TASK_STOPPED", "INPUT_UNCONFIRMED", "SCROLL_TARGET_TIMEOUT"].includes(error?.code);
   let captureStage = "WAIT_SCROLLER";
   let sliceNo = 0;
   const captureContext = () => ({ ...logContext, state: captureStage, sliceNo });
@@ -1260,7 +1276,8 @@ export async function captureBossResumeLongScreenshot(
   // and for trusted native scrollbar dragging. Every command is scoped to tabId.
   const sendCdp = async (method, params) => {
     checkStopped();
-    const result = await automation.sendCdp({ tabId, method, params });
+    const result = await withinDeadline(() => automation.sendCdp({ tabId, method, params }),
+      Math.min(targetDeadline, Date.now() + 3000), "CDP_INPUT_TIMEOUT");
     if (!result?.ok) {
       throw new Error(result?.error?.message || `CDP_COMMAND_FAILED ${method}`);
     }
@@ -1284,6 +1301,7 @@ export async function captureBossResumeLongScreenshot(
       });
       return result;
     } catch (error) {
+      if (["INPUT_UNCONFIRMED", "TASK_STOPPED"].includes(error?.code)) inputUnsafe = true;
       runtimeEvent("search", "screenshot.scroll", "FAILED", {
         ...context, errorCode: error?.code, reason: "INPUT_FAILED",
         durationMs: Date.now() - startedAt
@@ -1296,13 +1314,13 @@ export async function captureBossResumeLongScreenshot(
     let nativeError = null;
     if (automation.mouseWheel) {
       try {
-        const nativeResult = await automation.mouseWheel({
+        const nativeResult = await withinDeadline(() => automation.mouseWheel({
           tabId,
           x,
           y,
           deltaX: 0,
           deltaY,
-        });
+        }), Math.min(targetDeadline, Date.now() + 3000), "SCROLL_INPUT_TIMEOUT");
         if (!nativeResult?.ok) {
           throw new Error(
             nativeResult?.error?.message || "NATIVE_MOUSE_WHEEL_FAILED"
@@ -1321,6 +1339,7 @@ export async function captureBossResumeLongScreenshot(
           eventCount: nativeResult.data?.eventCount || 1,
         };
       } catch (error) {
+        if (error?.code === "SCROLL_INPUT_TIMEOUT" || fatalInput(error)) throw error;
         nativeError = error;
         runtimeEvent("search", "screenshot.scroll", "FAILED", {
           ...captureContext(), scrollIndex, actionType: "WHEEL", inputMode: "native",
@@ -1382,7 +1401,10 @@ export async function captureBossResumeLongScreenshot(
   };
   const read = async (options = {}) => {
     checkStopped();
-    const result = await automation.evalOnTab({
+    if (inputUnsafe) throw captureError("INPUT_UNCONFIRMED");
+    if (Date.now() >= targetDeadline) throw captureError("SCROLL_TARGET_TIMEOUT");
+    if (Date.now() >= sliceDeadline) throw captureError("RESUME_SLICE_TIMEOUT");
+    const result = await withinDeadline(() => automation.evalOnTab({
       tabId,
       code: `(${measureResumeSlice.toString()})(${JSON.stringify({
         scrollerIndex,
@@ -1392,7 +1414,8 @@ export async function captureBossResumeLongScreenshot(
           options.requireResumeDetailScroller !== false,
       })})`,
       awaitPromise: true,
-    });
+    }), Math.min(sliceDeadline, targetDeadline, Date.now() + 3000), "RESUME_MEASURE_TIMEOUT");
+    checkStopped();
     if (!result?.ok) {
       if (options.allowInvalid) {
         return {
@@ -1467,7 +1490,11 @@ export async function captureBossResumeLongScreenshot(
     }
     if (result.result?.scrollbarInput) {
       const dispatch = await recordInput(result.result.scrollbarInput,
-        () => dispatchScrollbarDrag(automation, tabId, checkStopped, result.result.scrollbarInput));
+        () => dispatchScrollbarDrag(automation, tabId, checkStopped, result.result.scrollbarInput, {
+          deadline: targetDeadline,
+          log: data => runtimeEvent("search", "screenshot.input", data.errorCode ? "FAILED" : "SUCCESS",
+            { ...captureContext(), ...data })
+        }));
       result.result.scrollIndex = scrollIndex;
       result.result.inputDispatchMode = dispatch.inputMode;
       result.result.inputEventCount = dispatch.eventCount;
@@ -1734,7 +1761,7 @@ export async function captureBossResumeLongScreenshot(
           verification = await sampleMovement();
         }
       } catch (error) {
-        if (error?.code === "TASK_STOPPED") throw error;
+        if (fatalInput(error)) throw error;
         console.warn("[任务流程] [BOSS简历长图] 滚动条优先验证失败，回退滚轮", {
           targetScrollTop,
           message: error?.message || String(error),
@@ -1974,7 +2001,7 @@ export async function captureBossResumeLongScreenshot(
   const slices = [];
   let covered = 0;
   const stalledTail = (state) => isSearchTailStalled(state, covered, slices.at(-1)?.state);
-  const scrollToContentOffset = async (contentOffset, phaseLabel) => {
+  const scrollAttempt = async (contentOffset, phaseLabel) => {
     const requestedOffset = Math.max(0, Number(contentOffset) || 0);
     const before = await read();
     if (!Number.isInteger(before?.scrollerIndex) || before.scrollerIndex < 0) {
@@ -1993,6 +2020,7 @@ export async function captureBossResumeLongScreenshot(
         reason: `${phaseLabel}-scrollbar-priority`,
       });
     } catch (error) {
+      if (fatalInput(error) || error?.code?.endsWith("_TIMEOUT")) throw error;
       runtimeEvent("search", "screenshot.scroll", "FAILED", {
         ...captureContext(), ...scrollMetrics(before), actionType: "PRIORITY_DRAG",
         fromScrollTop, requestedOffset, reason: "DRAG_ERROR", errorCode: error?.code
@@ -2230,43 +2258,72 @@ export async function captureBossResumeLongScreenshot(
     );
     throw error;
   };
-  const captureSlice = async (rect, phaseLabel) => {
-    // Lock one capture path for the whole resume. Mixing capturePage and frame
-    // subscription can produce different pixel scales when tab activation changes.
-    let lastError;
-    for (let attempt = 0; attempt <= 2; attempt += 1) {
-      try {
-        const result = await automation.captureTab({
-          tabId,
-          rect,
-          captureMode: BOSS_RESUME_CAPTURE_MODE,
-          rawFrame: true,
-        });
-        if (!result?.ok || !result.data?.base64) {
-          throw new Error(result?.error?.message || "RESUME_CAPTURE_EMPTY");
-        }
-        return await cropCapturedFrame(result.data, rect);
-      } catch (error) {
-        lastError = error;
-        console.warn("[任务流程] [BOSS简历长图] 截图请求失败", {
-          phaseLabel,
-          attempt: attempt + 1,
-          maxAttempts: 3,
-          rect,
-          message: error?.message || String(error),
-        });
-        if (attempt < 2) await sleep(400);
+  const scrollToContentOffset = async (offset, label) => {
+    targetDeadline = Date.now() + 12000;
+    try {
+      return await scrollAttempt(offset, label);
+    } catch (error) {
+      if (!["DRAG_TIMEOUT", "CDP_INPUT_TIMEOUT", "SCROLL_TARGET_TIMEOUT", "SCROLL_INPUT_TIMEOUT"].includes(error?.code)) throw error;
+      // 输入已安全退出。超时不代表页面没有移动，只读复核一次，禁止盲目重复派发。
+      targetDeadline = Infinity;
+      const actual = await read();
+      const previous = slices.at(-1)?.state;
+      if (actual?.ok && (stalledTail(actual) ||
+          (offset === 0 && actual.contentTop === 0) ||
+          (previous && actual.scrollerIndex === previous.scrollerIndex &&
+            actual.contentTop <= covered && actual.contentTop + actual.rect.height > covered))) {
+        return actual;
       }
+      throw error;
+    } finally {
+      targetDeadline = Infinity;
     }
-    throw lastError || new Error("RESUME_CAPTURE_FAILED");
   };
-  const captureStableSlice = async (
+
+  const captureSlice = async (rect, signature) => {
+    // 所有分片只订阅目标页。首次失败后重绘，最后一次同时复核后台视口。
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      checkStopped();
+      const started = Date.now();
+      const repaint = attempt > 1;
+      let stats;
+      let errorCode;
+      try {
+        const result = await withinDeadline(() => automation.captureTab({
+          tabId, rect, captureMode: BOSS_RESUME_CAPTURE_MODE, rawFrame: true,
+          repaint, restoreViewport: attempt === 3, deadline: sliceDeadline
+        }), sliceDeadline, "RESUME_SLICE_TIMEOUT");
+        checkStopped();
+        stats = result?.data || result?.error;
+        if (!result?.ok || !result.data?.base64) {
+          throw captureError(result?.error?.code || "RESUME_CAPTURE_EMPTY");
+        }
+        return await withinDeadline(() => cropCapturedFrame(result.data, rect),
+          sliceDeadline, "RESUME_SLICE_TIMEOUT");
+      } catch (error) {
+        errorCode = error?.code || "RESUME_CAPTURE_FAILED";
+        if (attempt === 3 || ["TASK_STOPPED", "FRAME_NAVIGATED", "TAB_NOT_FOUND", "WEB_CONTENTS_DESTROYED",
+          "WC_DESTROYED", "RESUME_SLICE_TIMEOUT", "BAD_REQUEST"].includes(errorCode)) throw error;
+      } finally {
+        runtimeEvent("search", "screenshot.frame", errorCode ? "FAILED" : "SUCCESS", {
+          ...captureContext(), frameAttempt: attempt, repaintRequested: repaint, errorCode,
+          durationMs: Date.now() - started, mainDurationMs: stats?.mainDurationMs,
+          emptyFrameCount: stats?.emptyFrameCount, tabActive: stats?.tabActive,
+          windowMinimized: stats?.windowMinimized
+        });
+      }
+      await sleep(400);
+      const next = await read();
+      if (!next?.ok || next.signature !== signature) return null;
+    }
+  };
+  const waitForStableSlice = async (
     timeoutMs = SLICE_RENDER_TIMEOUT_MS,
     phaseLabel = "分片"
   ) => {
     const waitStartedAt = Date.now();
     await sleep(750);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = sliceDeadline;
     let lastCode = "RESUME_CANVAS_NOT_READY";
     let lastFailureSignature = "";
     let attempts = 0;
@@ -2307,7 +2364,9 @@ export async function captureBossResumeLongScreenshot(
         continue;
       }
       checkStopped();
-      const shot = await captureSlice(state.rect, phaseLabel);
+      const shot = await captureSlice(state.rect, state.signature);
+      if (!shot) continue;
+      checkStopped();
       const { base64 } = shot;
       runtimeEvent("search", "screenshot.slice", "CAPTURED", { ...captureContext(), lastScrollTop: Math.round(state.scrollTop), scrollHeight: Math.round(state.scrollHeight), clientHeight: Math.round(state.clientHeight) });
       console.log("[任务流程] [BOSS简历长图] 分片截图返回", {
@@ -2322,7 +2381,8 @@ export async function captureBossResumeLongScreenshot(
       });
       const after = await read();
       if (after?.signature === state.signature) {
-        const hasContent = await screenshotHasContent(base64);
+        const hasContent = await withinDeadline(() => screenshotHasContent(base64),
+          sliceDeadline, "RESUME_SLICE_TIMEOUT");
         if (hasContent) {
           console.log("[任务流程] [BOSS简历长图] 截图区域已稳定就绪 ✓", {
             phaseLabel,
@@ -2359,6 +2419,14 @@ export async function captureBossResumeLongScreenshot(
     const error = new Error(`简历 canvas 未完成渲染: ${lastCode}`);
     error.code = lastCode;
     throw error;
+  };
+  const captureStableSlice = async (timeoutMs, label) => {
+    sliceDeadline = Date.now() + timeoutMs;
+    try {
+      return await waitForStableSlice(timeoutMs, label);
+    } finally {
+      sliceDeadline = Infinity;
+    }
   };
   const captureNextSlice = async (label) => {
     const position = await scrollToContentOffset(Math.max(0, covered - 80), label);
@@ -2605,7 +2673,7 @@ export async function captureBossResumeLongScreenshot(
     });
     throw error;
   } finally {
-    if (initialScrollTop !== null) {
+    if (initialScrollTop !== null && !inputUnsafe) {
       const restoreStartedAt = Date.now();
       try {
         await read({

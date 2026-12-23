@@ -351,3 +351,94 @@ test("末屏复核时已停止则禁止拼接", async t => {
   }), { code: "TASK_STOPPED" });
   assert.deepEqual(spans, []);
 });
+
+test("首屏超时先重绘再复核视口，整份简历始终只用帧订阅", async t => {
+  const { rows } = simulateSearchScroll(t, "normal");
+  const api = window.api.automation;
+  const capture = api.captureTab;
+  const calls = [];
+  api.captureTab = async options => {
+    assert.equal(options.captureMode, "frameSubscription");
+    assert.equal(options.rawFrame, true);
+    calls.push([options.repaint, options.restoreViewport]);
+    if (calls.length <= 2) return { ok: false, error: {
+      code: "FRAME_SUBSCRIPTION_TIMEOUT", emptyFrameCount: 2, mainDurationMs: 2000,
+      tabActive: false, windowMinimized: true
+    } };
+    return capture(options);
+  };
+  await captureBossResumeLongScreenshot(1, { logContext: context });
+  assert.deepEqual(calls, [[false, false], [true, false], [true, true], [false, false]]);
+  const frames = rows.filter(row => row.step === "screenshot.frame");
+  assert.equal(frames[0].errorCode, "FRAME_SUBSCRIPTION_TIMEOUT");
+  assert.equal(frames[0].emptyFrameCount, 2);
+  assert.equal(frames[0].windowMinimized, true);
+  assert.equal(frames[2].repaintRequested, true);
+});
+
+test("失败后任务停止，不再发起重绘或拼接", async t => {
+  const { spans } = simulateSearchScroll(t, "normal");
+  let count = 0;
+  window.api.automation.captureTab = async () => {
+    count++;
+    return { ok: false, error: { code: "FRAME_SUBSCRIPTION_TIMEOUT" } };
+  };
+  await assert.rejects(captureBossResumeLongScreenshot(1, {
+    logContext: context, shouldAbort: () => count > 0
+  }), { code: "TASK_STOPPED" });
+  assert.equal(count, 1);
+  assert.deepEqual(spans, []);
+});
+
+for (const safe of [true, false]) {
+  test("主进程拖动超时，复测前须确认已释放鼠标 " + safe, async t => {
+    const { spans, rows } = simulateSearchScroll(t, "normal");
+    const api = window.api.automation;
+    let n = 0;
+    api.sendCdp = assert.fail;
+    api.cancelResumeDrag = async () => {};
+    api.resumeDrag = async opts => {
+      assert.ok(opts.deadline <= Date.now() + 5000);
+      n++;
+      if (n === 2) return { ok: false, safe, stage: "MOVE", code: "CDP_INPUT_TIMEOUT", durationMs: 3000 };
+      return { ok: true, safe: true, stage: "RELEASE", eventCount: 4 };
+    };
+    const pending = captureBossResumeLongScreenshot(1, { logContext: context });
+    if (safe) {
+      assert.equal((await pending).height, 1400);
+    } else {
+      await assert.rejects(pending, { code: "INPUT_UNCONFIRMED" });
+      assert.equal(n, 2);
+      assert.deepEqual(spans, []);
+    }
+    const event = rows.find(row => row.step === "screenshot.input" && row.phase === "FAILED");
+    assert.equal(event.mainDurationMs, 3000);
+    assert.equal(event.inputSafe, safe);
+  });
+}
+
+test("三轮首屏取帧耗尽时保留失败码，不切换截图方式", async t => {
+  const { spans } = simulateSearchScroll(t, "normal");
+  const modes = [];
+  window.api.automation.captureTab = async options => {
+    modes.push(options.captureMode);
+    return { ok: false, error: { code: "FRAME_SUBSCRIPTION_TIMEOUT" } };
+  };
+  await assert.rejects(captureBossResumeLongScreenshot(1, { logContext: context }),
+    { code: "FRAME_SUBSCRIPTION_TIMEOUT" });
+  assert.deepEqual(modes, Array(3).fill("frameSubscription"));
+  assert.deepEqual(spans, []);
+});
+
+test("已确认鼠标释放的拖动超时仍可复用 95% 末屏容错", async t => {
+  const { spans } = simulateSearchScroll(t, "tail", 70);
+  const api = window.api.automation;
+  let n = 0;
+  api.cancelResumeDrag = async () => {};
+  api.resumeDrag = async () => ++n === 3
+    ? { ok: false, safe: true, code: "DRAG_TIMEOUT", stage: "MOVE" }
+    : { ok: true, safe: true, eventCount: 4, stage: "RELEASE" };
+  const result = await captureBossResumeLongScreenshot(1, { logContext: context });
+  assert.equal(result.partialReason, "TAIL_STALLED");
+  assert.deepEqual(spans, [[0, 740], [740, 590]]);
+});
