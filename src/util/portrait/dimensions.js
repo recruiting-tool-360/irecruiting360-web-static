@@ -117,7 +117,7 @@ export const DIMENSIONS = [
     label: "历任公司",
     dataType: 8,
     structureType: STRUCTURE_TYPE.STRUCTURED,
-    group: "EXPERIENCE",
+    group: "EMPLOYMENT",
     source: "remote",
     multi: true,
     defaultRule: "WEIGHT_SCORE"
@@ -127,7 +127,7 @@ export const DIMENSIONS = [
     label: "工作稳定性",
     dataType: 9,
     structureType: STRUCTURE_TYPE.STRUCTURED,
-    group: "EXPERIENCE",
+    group: "EMPLOYMENT_TIME",
     source: "initialize",
     initKey: "WORK_STABILITY",
     multi: false,

@@ -275,7 +275,15 @@ export function formatAgeDisplay({ min, max }) {
  * "不限" / "3K以上" / "7000元以下" / "3-7K" / "3-7K·12薪" / "3000-7000元"
  * → { unlimited, min, max }
  */
-const SALARY_MONTHS = /[·•]\s*\d+\s*薪\s*$/;
+const SALARY_MONTHS = /([·•×xX*])\s*([1-9]\d?(?:\s*[-~～–—至到]\s*[1-9]\d?)?)\s*薪\s*$/;
+
+export function salaryMonthsSuffix(display) {
+  const text = Array.isArray(display) ? display[0] : display;
+  const match = String(text ?? "").match(SALARY_MONTHS);
+  if (!match) return "";
+  const separator = /[·•]/.test(match[1]) ? match[1] : " × ";
+  return separator + match[2].replace(/\s/g, "") + "薪";
+}
 
 export function parseSalaryDisplay(display) {
   const text = Array.isArray(display) ? display[0] : display;
@@ -333,6 +341,13 @@ export function parseSalaryDisplay(display) {
 }
 
 export function formatSalaryDisplay({ min, max }, original = []) {
+  const prior = parseSalaryDisplay(original);
+  const unchanged = prior.min === min && prior.max === max;
+  const suffix = salaryMonthsSuffix(original) || (unchanged ? "" : " × 13薪");
+  return renderSalary(min, max, suffix);
+}
+
+function renderSalary(min, max, suffix) {
   let lower = min === null || min === undefined ? null : Math.round(Number(min));
   let upper = max === null || max === undefined ? null : Math.round(Number(max));
   if (!Number.isFinite(lower)) lower = null;
@@ -340,7 +355,6 @@ export function formatSalaryDisplay({ min, max }, original = []) {
   if (lower !== null && upper !== null && lower > upper) [lower, upper] = [upper, lower];
 
   if (lower === null && upper === null) return [UNLIMITED_TEXT];
-  const suffix = String(original[0] ?? "").match(SALARY_MONTHS)?.[0]?.replace(/\s/g, "") || "";
   if (upper === null) return [`${lower}${SALARY_UNIT}以上${suffix}`];
   if (lower === null) return [`${upper}${SALARY_UNIT}以下${suffix}`];
   if (lower === upper) return [`${lower}${SALARY_UNIT}${suffix}`];
@@ -354,7 +368,7 @@ function salaryDisplay(display) {
   if (min == null && max == null) return display;
   if ([min, max].some((v) => v != null && (v < SALARY_MIN || v > SALARY_MAX))) return display;
   if (min != null && max != null && min > max) return display;
-  return formatSalaryDisplay({ min, max }, display);
+  return renderSalary(min, max, salaryMonthsSuffix(display));
 }
 
 /* ===== 归一化 ===== */

@@ -63,7 +63,7 @@
         @change="onSalaryRangeChange('max', $event)"
       />
     </div>
-    <span class="salary-editor__unit">{{ SALARY_UNIT }}</span>
+    <span class="salary-editor__unit">{{ SALARY_UNIT }}{{ salaryMonthsSuffix(displayOf(item)) }}</span>
   </div>
 
   <q-select
@@ -117,6 +117,7 @@ import {
   SALARY_UNIT,
   formatAgeDisplay,
   formatSalaryDisplay,
+  salaryMonthsSuffix,
   parseAgeDisplay,
   parseSalaryDisplay,
   selectedOf,

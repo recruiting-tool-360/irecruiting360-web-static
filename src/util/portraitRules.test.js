@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseAgeDisplay, formatAgeDisplay, isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
+import { formatSalaryDisplay, parseSalaryDisplay, parseAgeDisplay, formatAgeDisplay, isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
 import { matchesProfileBase, profileBase, shouldSaveProfile } from "./portrait/profilePersistence.js";
 import { RULE_TYPES } from "./portrait/dimensions.js";
 
@@ -215,4 +215,26 @@ test("月薪统一元并保留薪数、评分和等价判断", () => {
     assert.equal(toSaveArrays(items).structured[0].weight, 18);
     assert.equal(original.display_value[0], raw);
   }
+});
+
+test("薪数区间只随原画像保留，新生成的月薪默认十三薪", () => {
+  const original = ["20K–40K × 14–16 薪"];
+  const row = { dimension: "SALARY_RANGE", group: "INTENTION", display_value: original, rule_type: "DISPLAY_ONLY" };
+  const { items } = normalizeProfile({ structured: [row] });
+  assert.deepEqual(items[0].display_value, ["20000-40000元 × 14–16薪"]);
+  assert.deepEqual(parseSalaryDisplay(original), { unlimited: false, min: 20000, max: 40000 });
+  assert.deepEqual(formatSalaryDisplay({ min: 21000, max: 40000 }, original[0]), ["21000-40000元 × 14–16薪"]);
+  assert.deepEqual(formatSalaryDisplay({ min: 21000, max: 40000 }, original), ["21000-40000元 × 14–16薪"]);
+  assert.deepEqual(formatSalaryDisplay({ min: 10000, max: 14000 }), ["10000-14000元 × 13薪"]);
+  assert.deepEqual(formatSalaryDisplay({ min: null, max: null }), ["不限"]);
+  assert.deepEqual(formatSalaryDisplay({ min: 10000, max: 14000 }, ["10-14K"]), ["10000-14000元"]);
+  assert.ok(sameProfileItems([row], items));
+  assert.deepEqual(toSaveArrays(items).structured[0].dataTypeValue, null);
+});
+
+test("分组取招聘标准，保存既有维度保留原组", () => {
+  const make = (dimension) => ({ dimension, rule_type: "DISPLAY_ONLY", display_value: ["不限"] });
+  const rows = toSaveArrays([make("COMPANY_HISTORY"), make("WORK_STABILITY")]).structured;
+  assert.deepEqual(rows.map(row => row.group), ["EMPLOYMENT", "EMPLOYMENT_TIME"]);
+  assert.equal(toSaveArrays([{ ...make("COMPANY_HISTORY"), group: "EXPERIENCE" }]).structured[0].group, "EXPERIENCE");
 });

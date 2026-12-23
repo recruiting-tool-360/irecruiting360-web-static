@@ -2,6 +2,10 @@
 
 最后更新：2026-12-23
 
+## 招聘画像模板与默认十三薪
+
+历任公司使用 EMPLOYMENT，工作稳定性使用 EMPLOYMENT_TIME。薪资 display_value 兼容旧格式及带薪数区间的文本，金额按元展示。
+
 ## 搜索简历截图 IPC
 
 取帧可携带 repaint、restoreViewport、deadline。resumeDrag 传入 tabId、operationId、x、startY、endY、steps、deadline，截止时间使用 Unix 毫秒。结果包含 ok、code、stage、durationMs、eventCount、safe。cancelResumeDrag 按标签和操作编号取消。运行状态不持久化，日志仅记录受限的状态、操作耗时、空帧数和窗口标记。
