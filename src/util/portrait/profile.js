@@ -7,7 +7,6 @@ import {
 } from "./dimensions.js";
 
 /** 加分项 / 减分项默认分值及单项、合计上限 */
-export const BONUS_DEFAULT = 10;
 export const BONUS_MIN = 1;
 export const BONUS_MAX = 10;
 export const BONUS_TOTAL_MAX = 10;
@@ -46,8 +45,8 @@ function firstTagContent(...sources) {
         group: dimension.group,
         data_type: dimension.dataType,
         rule_type: ruleOf(ruleSource) || dimension.defaultRule,
-        weight: weightOf(ruleSource),
-        score: scoreOf(ruleSource)
+        weight: ruleSource.weight ?? null,
+        score: ruleSource.score ?? null
       };
       const names = entries.flatMap((entry) => {
         if (typeof entry === "string") return [entry];
@@ -175,7 +174,7 @@ export function setWeight(item, weight) {
   item.weight = weight;
 }
 
-/** 加分项 / 减分项分值字段；null 由界面按 0 分展示 */
+/** 加分项 / 减分项分值字段；历史 null 保持未设置 */
 export function scoreOf(item) {
   const value = item?.score;
   if (value === null || value === undefined || value === "") return null;
@@ -237,26 +236,29 @@ export const SALARY_MIN = 1000;
 export const SALARY_UNIT = "元";
 export const SALARY_MAX = 999999;
 
-const SALARY_AMOUNT_PATTERN = "([0-9][0-9,，]*(?:\\.[0-9]+)?)";
-const SALARY_UNIT_PATTERN = "(千|[Kk]|元)?";
+const SALARY_AMOUNT_PATTERN = "((?:[0-9]{1,3}(?:[,，][0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?)";
+const SALARY_UNIT_PATTERN = "(万元?|千元?|[Kk]|元)?";
 
 function salaryAmountToYuan(amount, unit) {
   const numeric = Number(String(amount ?? "").replace(/[,，\s]/g, ""));
   if (!Number.isFinite(numeric)) return null;
-  const multiplier = unit === "K" || unit === "k" || unit === "千" ? 1000 : 1;
-  return Math.round(numeric * multiplier);
+  const multiplier = unit?.startsWith("万") ? 10000 : unit?.startsWith("千") || /[Kk]/.test(unit) ? 1000 : 1;
+  const yuan = numeric * multiplier;
+  return Math.abs(yuan - Math.round(yuan)) < 1e-8 ? Math.round(yuan) : null;
 }
 
-/** "不限" / "18岁及以上" / "23岁及以下" / "18-23岁" → { unlimited, min, max } */
+/** 招聘和聊天均可能返回“30岁以下”或“30岁及以下”，编辑时使用同一个端点。 */
 export function parseAgeDisplay(display) {
   const text = Array.isArray(display) ? display[0] : display;
-  if (!text || text === UNLIMITED_TEXT) return { unlimited: true, min: null, max: null };
-  const str = String(text);
-  let m = str.match(/^(\d+)\s*岁及以上$/);
-  if (m) return { unlimited: false, min: Number(m[1]), max: null };
-  m = str.match(/^(\d+)\s*岁及以下$/);
-  if (m) return { unlimited: false, min: null, max: Number(m[1]) };
-  m = str.match(/^(\d+)\s*[-~]\s*(\d+)\s*岁$/);
+  const str = String(text ?? "").replace(/\s+/g, "");
+  const limit = str.match(/^(\d+)岁?及?以(上|下)$/);
+  if (limit) {
+    const age = Number(limit[1]);
+    return limit[2] === "上"
+      ? { unlimited: false, min: age, max: null }
+      : { unlimited: false, min: null, max: age };
+  }
+  const m = str.match(/^(\d+)岁?[-~～—–至到](\d+)岁?$/);
   if (m) return { unlimited: false, min: Number(m[1]), max: Number(m[2]) };
   return { unlimited: true, min: null, max: null };
 }
@@ -269,27 +271,31 @@ export function formatAgeDisplay({ min, max }) {
 }
 
 /**
- * 兼容 K 和元：统一解析成元。
+ * 月薪区间统一按元解析，兼容万、千、K 和元。
  * "不限" / "3K以上" / "7000元以下" / "3-7K" / "3-7K·12薪" / "3000-7000元"
  * → { unlimited, min, max }
  */
+const SALARY_MONTHS = /[·•]\s*\d+\s*薪\s*$/;
+
 export function parseSalaryDisplay(display) {
   const text = Array.isArray(display) ? display[0] : display;
   if (!text || text === UNLIMITED_TEXT) return { unlimited: true, min: null, max: null };
   // 后端会把薪数作为展示信息一并返回（如 "10-15K·12薪"），薪资区间本身不包含该后缀。
   const str = String(text)
     .trim()
-    .replace(/\s*[·•]\s*\d+\s*薪\s*$/, "")
+    .replace(SALARY_MONTHS, "")
+    .replace(/^月薪\s*/, "")
     .trim();
   const rangeMatch = str.match(
     new RegExp(
-      `^[¥￥]?${SALARY_AMOUNT_PATTERN}\\s*${SALARY_UNIT_PATTERN}\\s*[-~—至到]\\s*${SALARY_AMOUNT_PATTERN}\\s*${SALARY_UNIT_PATTERN}(?:\\s*\\/\\s*月)?$`
+      `^[¥￥]?${SALARY_AMOUNT_PATTERN}\\s*${SALARY_UNIT_PATTERN}\\s*[-~～–—至到]\\s*${SALARY_AMOUNT_PATTERN}\\s*${SALARY_UNIT_PATTERN}(?:\\s*\\/\\s*月)?$`
     )
   );
   if (rangeMatch) {
     const sharedUnit = rangeMatch[2] || rangeMatch[4] || SALARY_UNIT;
     const min = salaryAmountToYuan(rangeMatch[1], rangeMatch[2] || sharedUnit);
     const max = salaryAmountToYuan(rangeMatch[3], rangeMatch[4] || sharedUnit);
+    if (min == null || max == null) return { unlimited: true, min: null, max: null };
     return { unlimited: false, min, max };
   }
 
@@ -318,10 +324,15 @@ export function parseSalaryDisplay(display) {
       max: salaryAmountToYuan(belowMatch[1], belowMatch[2] || SALARY_UNIT)
     };
   }
+  const fixed = str.match(new RegExp(`^[¥￥]?${SALARY_AMOUNT_PATTERN}\\s*${SALARY_UNIT_PATTERN}(?:/月)?$`));
+  if (fixed) {
+    const amount = salaryAmountToYuan(fixed[1], fixed[2]);
+    return { unlimited: false, min: amount, max: amount };
+  }
   return { unlimited: true, min: null, max: null };
 }
 
-export function formatSalaryDisplay({ min, max }) {
+export function formatSalaryDisplay({ min, max }, original = []) {
   let lower = min === null || min === undefined ? null : Math.round(Number(min));
   let upper = max === null || max === undefined ? null : Math.round(Number(max));
   if (!Number.isFinite(lower)) lower = null;
@@ -329,9 +340,21 @@ export function formatSalaryDisplay({ min, max }) {
   if (lower !== null && upper !== null && lower > upper) [lower, upper] = [upper, lower];
 
   if (lower === null && upper === null) return [UNLIMITED_TEXT];
-  if (upper === null) return [`${lower}${SALARY_UNIT}以上`];
-  if (lower === null) return [`${upper}${SALARY_UNIT}以下`];
-  return [`${lower}-${upper}${SALARY_UNIT}`];
+  const suffix = String(original[0] ?? "").match(SALARY_MONTHS)?.[0]?.replace(/\s/g, "") || "";
+  if (upper === null) return [`${lower}${SALARY_UNIT}以上${suffix}`];
+  if (lower === null) return [`${upper}${SALARY_UNIT}以下${suffix}`];
+  if (lower === upper) return [`${lower}${SALARY_UNIT}${suffix}`];
+  return [`${lower}-${upper}${SALARY_UNIT}${suffix}`];
+}
+
+/** 无法确认的历史薪资保留原文，不能按不限或错误金额保存。 */
+function salaryDisplay(display) {
+  if (display.length !== 1 || typeof display[0] !== "string") return display;
+  const { min, max } = parseSalaryDisplay(display);
+  if (min == null && max == null) return display;
+  if ([min, max].some((v) => v != null && (v < SALARY_MIN || v > SALARY_MAX))) return display;
+  if (min != null && max != null && min > max) return display;
+  return formatSalaryDisplay({ min, max }, display);
 }
 
 /* ===== 归一化 ===== */
@@ -348,6 +371,7 @@ function normalizeItem(raw, dimension) {
   if (!displayOf(item).length) {
     setDisplay(item, selectedOf(item).map((option) => option.dataTypeValueName));
   }
+  if (dimension.source === "range-salary") setDisplay(item, salaryDisplay(displayOf(item)));
   // 兼容读取时 structuredContent 是字符串的情况：保持原样，其它字段不动
   return item;
 }
@@ -390,49 +414,82 @@ export function cloneItems(items) {
 
 /* ===== 权重 ===== */
 
+// 先检查输入原文，避免 Number 把小数、指数或空格转换成合法整数。
+function positiveScore(raw) {
+  if (typeof raw !== "number" && !(typeof raw === "string" && /^[1-9][0-9]*$/.test(raw))) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function emptyScore(value) {
+  return value == null || value === "";
+}
+
 export function totalWeight(items) {
   return (items || []).reduce((sum, item) => {
     if (ruleOf(item) !== "WEIGHT_SCORE") return sum;
-    return sum + (weightOf(item) || 0);
+    return sum + (positiveScore(item.weight) || 0);
   }, 0);
+}
+
+export function validWeight(item) {
+  const weight = positiveScore(item.weight);
+  return weight !== null && weight <= WEIGHT_TOTAL;
 }
 
 export function validateWeights(items) {
   const sum = totalWeight(items);
-  const complete = (items || []).every((item) => {
-    if (ruleOf(item) !== "WEIGHT_SCORE") return true;
-    const weight = weightOf(item);
-    return Number.isInteger(weight) && weight > 0 && weight <= WEIGHT_TOTAL;
-  });
+  const complete = (items || []).every((item) => ruleOf(item) !== "WEIGHT_SCORE" || validWeight(item));
   return { valid: complete && sum === WEIGHT_TOTAL, sum };
 }
 
 export function weightHint({ sum }) {
   const delta = Number((WEIGHT_TOTAL - sum).toFixed(8));
   const difference = delta > 0 ? `，还差${delta}分` : delta < 0 ? `，超出${-delta}分` : "";
-  return `权重合计 ${Number(sum.toFixed(8))}/90${difference}，请为每项填写正整数`;
+  return `权重合计 ${Number(sum.toFixed(8))}/90${difference}，请填写 1 至 90 的正整数，只能输入数字`;
 }
 
 export function isBonusRule(rule) {
   return rule === "BONUS" || rule === "PENALTY";
 }
 
-/** 加分项、减分项分别累计，任一分组超过 10 分即不可保存 */
-export function validateScoreTotals(items) {
+/** 原画像同一维度同一规则的空分值可保留，新设和清空分数必须重新填写。 */
+export function validateScoreTotals(items, baseline = []) {
   const totals = { BONUS: 0, PENALTY: 0 };
+  const invalid = new Set();
+  const errors = [];
+  const invalidItems = new Set();
   for (const item of items || []) {
     const rule = ruleOf(item);
     if (!isBonusRule(rule)) continue;
-    totals[rule] += scoreOf(item) ?? 0;
+    const score = positiveScore(item.score);
+    if (emptyScore(item.score) && baseline.some((old) =>
+      old.dimension && old.dimension === item.dimension && ruleOf(old) === rule && emptyScore(old.score)
+    )) continue;
+    if (!Number.isInteger(score) || score < BONUS_MIN || score > BONUS_MAX) {
+      invalid.add(rule);
+      invalidItems.add(item.dimension);
+    }
+    if (Number.isInteger(score) && score > 0) totals[rule] += score;
   }
-  const bonusValid = totals.BONUS <= BONUS_TOTAL_MAX;
-  const penaltyValid = totals.PENALTY <= BONUS_TOTAL_MAX;
+  if (invalidItems.size) {
+    const names = DIMENSIONS.filter((d) => invalidItems.has(d.key)).map((d) => d.label);
+    errors.push(`请为${names.join("、") || "加减分项"}填写 1 至 10 的正整数，只能输入数字`);
+  }
+  for (const rule of ["BONUS", "PENALTY"]) {
+    if (totals[rule] > BONUS_TOTAL_MAX) {
+      invalid.add(rule);
+      errors.push(`${RULE_LABELS[rule]}合计 ${totals[rule]} 分，超出 ${totals[rule] - BONUS_TOTAL_MAX} 分`);
+    }
+  }
   return {
-    valid: bonusValid && penaltyValid,
+    valid: invalid.size === 0,
     bonusSum: totals.BONUS,
     penaltySum: totals.PENALTY,
-    bonusValid,
-    penaltyValid
+    bonusValid: !invalid.has("BONUS"),
+    penaltyValid: !invalid.has("PENALTY"),
+    invalidItems,
+    errors
   };
 }
 
@@ -473,7 +530,7 @@ export function toSaveArrays(items) {
 export function sameProfileItems(left, right) {
   const signature = (items) => items.map((item) => {
     const rule = ruleOf(item);
-    const display = displayOf(item);
+    const display = item.dimension === "SALARY_RANGE" ? salaryDisplay(displayOf(item)) : displayOf(item);
     if (DIMENSIONS.find((d) => d.key === item.dimension)?.multi) display.sort();
     const options = selectedOf(item).map(({ dataTypeId, dataTypeValueName }) =>
       JSON.stringify([String(dataTypeId), dataTypeValueName])

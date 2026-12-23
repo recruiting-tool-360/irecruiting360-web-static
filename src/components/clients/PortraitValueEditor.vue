@@ -391,7 +391,7 @@ function commitRange(min, max) {
   const display =
     props.dimension.source === "range-age"
       ? formatAgeDisplay({ min, max })
-      : formatSalaryDisplay({ min, max });
+      : formatSalaryDisplay({ min, max }, displayOf(props.item));
   setDisplay(props.item, display);
   setSelected(props.item, []);
   notifyChange();

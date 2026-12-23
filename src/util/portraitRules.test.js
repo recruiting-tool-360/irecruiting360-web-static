@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
+import { parseAgeDisplay, formatAgeDisplay, isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
 import { matchesProfileBase, profileBase, shouldSaveProfile } from "./portrait/profilePersistence.js";
 import { RULE_TYPES } from "./portrait/dimensions.js";
 
@@ -153,4 +153,66 @@ test("主动查看保留顶层分值和标签组，空组不会从旧快照补�
   assert.equal(view.tagContent.length, 1);
   assert.equal(view.tagContent[0].weight, 15);
   assert.equal(view.versionCode, "V1");
+});
+
+test("年龄滑块按单边限制和年龄区间回显，保留两端不限档位", () => {
+  for (const [text, min, max] of [
+    ["30岁以下", null, 30], [" 30 岁 及 以下 ", null, 30],
+    ["35岁以上", 35, null], ["16岁及以上", 16, null], ["65岁及以下", null, 65],
+    ["22-30岁", 22, 30], ["22岁至30岁", 22, 30], ["22 ～ 30 岁", 22, 30],
+    ["不限", null, null]
+  ]) {
+    const expected = { unlimited: min === null && max === null, min, max };
+    assert.deepEqual(parseAgeDisplay([text]), expected, text);
+    assert.deepEqual(parseAgeDisplay(formatAgeDisplay(expected)), expected);
+  }
+});
+
+test("仅兼容同维度同规则的历史空分，新增、清空及切换规则必须填分", () => {
+  const old = [{ dimension: "MAJOR", rule_type: "BONUS", score: null }];
+  assert.equal(validateScoreTotals(old, old).valid, true);
+  assert.equal(validateScoreTotals(old, []).valid, false);
+  assert.equal(validateScoreTotals(old, [{ ...old[0], score: 5 }]).valid, false);
+  assert.equal(validateScoreTotals([{ ...old[0], rule_type: "PENALTY" }], old).valid, false);
+  assert.equal(validateScoreTotals([{ ...old[0], dimension: "SCHOOL" }], old).valid, false);
+});
+
+test("加减分按正整数独立限额，禁止抵消和自动截断", () => {
+  const items = [
+    { dimension: "MAJOR", rule_type: "BONUS", score: 6 },
+    { dimension: "SCHOOL", rule_type: "BONUS", score: 4 },
+    { dimension: "AGE", rule_type: "PENALTY", score: 10 }
+  ];
+  assert.equal(validateScoreTotals(items).valid, true);
+  for (const score of [0, -2, 1.5, 11]) {
+    assert.equal(validateScoreTotals([{ ...items[0], score }]).valid, false);
+  }
+  items[1].score = 5;
+  assert.equal(validateScoreTotals(items).bonusValid, false);
+  assert.equal(validateScoreTotals(items).penaltyValid, true);
+});
+
+test("评分原始格式不能被数值转换或历史空分值绕过", () => {
+  const old = { dimension: "SCHOOL", rule_type: "BONUS", score: null };
+  for (const score of ["5.0", "1e1", " 5", "1 2", "abc", "-5", "+5", "五", "0x5", " "]) {
+    assert.equal(validateScoreTotals([{ ...old, score }], [old]).valid, false, score);
+    assert.equal(validateWeights([{ rule_type: "WEIGHT_SCORE", weight: score },
+      { rule_type: "WEIGHT_SCORE", weight: 90 - Number(score) }]).valid, false, score);
+  }
+});
+
+test("月薪统一元并保留薪数、评分和等价判断", () => {
+  for (const [raw, expected] of [
+    ["1万-2万", "10000-20000元"], ["1.5–2.5万元", "15000-25000元"],
+    ["8千到1万", "8000-10000元"], ["8-10k·13薪", "8000-10000元·13薪"],
+    ["1万以上", "10000元以上"], ["2万以下", "20000元以下"],
+    ["年薪20万", "年薪20万"], ["不限", "不限"], ["10-20", "10-20"]
+  ]) {
+    const original = { dimension: "SALARY_RANGE", rule_type: "WEIGHT_SCORE", weight: 18, display_value: [raw] };
+    const { items } = normalizeProfile({ structured: [original] });
+    assert.deepEqual(items[0].display_value, [expected]);
+    assert.equal(sameProfileItems(items, [original]), true);
+    assert.equal(toSaveArrays(items).structured[0].weight, 18);
+    assert.equal(original.display_value[0], raw);
+  }
 });

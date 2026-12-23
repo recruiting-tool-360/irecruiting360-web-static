@@ -83,18 +83,11 @@
               :class="{ invalid: !canSave }"
               aria-live="polite"
             >
-              <template v-if="canSave">权重合计 {{ weightValidation.sum }}/90</template>
-              <template v-else>
-                <span v-if="!weightValidation.valid">
-                  {{ weightHint(weightValidation) }}
-                </span>
-                <span v-if="!scoreValidation.bonusValid">
-                  加分项合计不能超过10分，当前{{ scoreValidation.bonusSum }}分
-                </span>
-                <span v-if="!scoreValidation.penaltyValid">
-                  减分项合计不能超过10分，当前{{ scoreValidation.penaltySum }}分
-                </span>
-              </template>
+              <span>
+                权重 {{ weightValidation.sum }}/90 · 加分 {{ scoreValidation.bonusSum }}/10 · 减分 {{ scoreValidation.penaltySum }}/10
+              </span>
+              <span v-if="!weightValidation.valid">{{ weightHint(weightValidation) }}</span>
+              <span v-for="error in scoreValidation.errors" :key="error">{{ error }}</span>
             </div>
             <button type="button" class="collapse-btn" @click="collapsed = !collapsed">
               <span>{{ collapsed ? "展开" : "收起" }}</span>
@@ -134,29 +127,31 @@
 
                 <q-input
                   v-if="row.item.rule_type === 'WEIGHT_SCORE'"
-                  v-model.number="row.item.weight"
-                  type="number"
+                  v-model="row.item.weight"
+                  :error="!validWeight(row.item)"
+                  no-error-icon
+                  type="text"
+                  inputmode="numeric"
                   dense
                   outlined
                   hide-bottom-space
-                  :min="1"
                   placeholder="待分配"
-                  :max="90"
                   suffix="分"
                   class="score-input"
                 />
                 <q-input
                   v-else-if="row.isBonus"
-                  :model-value="scoreOf(row.item) ?? 0"
-                  type="number"
+                  v-model="row.item.score"
+                  :error="scoreValidation.invalidItems.has(row.item.dimension)"
+                  :placeholder="scoreValidation.invalidItems.has(row.item.dimension) ? '待设置' : '未设置'"
+                  no-error-icon
+                  type="text"
+                  inputmode="numeric"
                   dense
                   outlined
                   hide-bottom-space
-                  :min="BONUS_MIN"
-                  :max="BONUS_MAX"
                   suffix="分"
                   class="score-input"
-                  @update:model-value="(value) => onScoreInput(row, value)"
                 />
               </div>
             </div>
@@ -219,9 +214,7 @@ import { computed, ref, watch } from "vue";
 import { profileBase } from "src/util/portrait/profilePersistence";
 import PortraitValueEditor from "./PortraitValueEditor.vue";
 import {
-  BONUS_DEFAULT,
-  BONUS_MAX,
-  BONUS_MIN,
+  validWeight,
   cloneItems,
   isBonusRule,
   normalizeProfile,
@@ -407,30 +400,8 @@ function cancelEdit() {
 function onRuleChange(row) {
   const rule = ruleOf(row.item) || "DISPLAY_ONLY";
   row.isBonus = isBonusRule(rule);
-  if (rule === "WEIGHT_SCORE") {
-    setWeight(row.item, null);
-    setScore(row.item, null);
-  } else if (isBonusRule(rule)) {
-    setWeight(row.item, null);
-    if (scoreOf(row.item) === null) setScore(row.item, BONUS_DEFAULT);
-  } else {
-    setWeight(row.item, null);
-    setScore(row.item, null);
-  }
-}
-
-function onScoreInput(row, rawValue) {
-  if (rawValue === "" || rawValue === null || rawValue === undefined) {
-    setScore(row.item, null);
-    return;
-  }
-  let value = Number(rawValue);
-  if (!Number.isFinite(value)) {
-    setScore(row.item, null);
-    return;
-  }
-  value = Math.min(BONUS_MAX, Math.max(BONUS_MIN, value));
-  setScore(row.item, value);
+  setWeight(row.item, null);
+  setScore(row.item, null);
 }
 
 function onValueChange() {
@@ -440,7 +411,7 @@ function onValueChange() {
 }
 
 const weightValidation = computed(() => validateWeights(rows.value.map((r) => r.item)));
-const scoreValidation = computed(() => validateScoreTotals(rows.value.map((r) => r.item)));
+const scoreValidation = computed(() => validateScoreTotals(rows.value.map((r) => r.item), baselineItems));
 const canSave = computed(() => weightValidation.value.valid && scoreValidation.value.valid);
 
 function ruleLabel(item) {
@@ -459,8 +430,9 @@ function scoreText(item) {
     const weight = weightOf(item);
     return weight === null ? "" : `${weight} 分`;
   }
-  if (rule === "BONUS") return `+${scoreOf(item) ?? 0} 分`;
-  if (rule === "PENALTY") return `-${scoreOf(item) ?? 0} 分`;
+  if (isBonusRule(rule) && scoreOf(item) === null) return "未设置";
+  if (rule === "BONUS") return `+${scoreOf(item)} 分`;
+  if (rule === "PENALTY") return `-${scoreOf(item)} 分`;
   return "";
 }
 
@@ -499,7 +471,7 @@ function flushEdit() {
 
 /** 是否有未保存改动（聚合搜索前用来决定是否调 updateHarnessProfile） */
 function isDirty() {
-  return !sameProfileItems(rows.value.map((r) => r.item), baselineItems);
+  return (isEditing.value && !canSave.value) || !sameProfileItems(rows.value.map((r) => r.item), baselineItems);
 }
 
 /** 后端保存成功：应用重新读取到的权威画像并退出编辑态。 */
@@ -687,9 +659,10 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 12px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 .collapse-btn {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -708,6 +681,7 @@ defineExpose({
 }
 .section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -743,7 +717,8 @@ defineExpose({
   font-size: 12px;
   font-weight: 600;
   color: #0d9488;
-  white-space: nowrap;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 .weight-total.invalid {
   color: #dc2626;

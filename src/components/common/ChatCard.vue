@@ -466,9 +466,10 @@ import { fetchStream } from "src/api/chat/ChatUtil2";
 import { v4 as uuidv4 } from "uuid";
 import LoginRequiredPanel from "src/components/clients/LoginRequiredPanel.vue";
 import AIProfileActionPanel from "src/components/clients/AIProfileActionPanel.vue";
+import ProfileReloadDialog from "src/components/clients/ProfileReloadDialog.vue";
 import JobProfileCard from "src/components/clients/JobProfileCard.vue";
 import { legacyProfileFromParsed } from "src/util/portrait/legacy";
-import { isProfileCardMessage, extractProfile, normalizeProfile, sameProfileItems, validateWeights, weightHint } from "src/util/portrait/profile";
+import { isProfileCardMessage, extractProfile, normalizeProfile, sameProfileItems, validateWeights, validateScoreTotals, weightHint } from "src/util/portrait/profile";
 import { resolveWeightSearch } from "src/util/portrait/weightSearchChoice";
 import { matchesProfileBase, profileBase, resolveProfileSaveResult, shouldSaveProfile } from "src/util/portrait/profilePersistence";
 import {
@@ -909,15 +910,13 @@ function resolveCardProfile(msg) {
 
 function confirmProfileReload(base, latest, conflict) {
   return new Promise((resolve) => {
-    const versions = base?.expectedProfileVersion === latest.versionCode
-      ? `招聘系统的画像主体或状态可能已更新，当前版本为 ${latest.versionCode}。`
-      : `当前编辑版本 ${base?.expectedProfileVersion || "未知"}，招聘最新版本 ${latest.versionCode}。`;
     $q.dialog({
-      title: conflict ? "职位画像已更新" : "重新加载职位画像",
-      message: versions + "加载最新画像将放弃未保存的修改。",
-      ok: { label: "加载最新画像", color: "primary" },
-      cancel: { label: "保留当前编辑", flat: true },
-      persistent: true
+      component: ProfileReloadDialog,
+      componentProps: {
+        currentVersion: base?.expectedProfileVersion,
+        latestVersion: latest.versionCode,
+        conflict
+      }
     }).onOk(() => resolve(true)).onDismiss(() => resolve(false));
   });
 }
@@ -971,7 +970,7 @@ async function refreshCard(msg, action, suppliedData = null) {
       return false;
     }
     if (data.weightConfirmation) {
-      $q.notify({ message: "当前权重方案仍待确认，请在对话中补分或取消修改", color: "warning" });
+      $q.notify({ message: "当前评分方案仍待确认，请在对话中补分或取消修改", color: "warning" });
       return false;
     }
     // 多轮对话或手动调整可能将草稿改回招聘原值。只同步会话，不调用发布。
@@ -1581,14 +1580,17 @@ function hasPendingWeights(chatId) {
   const messages = internalMessages.value.length ? internalMessages.value : props.messages;
   const last = messages?.findLast((m) => m.weightPending != null && (!m.chatId || String(m.chatId) === String(chatId)));
   if (String(last?.weightPending) !== "true") return false;
-  $q.notify({ message: "请先在对话中补齐90分权重，或回复“取消修改”", color: "warning" });
+  $q.notify({ message: "请先在对话中确认画像评分，或回复“取消修改”", color: "warning" });
   return true;
 }
 
-function validSearchWeights(profile) {
-  const validation = validateWeights(normalizeProfile(profile).items);
-  if (!validation.valid) $q.notify({ message: weightHint(validation), color: "warning" });
-  return validation.valid;
+function validSearchScores(profile) {
+  const items = normalizeProfile(profile).items;
+  const validation = validateWeights(items);
+  const errors = validateScoreTotals(items, items).errors;
+  if (!validation.valid) errors.unshift(weightHint(validation));
+  if (errors.length) $q.notify({ message: errors.join("。"), color: "warning" });
+  return errors.length === 0;
 }
 
 async function persistProfile(msg, payload) {
@@ -1763,11 +1765,11 @@ function chooseWeightAction(confirmation, expired) {
   return new Promise((resolve) => {
     let confirmed = false;
     const dialog = $q.dialog({
-      title: expired ? "职位画像已更新" : "职位画像权重尚未确认",
+      title: expired ? "职位画像已更新" : "职位画像评分尚未确认",
       message: expired ? `${confirmation.content} 是否使用最新画像搜索？`
-        : `${confirmation.summary}。本次修改尚未生效。要放弃本次权重修改，使用招聘系统的原画像搜索吗？`,
+        : `${confirmation.summary}。本次修改尚未生效。要放弃本次评分修改，使用招聘系统的原画像搜索吗？`,
       ok: { label: expired ? "使用最新画像搜索" : "放弃修改并搜索", color: expired ? "primary" : "negative" },
-      cancel: { label: expired ? "先查看画像" : "继续调整权重", flat: true, color: "primary" },
+      cancel: { label: expired ? "先查看画像" : "继续调整评分", flat: true, color: "primary" },
       focus: "cancel"
     }).onOk(() => { confirmed = true; }).onDismiss(() => {
       if (weightDialog === dialog) weightDialog = null;
@@ -1788,7 +1790,7 @@ async function confirmWeightSearch(chatId, confirmation, profile, current, expir
       choose: async (plan) => {
         if (!(await chooseWeightAction(plan, expired)) || !current()) return false;
         // 用户确认后仍须校验正式画像。
-        return validSearchWeights(profile);
+        return validSearchScores(profile);
       },
       discard: async (planId) => (await discardWeightPlan(chatId, planId)).data,
       onDiscard: (notice) => {
@@ -1810,17 +1812,17 @@ async function confirmWeightSearch(chatId, confirmation, profile, current, expir
       if (current()) chatInput.value?.focus();
       return false;
     }
-    if (!validSearchWeights(original)) return false;
+    if (!validSearchScores(original)) return false;
     currentHarnessProfile.value = { profile: original, version: original.versionCode };
     return true;
   } catch (error) {
     if (current()) {
       const message = expired
-        ? "画像或权重方案已变化，或暂时无法核实最新版本。本次未搜索，请刷新后重试"
+        ? "画像或评分方案已变化，或暂时无法核实最新版本。本次未搜索，请刷新后重试"
         : discarded
-          ? "已放弃本次权重修改，但原画像已变化或无法核实，请刷新后重新搜索"
+          ? "已放弃本次评分修改，但原画像已变化或无法核实，请刷新后重新搜索"
           : error?.message === "WEIGHT_PLAN_CHANGED"
-            ? "权重方案已变化，请核对最新对话后重新搜索"
+            ? "评分方案已变化，请核对最新对话后重新搜索"
             : "无法确认是否已放弃修改，本次未发起搜索，请重试";
       $q.notify({ message, color: "warning" });
     }
@@ -1862,19 +1864,19 @@ async function prepareProfileForSearch(msg, chatId = msg?.chatId || currentChatI
     if (!profileCard) {
       if (isDraft(msg)) return false;
       currentHarnessProfile.value = { profile: latest, version: latest.versionCode };
-      profileReady = validSearchWeights(latest);
+      profileReady = validSearchScores(latest);
       return profileReady;
     }
     if (!(await refreshCard(msg, "search", data)) || !current()) return false;
     if (!needsProfileSave(msg, profileCard)) {
-      profileReady = validSearchWeights(resolveCardProfile(msg));
+      profileReady = validSearchScores(resolveCardProfile(msg));
       return profileReady;
     } else {
       const editedPayload = profileCard.flushEdit();
       if (!editedPayload) {
         profileReady = false;
         $q.notify({
-          message: "请检查画像权重和加减分合计后再发起搜索",
+          message: "请检查画像权重、加减分分值和合计后再发起搜索",
           color: "warning",
           timeout: 2500
         });
