@@ -207,7 +207,7 @@ test("搜索滚轮发出后中断仍能关联输入方式和请求位移", async
 });
 
 // 模拟两屏简历，记录真实拼接调用的目标区间，不依赖 BOSS 或桌面窗口。
-function simulateSearchScroll(t, mode) {
+function simulateSearchScroll(t, mode, missing = 0) {
   let now = 0, top = 0, fallback = false;
   const captures = [], inputs = [], spans = [];
   t.mock.method(Date, "now", () => now);
@@ -263,9 +263,18 @@ function simulateSearchScroll(t, mode) {
           result.scrollbarInput = { x: 5, startY: 10, endY: 15, fromScrollTop: top,
             toScrollTop: target, deltaY: target - top };
           if (target !== 28 || !["late", "stuck"].includes(mode)) {
-            top = target === 28 && mode === "reverse" ? -28 : target;
+            if (missing && target > 28) {
+              top = captures.length === 1 ? 660 - missing :
+                mode === "advance" ? 660 : 659 - missing;
+            } else {
+              top = target === 28 && mode === "reverse" ? -28 : target;
+            }
           }
         }
+      }
+      if (missing && opts.action === "scroll") {
+        result.scrollInput = { target: { frameDepth: 2, insideScroller: false },
+          fromScrollTop: top, toScrollTop: 660, deltaY: 660 - top };
       }
       if (opts.action === "wheelBy") {
         fallback = true;
@@ -303,4 +312,42 @@ test("首屏顶部有缺口时恢复原位并重截，不把缺片拼入长图",
   assert.deepEqual(inputs.slice(0, 2), [28, 0]);
   assert.deepEqual(captures, [0, 0, 0, 660]);
   assert.deepEqual(spans, [[0, 740], [740, 660]]);
+});
+
+for (const missing of [10, 70]) {
+  test(`末屏停滞剩 ${missing}px，按真实覆盖高度拼接并记录原因`, async t => {
+    const { captures, inputs, spans, rows } = simulateSearchScroll(t, "tail", missing);
+    const result = await captureBossResumeLongScreenshot(1, { logContext: context });
+    assert.equal(result.height, 1400 - missing);
+    assert.equal(result.incomplete, true);
+    assert.equal(result.totalHeight, 1400);
+    assert.deepEqual(captures, [0, 660 - missing]);
+    assert.deepEqual(spans, [[0, 740], [740, 660 - missing]]);
+    assert.deepEqual(inputs, missing === 10 ? [28, 660, 1310, 0] : [28, 660, 1250, 660, 0]);
+    const event = rows.find(row => row.step === "screenshot.capture" && row.phase === "SUCCESS");
+    assert.equal(event.reason, "TAIL_STALLED");
+    assert.equal(event.coveredHeight, 1400 - missing);
+  });
+}
+
+test("不足 95% 时仍报告滚动失败", async t => {
+  const { spans } = simulateSearchScroll(t, "tail", 71);
+  await assert.rejects(captureBossResumeLongScreenshot(1, { logContext: context }),
+    { code: "RESUME_CDP_SCROLL_FAILED" });
+  assert.deepEqual(spans, []);
+});
+
+test("达到 95% 后能继续滚动时优先截全", async t => {
+  const { spans } = simulateSearchScroll(t, "advance", 70);
+  const result = await captureBossResumeLongScreenshot(1, { logContext: context });
+  assert.equal(result.height, 1400);
+  assert.deepEqual(spans, [[0, 740], [740, 590], [1330, 70]]);
+});
+
+test("末屏复核时已停止则禁止拼接", async t => {
+  const { spans, rows } = simulateSearchScroll(t, "tail", 10);
+  await assert.rejects(captureBossResumeLongScreenshot(1, {
+    logContext: context, shouldAbort: () => rows.some(row => row.phase === "TIMEOUT")
+  }), { code: "TASK_STOPPED" });
+  assert.deepEqual(spans, []);
 });

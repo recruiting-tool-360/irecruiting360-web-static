@@ -798,7 +798,7 @@ const ATTACHMENT_SCROLL_STEP_PERCENT = 70;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-22-recommend-first-slice-v25";
+  "2026-12-23-recommend-tail-v26";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-10-attachment-scrollbar-v6";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
@@ -892,12 +892,18 @@ function isScrollerAtEnd(state) {
   );
 }
 
-export function isSearchTailStalled(state, covered, bottom) {
+// 仅在末屏无法继续推进时使用。覆盖率以已保存的连续内容计算，不能用滚动位置代替。
+const SEARCH_TAIL_ROUNDING_PX = 10;
+export function isSearchTailStalled(state, covered, previous) {
+  if (!state?.ok || !previous?.ok || !state.rect || !previous.rect ||
+      state.rect.width !== previous.rect.width || state.totalHeight !== previous.totalHeight ||
+      state.scrollerIndex !== previous.scrollerIndex) return false;
   const missing = state.totalHeight - covered;
+  const bottom = state.contentTop + state.rect.height;
   const remainingScroll = state.scrollHeight - state.clientHeight - state.scrollTop;
-  return covered > 0 && missing > 0 && missing <= 10 &&
-    state.contentTop <= covered && bottom <= covered && covered - bottom <= 10 &&
-    remainingScroll >= -1 && remainingScroll <= 10;
+  return covered > 0 && missing > 0 && covered * 100 >= state.totalHeight * 95 &&
+    state.contentTop <= covered && bottom <= covered && covered - bottom <= SEARCH_TAIL_ROUNDING_PX &&
+    remainingScroll >= -1 && remainingScroll <= missing + SEARCH_TAIL_ROUNDING_PX;
 }
 
 export async function recoverSearchFirstSlice(slice, repositionAndCapture) {
@@ -1965,6 +1971,9 @@ export async function captureBossResumeLongScreenshot(
     } while (true);
     return latest || (await read());
   };
+  const slices = [];
+  let covered = 0;
+  const stalledTail = (state) => isSearchTailStalled(state, covered, slices.at(-1)?.state);
   const scrollToContentOffset = async (contentOffset, phaseLabel) => {
     const requestedOffset = Math.max(0, Number(contentOffset) || 0);
     const before = await read();
@@ -2040,6 +2049,9 @@ export async function captureBossResumeLongScreenshot(
       ) {
         return latest;
       }
+      // 只差约一个滑块像素时，避免重复拖动把页面反向拉回。
+      if (priorityDirection > 0 && stalledTail(latest) &&
+          latest.totalHeight - covered <= SEARCH_TAIL_ROUNDING_PX) return latest;
       console.warn(
         "[任务流程] [BOSS简历长图] 优先滚动条拖动未产生有效位移，回退滚轮",
         {
@@ -2186,6 +2198,7 @@ export async function captureBossResumeLongScreenshot(
       minimumProgress,
       true
     );
+    if (expectedDirection > 0 && stalledTail(latest)) return latest;
     const failureReason =
       Math.abs(finalProgress.delta) < 1 ? "未产生位移" : "位移不足或方向异常";
     const error = new Error(
@@ -2347,9 +2360,13 @@ export async function captureBossResumeLongScreenshot(
     error.code = lastCode;
     throw error;
   };
-  const slices = [];
+  const captureNextSlice = async (label) => {
+    const position = await scrollToContentOffset(Math.max(0, covered - 80), label);
+    // 无新增像素时只传递测量结果做末屏复核，不将其加入分片。
+    if (stalledTail(position)) return { state: position };
+    return captureStableSlice(SLICE_RENDER_TIMEOUT_MS, label);
+  };
   let initialScrollTop = null;
-  let covered = 0;
   let bottomAdjustAttempt = 0;
   try {
     // 先记录调用前位置，再把滚动容器恢复到顶部，保证第一条带从内容 0 开始；
@@ -2412,8 +2429,7 @@ export async function captureBossResumeLongScreenshot(
       if (index === 0 && reuseFirstSlice) {
         slice = initial;
       } else {
-        await scrollToContentOffset(Math.max(0, covered - 80), phaseLabel);
-        slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, phaseLabel);
+        slice = await captureNextSlice(phaseLabel);
       }
       if (index === 0) {
         slice = await recoverSearchFirstSlice(slice, async () => {
@@ -2433,7 +2449,7 @@ export async function captureBossResumeLongScreenshot(
       );
       const strategies = ["compact"];
       while (
-        (state.contentTop > covered || bottom <= covered) &&
+        (state.contentTop > covered || bottom <= covered) && !stalledTail(state) &&
         bottomAdjustAttempt < strategies.length &&
         state.totalHeight > bottom
       ) {
@@ -2444,17 +2460,14 @@ export async function captureBossResumeLongScreenshot(
         if (!adjusted?.viewportAdjustment) break;
         bottomAdjustAttempt++;
         captureStage = "BOTTOM_ADJUST";
-        await scrollToContentOffset(Math.max(0, covered - 80), `${phaseLabel} 回退修正`);
-        slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, `${phaseLabel} 回退修正后`);
+        slice = await captureNextSlice(`${phaseLabel} 回退修正`);
         state = slice.state;
         bottom = Math.min(
           state.totalHeight,
           state.contentTop + state.rect.height
         );
       }
-      const acceptTail = slices.length > 0 && state.rect.width === slices[0].state.rect.width &&
-        state.totalHeight === slices[slices.length - 1].state.totalHeight &&
-        isSearchTailStalled(state, covered, bottom);
+      const acceptTail = stalledTail(state);
       if (!acceptTail && (state.contentTop > covered || bottom <= covered)) {
         const failureDetails = {
           covered,
@@ -2538,9 +2551,7 @@ export async function captureBossResumeLongScreenshot(
         const last = await read();
         if (!last?.ok) throw new Error(last?.code || "RESUME_DETAIL_CLOSED");
         if (acceptTail) {
-          const lastBottom = last.contentTop + last.rect.height;
-          if (last.totalHeight !== state.totalHeight || last.rect.width !== state.rect.width ||
-              !isSearchTailStalled(last, covered, Math.min(last.totalHeight, lastBottom))) continue;
+          if (!stalledTail(last)) continue;
           console.info("[任务流程] [BOSS简历长图] 末页滚动停滞，按实际覆盖高度拼接", {
             covered, missingPixels: last.totalHeight - covered
           });
@@ -2552,7 +2563,14 @@ export async function captureBossResumeLongScreenshot(
         captureStage = "STITCH";
         const result = await stitchResumeSlices(slices, covered);
         checkStopped();
+        if (acceptTail) {
+          result.incomplete = true;
+          result.partialReason = "TAIL_STALLED";
+          result.capturedHeight = covered;
+          result.totalHeight = last.totalHeight;
+        }
         runtimeEvent("search", "screenshot.capture", "SUCCESS", {
+          reason: result.partialReason,
           ...captureContext(), ...scrollMetrics(last), durationMs: Date.now() - captureStartedAt,
           coveredHeight: covered, sliceCount: result.sliceCount
         });
