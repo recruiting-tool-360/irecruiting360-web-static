@@ -205,3 +205,102 @@ test("搜索滚轮发出后中断仍能关联输入方式和请求位移", async
   assert.equal(inputs[1].inputMode, "native");
   assert.equal(inputs[1].inputEventCount, 6);
 });
+
+// 模拟两屏简历，记录真实拼接调用的目标区间，不依赖 BOSS 或桌面窗口。
+function simulateSearchScroll(t, mode) {
+  let now = 0, top = 0, fallback = false;
+  const captures = [], inputs = [], spans = [];
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (done, ms) => { now += ms; done(); });
+  const previous = { Image: globalThis.Image, document: globalThis.document };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  globalThis.Image = class {
+    constructor() {
+      this.naturalWidth = 500;
+      this.naturalHeight = 740;
+    }
+    async decode() {}
+  };
+  globalThis.document = { createElement: () => ({
+    getContext: () => ({
+      fillRect() {},
+      drawImage(...args) {
+        if (args.length === 9) spans.push([args[6], args[8]]);
+      },
+      getImageData: () => ({ data: [0, 0, 0, 255, 255, 255, 255, 255] })
+    }),
+    toDataURL: () => "data:image/png;base64,AAAA"
+  }) };
+  const rows = setup(t, {
+    sendCdp: async () => ({ ok: true }),
+    captureTab: async () => {
+      captures.push(top);
+      return { ok: true, data: { base64: "AAAA" } };
+    },
+    evalOnTab: async ({ code }) => {
+      const opts = JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
+      if (fallback && mode === "late") {
+        top = 28.8;
+        fallback = false;
+      }
+      const result = {
+        ok: true, scrollerClass: "resume-detail-wrap", scrollerIndex: 4,
+        scrollTop: top, scrollHeight: 1400, clientHeight: 740, scrollerRange: 660,
+        readiness: { layoutReady: true, viewportReady: true },
+        rect: { width: 500, height: 740 }, totalHeight: 1400,
+        contentTop: mode === "gap" && captures.length < 2 ? 5 : Math.round(top),
+        signature: String(top), rootBounds: { top: mode === "static" ? 0 : -top }
+      };
+      if (opts.action === "scrollbar") {
+        const target = opts.targetScrollTop ?? opts.contentOffset;
+        inputs.push(target);
+        if (target !== top) {
+          result.scrollbarInput = { x: 5, startY: 10, endY: 15, fromScrollTop: top,
+            toScrollTop: target, deltaY: target - top };
+          if (target !== 28 || !["late", "stuck"].includes(mode)) {
+            top = target === 28 && mode === "reverse" ? -28 : target;
+          }
+        }
+      }
+      if (opts.action === "wheelBy") {
+        fallback = true;
+        result.scrollInput = { target: { frameDepth: 2, insideScroller: false } };
+      }
+      return { ok: true, result };
+    }
+  });
+  return { captures, inputs, spans, rows };
+}
+
+for (const mode of ["normal", "late"]) {
+  test("验证下滚后直接拼接首屏，包含 iframe 跳过滚轮后的迟到位移 " + mode, async t => {
+    const { captures, inputs, spans } = simulateSearchScroll(t, mode);
+    const result = await captureBossResumeLongScreenshot(1, { logContext: context });
+    assert.equal(result.sliceCount, 2);
+    assert.deepEqual(captures, [0, 660]);
+    assert.deepEqual(inputs.slice(0, 2), [28, 660]);
+    assert.deepEqual(spans, [[0, 740], [740, 660]]);
+  });
+}
+
+for (const mode of ["static", "reverse", "stuck"]) {
+  test("内容未跟随、反向或无位移不能通过验证 " + mode, async t => {
+    const { spans } = simulateSearchScroll(t, mode);
+    await assert.rejects(captureBossResumeLongScreenshot(1, { logContext: context }),
+      { code: "RESUME_SCROLLER_VERIFICATION_FAILED" });
+    assert.deepEqual(spans, []);
+  });
+}
+
+test("首屏顶部有缺口时恢复原位并重截，不把缺片拼入长图", async t => {
+  const { captures, inputs, spans } = simulateSearchScroll(t, "gap");
+  await captureBossResumeLongScreenshot(1, { logContext: context });
+  assert.deepEqual(inputs.slice(0, 2), [28, 0]);
+  assert.deepEqual(captures, [0, 0, 0, 660]);
+  assert.deepEqual(spans, [[0, 740], [740, 660]]);
+});

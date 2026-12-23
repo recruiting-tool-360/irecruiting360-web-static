@@ -1,5 +1,33 @@
 # AI 编码摘要索引
 
+- [多轮权重确认与主动展示画像](../../ai_log/huang218/2026-12-23-004-chat-profile.md)，覆盖草稿、补分、均分与重复查看。
+
+- [重新搜索配置卡展示画像版本](../../ai_log/huang218/2026-12-23-003-retry-profile-version.md)，两种配置卡均已本地验证。
+
+- [限定画像版本保护范围](../../ai_log/huang218/2026-12-23-002-ihire-profile-guard.md)，仅 i 快招代理执行校验，待联调。
+
+- [职位画像相同内容不升版](../../ai_log/huang218/2026-12-23-001-profile-equality.md)，本地验证记录见详细日志，待联调。
+
+- [待确认方案版本校验与自动搜索](../../ai_log/huang218/2026-12-22-009-weight-version.md)，待联调。
+
+- [搜索前确认是否放弃权重修改](../../ai_log/huang218/2026-12-22-008-weight-search-choice.md)，待联调。
+
+- [职位画像权重确认](../../ai_log/huang218/2026-12-22-007-profile-weight-confirmation.md)，待联调。
+
+- [职位画像版本校验](../../ai_log/huang218/2026-12-22-006-profile-version-guard.md)，待联调。
+
+## 2026-12-22
+
+- [职位画像规则与搜索保存](../../ai_log/huang218/2026-12-22-005-profile-rules.md)，本地验证通过，待招聘联调。
+
+- [取消连续失败自动停止](../../ai_log/huang218/2026-12-22-004-remove-collection-limit.md)，保留失败统计、结束提示和既有安全停止条件。
+
+- [简历采集失败保护](../../ai_log/huang218/2026-12-22-003-collection-failure-guard.md)，统计与提示本地验证通过，待真实渠道联调。
+
+- [推荐简历首屏复用与延迟位移](../../ai_log/huang218/2026-12-22-002-search-first-slice.md)，365 项测试通过，待桌面联调。
+
+- [搜索预筛与任务结束](../../ai_log/huang218/2026-12-22-001-search-prefilter-finish.md)，本地验证完成，待联调。
+
 ## 2026-12-21
 
 - [后台登录监视焦点保护](../../ai_log/huang218/2026-12-21-005-boss-monitor-focus.md) 记录定时刷新、页签恢复和登录监听的验证结果。

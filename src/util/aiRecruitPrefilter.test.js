@@ -376,3 +376,23 @@ test("retryable batch-number failures return immediately without SSE grace wait"
   assert.equal(outcome.error, submitError);
   assert.ok(Date.now() - startedAt < 1_000);
 });
+
+test("停止任务立即取消预筛等待并移除 SSE 监听", async () => {
+  const controller = new AbortController();
+  const listeners = new Set();
+  const pending = runAiRecruitPrefilterBatch({
+    ...expected,
+    signal: controller.signal,
+    submit: async () => {},
+    waitForCompletion: options => waitForAiRecruitPrefilterBatchEvent({
+      ...options,
+      subscribe: listener => listeners.add(listener),
+      unsubscribe: listener => listeners.delete(listener)
+    })
+  });
+  assert.equal(listeners.size, 1);
+  controller.abort();
+  const outcome = await pending;
+  assert.equal(outcome.received, false);
+  assert.equal(listeners.size, 0);
+});

@@ -1,6 +1,30 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-21
+最后更新：2026-12-23
+
+## 多轮权重确认与主动展示画像
+
+流式和静态响应增加布尔字段 `showProfileCard` 和 `profileDraft`，分别表示主动展示、展示的是本地草稿。历史 Map 使用字符串形式的 `showProfileCard`，未发布草稿沿用 `profileChanged`。旧消息仍支持 `[&AI_SEARCH&]`。内部权重方案不返回前端。
+
+## 待确认方案版本校验与自动搜索
+
+画像接口可返回 weightExpiry 失效提示或 weightCheckError 校验失败提示。静态和流式聊天返回 weightExpired，失效时 positionProfile 为最新画像，profileChanged、weightPending 和 searchReady 均为 false。历史响应已含失效消息，按消息 ID 去重。无需数据库迁移。
+
+## 搜索前确认是否放弃权重修改
+
+GET `/ihire/chat/refreshHarnessProfile` 返回的 `data.weightConfirmation` 在有待确认方案时含 `id` 和 `summary`。POST `/ihire/chat/discardWeightPlan` 传查询参数 `chatId` 和 `planId`。成功返回助手消息，其中 `weightPending` 是字符串 `false`。方案不匹配、无权访问或并发更新返回空对象，客户端停止本次搜索。无需数据库迁移。
+
+## 职位画像权重确认
+
+流式及静态聊天响应新增布尔字段 `weightPending`，会话历史中为字符串。按会话取最近一次明确的状态，忽略无此字段的任务消息。待确认时 `profileChanged` 和 `searchReady` 均为 false。
+
+## 职位画像版本校验
+
+编辑基线由画像主体 ID、版本编码及状态组成。i快招提交 expectedProfileId、expectedProfileVersion 和 expectedProfileStatus，由招聘 i 快招代理读取平台当前画像比较，平台保存协议保持不变。CANDIDATE 和 PUBLISHED 分开校验，无需新增数据库字段。
+
+## 职位画像规则与搜索保存
+
+职位画像的 structured 和 tagContent 仅包含已有维度。标签的 rule_type 支持六种规则，weight 表示权重，score 表示加扣分。空标签组表示缺失，明确选择「不限」的维度保留。
 
 ## 简历滚动事件
 
@@ -231,3 +255,7 @@ system.power 事件的 phase 为 LOCK_SCREEN、UNLOCK_SCREEN、SUSPEND 或 RESUM
 JSONL 运行事件 collection/jobs.rights/RESULT 的 collectionId、batchNo（从 1 开始）对应追加的 jobs.raw 行。后者包含整行 raw、reason、rightsSource、rawRightsSource 和 rightsPagePath。reason 区分 VIEW_RIGHTS_URL_MISSING、OUTER_URL_INVALID、H5_URL_MISSING、INNER_URL_INVALID、UNSUPPORTED_RIGHTS_PATH、PURCHASED 和 ACCOUNT_POOL。
 
 RuntimeLogFilter 在 start、end、taskId 之外支持可选 jobBatch，含 collectionId、capturedAt 和 rows。仅在支持此能力、无任务筛选且时间命中左闭右开范围时附带。每条 raw 保留接口原始对象，外层元数据由共享格式化函数构造。
+
+## 2026-12-22 推荐简历采集统计与提示
+
+任务内存字段 collectionStats 包含 success、failed 和分阶段 failures。统计仅覆盖实际采集，成功表示上传成功，不代表评分达标。渠道完成沿用 errorCode、errorMessage。RESUME_COLLECTION_FAILED 对应 FAILED，RESUME_COLLECTION_PARTIAL 对应 COMPLETED。无表结构变更。

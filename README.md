@@ -1,6 +1,24 @@
 # irecruiting360-web-static
 
+[多轮权重确认与主动展示画像](docs/requirements/huang218/083-chat-profile.md) 聊天接口新增 `showProfileCard` 和 `profileDraft`，允许用户直接查看职位画像。前后端配套发布，无数据库迁移。
+
+[职位画像相同内容不升版](docs/requirements/huang218/081-profile-equality.md) JobProfileCard 按维度、有效分值、展示内容和选项比较。ChatCard 在保存或搜索时识别与同一正式版本相同的草稿，跳过招聘发布。手动改回正式值时同步会话。
+
+[待确认方案版本校验与自动搜索](docs/requirements/huang218/080-weight-version.md) 自动搜索只使用招聘当前生效画像。会话打开、手动刷新、补分和搜索时核验待确认方案，过期后显示新版并提示。
+
+[搜索前确认是否放弃权重修改](docs/requirements/huang218/079-weight-search-choice.md) 待确认时可继续调整权重或放弃本次修改并按招聘正式画像搜索。重搜及增量搜索沿用原任务类型。
+
+[职位画像权重确认](docs/requirements/huang218/078-profile-weight-confirmation.md) 卡片切换规则时保留其他维度的分值，新权重项留空。实时提示欠缺或超出的分值，未填、非正整数或合计不等于 90 分时禁止保存和发起搜索。
+
+[职位画像版本校验](docs/requirements/huang218/077-profile-version-guard.md)
+
+当前画像卡打开时展示招聘最新正式画像，较早的卡片按历史消息展示。刷新、编辑和发起搜索前只读查询。保存与草稿发布使用原始版本，冲突后保留编辑或确认加载最新，停止本次操作。切换会话后丢弃旧请求结果。
+
+先部署招聘后端 i 快招代理，再协调发布 i 快招后端和 Web。i 快招调用代理 save-checked，代理沿用平台原 /profile/save 接口，无需发布画像平台。旧请求缺少基线时拒绝保存。
+
 i 快招智能招聘助手的前端与桌面客户端工程。Web SPA 负责招聘搜索、AI 对话与画像、简历任务、反馈结果和客户端唤起；Electron 客户端负责桌面壳层、招聘站点标签、登录态桥接、自动化和客户端更新。
+
+[职位画像规则与搜索保存](docs/requirements/huang218/076-profile-rules.md) 支持六类标签规则。已有画像未编辑时跳过保存，聊天新画像依据 `profileChanged` 首次发布。
 
 ## 职位快照版本
 

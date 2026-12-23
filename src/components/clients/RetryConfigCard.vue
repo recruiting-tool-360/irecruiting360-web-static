@@ -41,6 +41,7 @@
         />
       </svg>
       <span class="rcc-title">{{ titleText }}</span>
+      <span v-if="profileVersion" class="rcc-profile-version">画像版本 {{ profileVersion }}</span>
     </div>
 
     <!-- 描述（teal 色调） -->
@@ -303,6 +304,7 @@ import {
 import { isElectronClient } from "src/util/openChannelLoginUrl";
 
 const props = defineProps({
+  profileVersion: { type: String, default: "" },
   cardData: {
     type: Object,
     required: true
@@ -996,9 +998,22 @@ $neutral-800: #262626;
 /* flex items-center space-x-2 text-primary-600 mb-2 */
 .rcc-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   color: $primary-600;
+}
+.rcc-profile-version {
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid #8fe2d5;
+  border-radius: 999px;
+  background: #ecfdf9;
+  color: #0d9488;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }
 .rcc-icon-zap {
   /* w-5 h-5 */

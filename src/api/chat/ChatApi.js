@@ -118,6 +118,19 @@ export const createChat = (conversationHistoryList) => {
 }
 
 
+export const refreshHarnessProfile = (chatId, discardDraft = false) => request({
+  url: discardDraft ? '/ihire/chat/discardHarnessProfileDraft' : '/ihire/chat/refreshHarnessProfile',
+  method: discardDraft ? 'POST' : 'GET',
+  params: { chatId }
+})
+
+// 仅撤销聊天中的本轮权重方案，不丢弃其他草稿或发布画像。
+export const discardWeightPlan = (chatId, planId) => request({
+  url: '/ihire/chat/discardWeightPlan',
+  method: 'POST',
+  params: { chatId, planId }
+})
+
 const HARNESS_PROFILE_SOURCE = "IHIRE_CHAT_PROFILE_EDIT";
 
 function firstArray(...values) {
@@ -143,6 +156,9 @@ export function buildUpdateHarnessProfilePayload(data = {}) {
   return {
     chatId: data?.chatId,
     source: HARNESS_PROFILE_SOURCE,
+    expectedProfileId: data.expectedProfileId,
+    expectedProfileVersion: data.expectedProfileVersion,
+    expectedProfileStatus: data.expectedProfileStatus,
     profile: {
       structured: firstArray(
         profile.structured,
@@ -159,7 +175,7 @@ export function buildUpdateHarnessProfilePayload(data = {}) {
  * 保存职位画像（基础评估标准）。
  *
  * 后端约定：
- *   - 请求体为 { chatId, source, profile: { structured, tagContent } }
+ *   - 请求包含编辑时的主体 ID、版本编码、版本状态以及完整画像
  *   - structured / tagContent 直接传数组（不是 JSON 字符串）
  *   - 完整对象原样回写，只改 rule_type / weight / display_value / dataTypeValue
  *   - source 固定 IHIRE_CHAT_PROFILE_EDIT

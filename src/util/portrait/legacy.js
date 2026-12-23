@@ -2,9 +2,9 @@ import { DIMENSIONS, STRUCTURE_TYPE } from "./dimensions";
 
 /**
  * 老数据兼容：`harnessPositionProfile.profile` 还没返回时，用 `[&AI_SEARCH&]`
- * 里解析出来的老结构（parseAISearchJD 返回值）映射成 13 维画像。
+ * 里解析出来的老结构（parseAISearchJD 返回值）映射成画像。
  *
- * 只映射语义能对上的字段，映射不到的维度交给 normalizeProfile 补「不限」。
+ * 只映射语义能对上的字段，忽略映射不到的维度。
  * 这里产出的 display_value 没有 dataTypeValue（老数据本来就没有 id）。
  */
 const LEGACY_VALUE_GETTERS = {

@@ -798,7 +798,7 @@ const ATTACHMENT_SCROLL_STEP_PERCENT = 70;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-09-recommend-frame-viewport-v24";
+  "2026-12-22-recommend-first-slice-v25";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-10-attachment-scrollbar-v6";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
@@ -1630,7 +1630,7 @@ export async function captureBossResumeLongScreenshot(
     );
     return visible;
   };
-  const verifyResumeDetailScroller = async () => {
+  const verifyResumeDetailScroller = async (initial) => {
     const before = await read();
     if (!before?.ok || !isDetailScrollerReady(before)) {
       const error = new Error(
@@ -1658,7 +1658,7 @@ export async function captureBossResumeLongScreenshot(
           scrollerClass: before.scrollerClass,
         }
       );
-      return before;
+      return false;
     }
     const forwardRoom = Math.max(0, range - fromScrollTop);
     const direction = forwardRoom >= 1 ? 1 : -1;
@@ -1678,31 +1678,42 @@ export async function captureBossResumeLongScreenshot(
     const targetScrollTop = fromScrollTop + direction * delta;
     let after = null;
     let restored = null;
+    let reuseFirstSlice = false;
     let verificationError = null;
     let scrollOperationError = null;
     let verificationInputMode = null;
     let verificationScrollbarInput = null;
     try {
-      const verifyAfterState = () => {
-        const actualDelta = Number(after?.scrollTop) - fromScrollTop;
-        const rootShift =
-          Number(after?.rootBounds?.top) - Number(before.rootBounds?.top);
-        return {
-          actualDelta,
-          rootShift,
-          moved: Math.abs(actualDelta) >= 1,
-          visualMatched: Math.abs(rootShift + actualDelta) <= 4,
-          stillVisible: after?.ok === true,
-        };
+      // 输入已发送不代表页面已完成合成。连续两次读到同一有效位置后才采用。
+      const sampleMovement = async () => {
+        const deadline = Date.now() + SCROLL_SETTLE_TIMEOUT_MS;
+        let previous = null;
+        let verification;
+        let samples = 0;
+        let confirming = false;
+        do {
+          samples++;
+          await sleep(RESUME_SCROLLER_POLL_MS);
+          after = await read();
+          const actualDelta = Number(after?.scrollTop) - fromScrollTop;
+          const rootShift = Number(after?.rootBounds?.top) - Number(before.rootBounds?.top);
+          const valid = after?.ok === true && after.scrollerIndex === before.scrollerIndex &&
+            direction * actualDelta >= 1 && Math.abs(rootShift + actualDelta) <= 4;
+          verification = {
+            actualDelta, rootShift, moved: Math.abs(actualDelta) >= 1,
+            stable: valid && previous !== null && previous.signature === after.signature
+          };
+          if (confirming) break;
+          previous = valid ? after : null;
+          // 后台定时器可能被节流，最后一次才看到位移时再给一次确认机会。
+          if (!verification.stable && samples >= 2 && Date.now() >= deadline) {
+            if (!valid) break;
+            confirming = true;
+          }
+        } while (!verification.stable);
+        return verification;
       };
-      let verification = {
-        actualDelta: 0,
-        rootShift: 0,
-        moved: false,
-        visualMatched: true,
-        stillVisible: true,
-      };
-
+      let verification;
       try {
         const dragState = await read({
           action: "scrollbar",
@@ -1714,18 +1725,17 @@ export async function captureBossResumeLongScreenshot(
           verificationScrollbarInput = dragState.scrollbarInput;
           verificationInputMode =
             dragState.inputDispatchMode || "scrollbar-drag";
-          await sleep(RESUME_SCROLLER_POLL_MS);
-          after = await read();
-          verification = verifyAfterState();
+          verification = await sampleMovement();
         }
       } catch (error) {
+        if (error?.code === "TASK_STOPPED") throw error;
         console.warn("[任务流程] [BOSS简历长图] 滚动条优先验证失败，回退滚轮", {
           targetScrollTop,
           message: error?.message || String(error),
         });
       }
 
-      if (!verification.moved) {
+      if (!verification?.moved) {
         console.warn(
           "[任务流程] [BOSS简历长图] 滚动条未推动外层滚动器，改用滚轮",
           {
@@ -1738,57 +1748,57 @@ export async function captureBossResumeLongScreenshot(
           deltaY: targetScrollTop - fromScrollTop,
           reason: "verify-forward-wheel-fallback",
         });
-        verificationInputMode = movedState.inputDispatchMode || null;
-        if (verificationInputMode === "blocked-by-iframe") {
-          after = before;
-        } else {
-          await sleep(RESUME_SCROLLER_POLL_MS);
-          after = await read();
-        }
-        verification = verifyAfterState();
+        // iframe 命中时未派发滚轮，但前一次拖动可能刚刚生效。
+        const blocked = movedState.inputDispatchMode === "blocked-by-iframe";
+        verification = await sampleMovement();
+        if (!blocked || !verification.stable) verificationInputMode = movedState.inputDispatchMode;
       }
 
-      if (
-        !verification.moved ||
-        !verification.visualMatched ||
-        !verification.stillVisible
-      ) {
+      if (!verification.stable) {
         verificationError = new Error(
-          `详情滚动器验证失败 moved=${verification.moved} ` +
-            `visualMatched=${verification.visualMatched} ` +
-            `visible=${verification.stillVisible} ` +
-            `actualDelta=${verification.actualDelta} rootShift=${verification.rootShift}`
+          `详情滚动器验证失败 actualDelta=${verification.actualDelta} rootShift=${verification.rootShift}`
         );
         verificationError.code = "RESUME_SCROLLER_VERIFICATION_FAILED";
+      } else {
+        // initial 已通过截图前后签名和非空检查。验证期间换容器或布局改变则重新截取。
+        reuseFirstSlice = direction > 0 && initial.contentTop === 0 &&
+          initial.signature === before.signature && initial.scrollerIndex === before.scrollerIndex &&
+          initial.rect.width === after.rect.width && initial.totalHeight === after.totalHeight &&
+          initial.clientHeight === after.clientHeight && initial.scrollHeight === after.scrollHeight &&
+          initial.diagnostics?.selectedFrameUrl === after.diagnostics?.selectedFrameUrl &&
+          initial.diagnostics?.selectedCanvasBitmap?.width === after.diagnostics?.selectedCanvasBitmap?.width &&
+          initial.diagnostics?.selectedCanvasBitmap?.height === after.diagnostics?.selectedCanvasBitmap?.height;
       }
     } catch (error) {
       scrollOperationError = error;
     }
 
-    try {
-      if (after && Math.abs(Number(after.scrollTop) - fromScrollTop) >= 1) {
-        await read({
-          action: "scrollbar",
-          targetScrollTop: fromScrollTop,
-          reason: "verify-restore-scrollbar",
-          dragSteps: 1,
-        });
-        await sleep(RESUME_SCROLLER_POLL_MS);
-      }
-      restored = await read();
-      if (Math.abs(Number(restored?.scrollTop) - fromScrollTop) > 2) {
-        console.warn("[任务流程] [BOSS简历长图] 滚动器验证后恢复位置失败", {
+    if (!reuseFirstSlice) {
+      try {
+        if (after && Math.abs(Number(after.scrollTop) - fromScrollTop) >= 1) {
+          await read({
+            action: "scrollbar",
+            targetScrollTop: fromScrollTop,
+            reason: "verify-restore-scrollbar",
+            dragSteps: 1,
+          });
+          await sleep(RESUME_SCROLLER_POLL_MS);
+        }
+        restored = await read();
+        if (Math.abs(Number(restored?.scrollTop) - fromScrollTop) > 2) {
+          console.warn("[任务流程] [BOSS简历长图] 滚动器验证后恢复位置失败", {
+            expectedScrollTop: fromScrollTop,
+            actualScrollTop: restored?.scrollTop,
+          });
+        }
+      } catch (error) {
+        console.warn("[任务流程] [BOSS简历长图] 滚动器验证后恢复异常", {
           expectedScrollTop: fromScrollTop,
-          actualScrollTop: restored?.scrollTop,
+          message: error?.message || String(error),
         });
-      }
-    } catch (error) {
-      console.warn("[任务流程] [BOSS简历长图] 滚动器验证后恢复异常", {
-        expectedScrollTop: fromScrollTop,
-        message: error?.message || String(error),
-      });
-      if (!scrollOperationError && !verificationError) {
-        scrollOperationError = error;
+        if (!scrollOperationError && !verificationError) {
+          scrollOperationError = error;
+        }
       }
     }
 
@@ -1847,7 +1857,7 @@ export async function captureBossResumeLongScreenshot(
       rootShift: after.rootBounds?.top - before.rootBounds?.top,
       restoredScrollTop: restored?.scrollTop
     });
-    return restored;
+    return reuseFirstSlice;
   };
   const scrollProgressed = (delta, expectedDirection, minimumProgress = 1) => {
     if (expectedDirection > 0) return delta >= minimumProgress;
@@ -2378,10 +2388,9 @@ export async function captureBossResumeLongScreenshot(
     captureStage = "FIRST_PROBE";
     const initial = await captureStableSlice(INITIAL_RENDER_TIMEOUT_MS, "首屏");
     captureStage = "VERIFY_SCROLLER";
-    await verifyResumeDetailScroller();
-    await sleep(180);
+    const reuseFirstSlice = await verifyResumeDetailScroller(initial.state);
     if (initialScrollTop === null) initialScrollTop = initial.state.scrollTop;
-    if (initialScrollTop > 0) {
+    if (!reuseFirstSlice && initialScrollTop > 0) {
       console.log(
         `[任务流程] [BOSS简历长图] 恢复首屏起点前先回到顶部 scrollTop=${initialScrollTop}`
       );
@@ -2399,8 +2408,13 @@ export async function captureBossResumeLongScreenshot(
         nextContentOffset: Math.max(0, covered - 80),
         initialScrollTop,
       });
-      await scrollToContentOffset(Math.max(0, covered - 80), phaseLabel);
-      let slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, phaseLabel);
+      let slice;
+      if (index === 0 && reuseFirstSlice) {
+        slice = initial;
+      } else {
+        await scrollToContentOffset(Math.max(0, covered - 80), phaseLabel);
+        slice = await captureStableSlice(SLICE_RENDER_TIMEOUT_MS, phaseLabel);
+      }
       if (index === 0) {
         slice = await recoverSearchFirstSlice(slice, async () => {
           console.info("[任务流程] [BOSS简历长图] 首片顶部有缺口，重新定位并截图", {

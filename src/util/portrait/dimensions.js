@@ -1,11 +1,11 @@
 /**
- * 职位画像：13 个固定评估维度。
+ * 职位画像：支持的评估维度。
  *
  * 约定（与后端/参考实现 ihraas 对齐）：
- *   - 只展示这 13 个，接口缺哪个就补「不限」，不允许新增/删除
- *   - structureType：1=结构化（可选 6 种规则），2=标签化（固定仅展示）
+ *   - 只展示画像已有维度，不允许新增/删除
+ *   - structureType：1=结构化，2=标签化，均可选 6 种规则
  *   - dataType：调用 /ihire/profile/knowledge/search 时传给后端的 dataType
- *   - defaultRule：接口没返回该维度时使用的默认规则类型
+ *   - defaultRule：接口没返回规则时使用的默认规则类型
  */
 export const WEIGHT_TOTAL = 90;
 export const UNLIMITED_TEXT = "不限";

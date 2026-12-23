@@ -1,5 +1,5 @@
 <!--
-  职位画像卡（13 个固定维度）
+  职位画像卡（仅已有维度）
   - 展示态：基础评估标准 + 规则类型 + 分数
   - 编辑态：左侧规则类型、中间值、右侧权重 / 加减分
   - 编辑只改本地，保存时 emit save；聚合搜索前可调 flushEdit() 自动提交
@@ -13,11 +13,17 @@
         <span v-if="version" class="profile-version">{{ version }}</span>
       </div>
       <div class="header-actions">
+        <button v-if="current" class="hdr-btn" type="button"
+          :disabled="busy || savePending" @click="emit('refresh')">
+          <q-spinner v-if="busy" size="13px" />
+          <q-icon v-else name="refresh" size="14px" />
+          <span>刷新</span>
+        </button>
         <template v-if="isEditing">
           <button
             class="hdr-btn"
             type="button"
-            :disabled="savePending"
+            :disabled="savePending || busy"
             @click="cancelEdit"
           >
             取消
@@ -25,7 +31,7 @@
           <button
             class="hdr-save"
             type="button"
-            :disabled="!canSave || savePending"
+            :disabled="!canSave || savePending || busy"
             @click="saveEdit"
           >
             <q-icon name="save" size="13px" />
@@ -37,7 +43,7 @@
             <q-icon name="content_copy" size="13px" />
             <span>复制</span>
           </button>
-          <button v-if="editable" class="hdr-btn" type="button" :disabled="!enabled" @click="startEdit">
+          <button v-if="editable" class="hdr-btn" type="button" :disabled="!enabled || busy" @click="emit('edit')">
             <q-icon name="edit" size="13px" />
             <span>编辑</span>
           </button>
@@ -80,7 +86,7 @@
               <template v-if="canSave">权重合计 {{ weightValidation.sum }}/90</template>
               <template v-else>
                 <span v-if="!weightValidation.valid">
-                  权重评分合计需等于90分，当前{{ weightValidation.sum }}分
+                  {{ weightHint(weightValidation) }}
                 </span>
                 <span v-if="!scoreValidation.bonusValid">
                   加分项合计不能超过10分，当前{{ scoreValidation.bonusSum }}分
@@ -99,9 +105,9 @@
 
         <div v-show="!collapsed" class="profile-content">
         <!-- ================= 编辑态 ================= -->
-        <div v-if="isEditing" class="edit-panel">
+        <div v-if="isEditing" class="edit-panel" :inert="busy || savePending ? '' : null">
           <div class="edit-grid">
-            <div v-for="row in structuredRows" :key="row.dimension.key" class="edit-field">
+            <div v-for="row in rows" :key="row.dimension.key" class="edit-field">
               <div class="field-label">{{ row.dimension.label }}</div>
               <div class="field-controls">
                 <q-select
@@ -133,11 +139,11 @@
                   dense
                   outlined
                   hide-bottom-space
-                  :min="0"
+                  :min="1"
+                  placeholder="待分配"
                   :max="90"
                   suffix="分"
                   class="score-input"
-                  @update:model-value="() => onWeightInput(row)"
                 />
                 <q-input
                   v-else-if="row.isBonus"
@@ -153,21 +159,6 @@
                   @update:model-value="(value) => onScoreInput(row, value)"
                 />
               </div>
-            </div>
-          </div>
-
-          <div class="edit-tag-list">
-            <div v-for="row in tagRows" :key="row.dimension.key" class="edit-field edit-field--full">
-              <div class="field-label">
-                <span>{{ row.dimension.label }}</span>
-                <span class="rule-static">仅展示</span>
-              </div>
-              <PortraitValueEditor
-                :dimension="row.dimension"
-                :item="row.item"
-                class="value-editor value-editor--full"
-                @change="onValueChange"
-              />
             </div>
           </div>
 
@@ -197,6 +188,10 @@
             <div class="tag-title">
               <q-icon :name="tagIcon(row)" size="15px" class="tag-icon" />
               <span>{{ row.dimension.label }}</span>
+              <span class="rule-badge" :class="'rule-badge--' + ruleClass(row.item)">
+                {{ ruleLabel(row.item) }}
+              </span>
+              <span v-if="scoreText(row.item)" class="score-text">{{ scoreText(row.item) }}</span>
             </div>
             <div class="tag-chips">
               <span
@@ -221,6 +216,7 @@
 
 <script setup>
 import { computed, ref, watch } from "vue";
+import { profileBase } from "src/util/portrait/profilePersistence";
 import PortraitValueEditor from "./PortraitValueEditor.vue";
 import {
   BONUS_DEFAULT,
@@ -229,7 +225,8 @@ import {
   cloneItems,
   isBonusRule,
   normalizeProfile,
-  redistributeWeights,
+  sameProfileItems,
+  weightHint,
   ruleOf,
   scoreOf,
   setScore,
@@ -257,6 +254,8 @@ const props = defineProps({
     type: String,
     default: ""
   },
+  current: Boolean,
+  busy: Boolean,
   editable: {
     type: Boolean,
     default: false
@@ -273,7 +272,7 @@ const props = defineProps({
 });
 
 // 卡片只负责产出待保存 payload；父组件收到后端权威画像后再调用 completeSave。
-const emit = defineEmits(["copy", "save"]);
+const emit = defineEmits(["copy", "save", "refresh", "edit"]);
 
 const ruleOptions = RULE_TYPES;
 const isEditing = ref(false);
@@ -341,7 +340,6 @@ function buildRows(items) {
         item,
         isTag: dimension.structureType === 2,
         isBonus: isBonusRule(rule),
-        prevRule: rule,
         display: displayOf(item).length ? displayOf(item) : [UNLIMITED_TEXT]
       };
     })
@@ -349,7 +347,10 @@ function buildRows(items) {
 }
 
 
+let editBase = null;
+
 function applyProfile(profile) {
+  editBase = profileBase(profile);
   const { items } = normalizeProfile(profile);
   baselineItems = cloneItems(items);
   localItems = null;
@@ -392,10 +393,6 @@ function startEdit() {
     editable = cloneItems(items);
   }
 
-  // 后端画像可能因为规则变化导致权重总和不等于 90（例如部分维度改成硬性要求），
-  // 这时进入编辑态先按权重维度重新平均分配，否则保存会被权重校验拦截。
-  if (!validateWeights(editable).valid) redistributeWeights(editable);
-
   rows.value = buildRows(editable);
   isEditing.value = true;
 }
@@ -409,12 +406,9 @@ function cancelEdit() {
 
 function onRuleChange(row) {
   const rule = ruleOf(row.item) || "DISPLAY_ONLY";
-  // 只有「进入 / 离开权重评分组」才重新平均分配 90 分；
-  // 其它规则互切（硬性要求 → 一票否决）不动用户手动调过的权重。
-  const membershipChanged = (row.prevRule === "WEIGHT_SCORE") !== (rule === "WEIGHT_SCORE");
   row.isBonus = isBonusRule(rule);
   if (rule === "WEIGHT_SCORE") {
-    if (weightOf(row.item) === null) setWeight(row.item, 10);
+    setWeight(row.item, null);
     setScore(row.item, null);
   } else if (isBonusRule(rule)) {
     setWeight(row.item, null);
@@ -423,15 +417,6 @@ function onRuleChange(row) {
     setWeight(row.item, null);
     setScore(row.item, null);
   }
-  if (membershipChanged) redistributeWeights(rows.value.map((r) => r.item));
-  row.prevRule = rule;
-}
-
-function onWeightInput(row) {
-  let value = Number(row.item.weight);
-  if (Number.isNaN(value)) value = 0;
-  value = Math.min(90, Math.max(0, value));
-  setWeight(row.item, value);
 }
 
 function onScoreInput(row, rawValue) {
@@ -508,19 +493,18 @@ function saveEdit() {
 
 /** 聚合搜索前调用：编辑中则校验并产出 payload；不合法返回 null（阻止搜索） */
 function flushEdit() {
-  if (!isEditing.value) return buildPayload();
   if (!canSave.value) return null;
   return buildPayload();
 }
 
 /** 是否有未保存改动（聚合搜索前用来决定是否调 updateHarnessProfile） */
 function isDirty() {
-  const current = JSON.stringify(rows.value.map((r) => r.item));
-  return current !== JSON.stringify(baselineItems);
+  return !sameProfileItems(rows.value.map((r) => r.item), baselineItems);
 }
 
 /** 后端保存成功：应用重新读取到的权威画像并退出编辑态。 */
 function completeSave(profile) {
+  editBase = profileBase(profile);
   const { items } = normalizeProfile(profile);
   baselineItems = cloneItems(items);
   localItems = cloneItems(items);
@@ -539,6 +523,8 @@ function isSavePending() {
 }
 
 defineExpose({
+  startEdit,
+  getEditBase: () => editBase,
   flushEdit,
   saveEdit,
   buildPayload,
@@ -563,6 +549,7 @@ defineExpose({
 
 /* ===== Header ===== */
 .profile-header {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -913,9 +900,6 @@ defineExpose({
   gap: 6px;
   min-width: 0;
 }
-.edit-field--full {
-  width: 100%;
-}
 .field-label {
   display: flex;
   align-items: center;
@@ -938,28 +922,10 @@ defineExpose({
   flex: 1 1 0;
   min-width: 0;
 }
-.value-editor--full {
-  width: 100%;
-}
 .score-input {
   flex: 0 0 88px;
   width: 88px;
 }
-.rule-static {
-  padding: 0 6px;
-  border-radius: 4px;
-  background: #ececec;
-  color: #8c8c8c;
-  font-size: 10px;
-  font-weight: 400;
-  line-height: 18px;
-}
-.edit-tag-list {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 /* ===== Quasar 控件统一尺寸 ===== */
 .job-profile-card :deep(.q-field--outlined .q-field__control) {
   height: 32px;

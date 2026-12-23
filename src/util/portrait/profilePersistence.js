@@ -53,3 +53,23 @@ export function resolveProfileSaveResult(response, submittedPayload) {
 }
 
 export default resolveProfileSaveResult;
+
+// 历史消息位置、是否紧跟用户发言都不能说明画像有变化。
+export function shouldSaveProfile({ dirty, message, published }) {
+  return dirty || (!published && message?.profileChanged === true && !!message.positionProfile);
+}
+
+// 编辑基线来自画面中的原始画像。草稿禁止借用刷新后新版本作为自己的基线。
+export function profileBase(profile) {
+  return {
+    expectedProfileId: String(profile?.subjectId ?? ""),
+    expectedProfileVersion: profile?.versionCode || "",
+    expectedProfileStatus: profile?.versionStatus || profile?.status || ""
+  };
+}
+
+export function matchesProfileBase(base, profile) {
+  const latest = profileBase(profile);
+  return ["CANDIDATE", "PUBLISHED"].includes(latest.expectedProfileStatus) &&
+    Object.keys(latest).every((key) => latest[key] && latest[key] === base?.[key]);
+}
