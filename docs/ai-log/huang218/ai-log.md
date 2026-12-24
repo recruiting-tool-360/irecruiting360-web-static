@@ -1,5 +1,7 @@
 # AI 编码摘要索引
 
+- [回复任务在线简历只使用滚轮](../../ai_log/huang218/2026-12-24-009-reply-online-resume-wheel-only.md)，删除 DOM 写入，验证两种滚轮均失败时的关窗与中途停止。
+
 - [清空搜索复用打招呼的互动导航](../../ai_log/huang218/2026-12-24-008-restart-interaction.md)，仅统一进入收藏列表的方式。
 
 - [权益采集关闭 BOSS 首登客户端下载广告](../../ai_log/huang218/2026-12-24-007-login-download-ad.md)，覆盖首登推广、延迟出现和安全关闭。

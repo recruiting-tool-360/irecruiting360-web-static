@@ -1031,115 +1031,6 @@ function buildOnlineResumeScrollStateScript() {
   })()`;
 }
 
-function buildScrollOnlineResumeScript(deltaY) {
-  return `(() => {
-    const isRendered = (element) => {
-      if (!element || !element.isConnected) return false;
-      const rect = element.getBoundingClientRect();
-      const style = element.ownerDocument.defaultView.getComputedStyle(element);
-      return rect.width > 8 && rect.height > 8 &&
-        style.display !== 'none' && style.visibility !== 'hidden' &&
-        Number(style.opacity || '1') > 0;
-    };
-    const dialog = Array.from(document.querySelectorAll(
-      ${JSON.stringify(ONLINE_RESUME_DIALOG_SELECTOR)}
-    )).find(isRendered);
-    if (!dialog) return { scrolled: false, reason: 'DIALOG_MISSING' };
-    const deltaY = ${Number(deltaY) || 360};
-    const candidates = [];
-    const seenDocuments = new Set();
-    const buildElementKey = (element, framePath) => {
-      const doc = element.ownerDocument;
-      const segments = [];
-      let node = element;
-      while (node && node.nodeType === 1) {
-        const tagName = String(node.tagName || '').toLowerCase();
-        if (!tagName) break;
-        let index = 1;
-        let sibling = node.previousElementSibling;
-        while (sibling) {
-          if (String(sibling.tagName || '').toUpperCase() === String(node.tagName || '').toUpperCase()) {
-            index += 1;
-          }
-          sibling = sibling.previousElementSibling;
-        }
-        segments.unshift(tagName + '[' + index + ']');
-        if (node === doc.documentElement) break;
-        node = node.parentElement;
-      }
-      return framePath + ':' + (segments.join('/') || 'root');
-    };
-    const collectDocument = (doc, framePath, root, depth) => {
-      if (!doc || seenDocuments.has(doc) || depth > 3) return;
-      seenDocuments.add(doc);
-      const elements = [
-        doc.scrollingElement,
-        doc.documentElement,
-        doc.body,
-        ...Array.from(root.querySelectorAll('*'))
-      ];
-      const seenElements = new Set();
-      elements.forEach((element) => {
-        if (!element || seenElements.has(element) || !isRendered(element)) return;
-        seenElements.add(element);
-        const before = Number(element.scrollTop) || 0;
-        const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-        if (maxTop <= 0 || before >= maxTop - 1) return;
-        const className = String(element.className || '');
-        let priority = 0;
-        if (element.classList.contains('resume-detail-wrap')) priority = 500000;
-        else if (element.classList.contains('resume-detail')) priority = 400000;
-        else if (element.classList.contains('resume-box')) priority = 300000;
-        else if (element.classList.contains('resume-content')) priority = 200000;
-        else if (element.classList.contains('new-resume-online-main-ui')) priority = 100000;
-        candidates.push({
-          key: buildElementKey(element, framePath),
-          element,
-          before,
-          maxTop,
-          priority,
-          className,
-          tag: String(element.tagName || '').toLowerCase()
-        });
-      });
-      Array.from(root.querySelectorAll('iframe')).forEach((frame, index) => {
-        try {
-          collectDocument(
-            frame.contentDocument,
-            framePath + '/iframe-' + index,
-            frame.contentDocument,
-            depth + 1
-          );
-        } catch {}
-      });
-    };
-    collectDocument(document, 'document', dialog, 0);
-    candidates.sort((left, right) =>
-      (right.priority - left.priority) || (right.maxTop - left.maxTop)
-    );
-    for (const candidate of candidates) {
-      const next = Math.min(
-        candidate.maxTop,
-        Math.max(0, candidate.before + deltaY)
-      );
-      candidate.element.scrollTop = next;
-      const after = Number(candidate.element.scrollTop) || 0;
-      if (Math.abs(after - candidate.before) >= 1) {
-        return {
-          scrolled: true,
-          key: candidate.key,
-          tag: candidate.tag,
-          className: candidate.className.slice(0, 160),
-          before: candidate.before,
-          after,
-          delta: after - candidate.before
-        };
-      }
-    }
-    return { scrolled: false, reason: 'NO_SCROLLABLE_CONTAINER' };
-  })()`;
-}
-
 function buildMarkReplyActionScript(actionType) {
   const label = ACTION_LABELS[actionType] || "";
   return `(() => {
@@ -2559,38 +2450,15 @@ async function scrollOnlineResumeOnce(
     }
   }
 
-  start("dom-fallback");
-  try {
-    if (typeof beforeOperation === "function") {
-      await beforeOperation();
-    }
-    const fallback = await evalOnTab(
-      tabId,
-      buildScrollOnlineResumeScript(deltaY)
-    );
-    const progress = await verify();
-    return {
-      ...fallback,
-      scrolled: progress.scrolled,
-      method: "dom-fallback",
-      deltaY,
-      progress,
-      nativeError,
-      cdpError,
-      reason: progress.scrolled ? "" : fallback?.reason || "NO_VERIFIED_SCROLL",
-    };
-  } catch (error) {
-    failed(error?.code || "SCROLL_INPUT_FAILED");
-    if (isFatalReplyTaskErrorCode(error?.code)) throw error;
-    return {
-      scrolled: false,
-      method: "unavailable",
-      deltaY,
-      reason: error?.code || "ONLINE_RESUME_SCROLL_FAILED",
-      nativeError,
-      cdpError,
-    };
-  }
+  // 在线简历只读滚动位置。两种滚轮均未确认位移时结束本轮。
+  return {
+    scrolled: false,
+    method: inputMode || "unavailable",
+    deltaY,
+    nativeError,
+    cdpError,
+    reason: cdpError || nativeError || "WHEEL_UNAVAILABLE",
+  };
 }
 
 async function closeBossReplyOnlineResume(
