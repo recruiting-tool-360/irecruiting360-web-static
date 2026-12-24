@@ -879,11 +879,11 @@ function isDraft(msg) {
 }
 
 function resolveCardVersion(msg) {
-  if (msg === activeProfileMessage.value && !isDraft(msg) && currentHarnessProfile.value) {
+  if (isDraft(msg)) return "草稿";
+  if (msg === activeProfileMessage.value && currentHarnessProfile.value) {
     return currentHarnessProfile.value.version;
   }
-  const version = resolveOwnProfile(msg)?.versionCode || msg.harnessProfileVersion || "";
-  return isDraft(msg) ? `草稿 · ${version || "未知版本"}` : version;
+  return resolveOwnProfile(msg)?.versionCode || msg.harnessProfileVersion || "";
 }
 
 // 配置中沿用当前画像卡的版本及草稿标识，启动后保留搜索前校验的版本。
