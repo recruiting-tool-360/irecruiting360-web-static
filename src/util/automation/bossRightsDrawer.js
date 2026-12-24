@@ -6,6 +6,8 @@
  * 遮罩自身的空白点击点，不使用 DOM click，也不点击抽屉内部或侧栏。
  */
 
+import { isBossVerificationDocument } from "./bossVerificationPage.js";
+
 const RIGHTS_IFRAME_SELECTOR = [
   'iframe[src*="/vip/paid_rights_use"]',
   'iframe[src*="/vip/privilege/boss"]',
@@ -103,13 +105,32 @@ export function buildBossRightsDrawerProbeScript() {
         height: rect.height
       };
     }
+    function rightsType(frame) {
+      try {
+        var url = new URL(frame.getAttribute('src'), location.href);
+        if (url.protocol !== 'https:' ||
+            !(url.hostname === 'zhipin.com' || url.hostname.endsWith('.zhipin.com'))) return null;
+        var path = url.pathname.replace(/\\/+$/, '');
+        if (path.endsWith('/vip/paid_rights_use')) return 'JOB_RIGHTS';
+        if (path.endsWith('/vip/privilege/boss')) return 'ACCOUNT_RIGHTS';
+      } catch (_) {}
+      return null;
+    }
     var frames = Array.prototype.slice.call(
       document.querySelectorAll(rightsSelector)
-    ).filter(visible);
+    ).filter(function(frame){ return visible(frame) && rightsType(frame); });
     var shades = Array.prototype.slice.call(
       document.querySelectorAll(shadeSelector)
     ).filter(visible);
     var drawer = frames[0] || null;
+    // 多层遮罩、验证或其他对话框存在时，不能确定点击会关闭哪一层。
+    var blocked = Boolean(drawer) && (
+      frames.length !== 1 || shades.length > 1 ||
+      Array.prototype.some.call(document.querySelectorAll(
+        '[role="dialog"],[aria-modal="true"],.dialog-wrap,.dialog-container,.ui-dialog'
+      ), function(el){ return visible(el) && !el.contains(drawer); }) ||
+      (${isBossVerificationDocument.toString()})()
+    );
     var drawerRect = drawer ? rectOf(drawer) : null;
     var viewport = {
       width: Math.max(0, window.innerWidth || document.documentElement.clientWidth || 0),
@@ -117,7 +138,7 @@ export function buildBossRightsDrawerProbeScript() {
     };
     var point = null;
     var hit = null;
-    for (var i = 0; i < shades.length && !point; i += 1) {
+    for (var i = 0; !blocked && i < shades.length && !point; i += 1) {
       var shade = shades[i];
       var shadeRect = rectOf(shade);
       if (!drawerRect || viewport.width <= 0 || viewport.height <= 0) break;
@@ -142,6 +163,8 @@ export function buildBossRightsDrawerProbeScript() {
       origin: location.origin,
       pathname: location.pathname,
       open: Boolean(drawer),
+      drawerType: drawer ? rightsType(drawer) : null,
+      blocked: blocked,
       shadeVisible: shades.length > 0,
       viewport: viewport,
       drawerRect: drawerRect,
@@ -152,7 +175,7 @@ export function buildBossRightsDrawerProbeScript() {
   })()`;
 }
 
-async function readProbe(tabId) {
+export async function readBossRightsDrawer(tabId) {
   const result = await window.api.automation.evalOnTab({
     tabId,
     code: buildBossRightsDrawerProbeScript(),
@@ -175,7 +198,7 @@ async function readProbe(tabId) {
   return result.result;
 }
 
-async function sendMouseClick(tabId, point, pressHoldMs, signal) {
+async function sendMouseClick(tabId, point, pressHoldMs, signal, verifyPoint) {
   const automation = window.api.automation;
   const base = {
     tabId,
@@ -199,6 +222,8 @@ async function sendMouseClick(tabId, point, pressHoldMs, signal) {
       moved?.error?.message || "移动鼠标到 BOSS 权益遮罩失败"
     );
   }
+  throwIfAborted(signal);
+  if (verifyPoint) await verifyPoint();
   throwIfAborted(signal);
   const pressed = await automation.sendCdp({
     ...base,
@@ -247,6 +272,9 @@ export async function closeBossRightsDrawer(
     pollMs = DEFAULT_POLL_MS,
     pressHoldMs = 55,
     allowedPaths,
+    onlyIfPresent = false,
+    onInspect,
+    onAction,
     onDiagnostic,
     signal,
   } = {}
@@ -255,7 +283,7 @@ export async function closeBossRightsDrawer(
     !tabId ||
     typeof window === "undefined" ||
     typeof window.api?.automation?.evalOnTab !== "function" ||
-    typeof window.api?.automation?.sendCdp !== "function"
+    (!onlyIfPresent && typeof window.api?.automation?.sendCdp !== "function")
   ) {
     return {
       closed: false,
@@ -265,10 +293,12 @@ export async function closeBossRightsDrawer(
 
   try {
     let initialPage;
+    let initialType;
     const probePage = async () => {
       throwIfAborted(signal);
-      const probe = await readProbe(tabId);
+      const probe = await readBossRightsDrawer(tabId);
       throwIfAborted(signal);
+      onInspect?.(probe);
       const path = probe.pathname?.replace(/\/+$/, "");
       if (
         (allowedPaths && !allowedPaths.includes(path)) ||
@@ -281,17 +311,32 @@ export async function closeBossRightsDrawer(
           "关闭权益抽屉时页面已变化"
         );
       }
+      if (probe.open && (probe.blocked ||
+          (initialType && probe.drawerType !== initialType))) {
+        throw createCloseError("BOSS_RIGHTS_DRAWER_UNSAFE", "当前弹窗无法安全识别或已变化");
+      }
+      if (onlyIfPresent && probe.open) {
+        const host = new URL(probe.origin);
+        if (host.protocol !== "https:" ||
+            !(host.hostname === "zhipin.com" || host.hostname.endsWith(".zhipin.com")) ||
+            !path?.startsWith("/web/chat/") ||
+            !["ACCOUNT_RIGHTS", "JOB_RIGHTS"].includes(probe.drawerType)) {
+          throw createCloseError("BOSS_RIGHTS_DRAWER_UNSAFE", "当前页面不支持清理权益抽屉");
+        }
+      }
+      initialType ??= probe.drawerType;
       initialPage ??= probe;
       return probe;
     };
     let probe = null;
     const openStartedAt = Date.now();
-    while (Date.now() - openStartedAt < openWaitMs) {
+    do {
       throwIfAborted(signal);
       probe = await probePage();
+      if (onlyIfPresent && !probe.open && !probe.shadeVisible) break;
       if (probe.open && probe.shadeVisible && probe.point) break;
       await sleep(pollMs);
-    }
+    } while (Date.now() - openStartedAt < openWaitMs);
 
     if (!probe?.open && !probe?.shadeVisible) {
       return { closed: true, skipped: true, reason: "drawer_not_open" };
@@ -309,6 +354,9 @@ export async function closeBossRightsDrawer(
         errorCode: "BOSS_RIGHTS_DRAWER_SHADE_NOT_FOUND",
         errorMessage: "权益抽屉已打开，但未找到可点击的页面遮罩",
       };
+    }
+    if (typeof window.api.automation.sendCdp !== "function") {
+      return { closed: false, errorCode: "BOSS_RIGHTS_DRAWER_CLOSE_UNAVAILABLE" };
     }
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       const safe =
@@ -335,7 +383,15 @@ export async function closeBossRightsDrawer(
       }
 
       const clickStarted = Date.now();
-      await sendMouseClick(tabId, probe.point, pressHoldMs, signal);
+      const verifyPoint = async () => {
+        const current = await probePage();
+        if (!current.open || !current.shadeVisible ||
+            current.point?.x !== probe.point.x || current.point?.y !== probe.point.y) {
+          throw createCloseError("BOSS_RIGHTS_DRAWER_CHANGED", "点击前权益遮罩已变化");
+        }
+        onAction?.(current.drawerType, attempt);
+      };
+      await sendMouseClick(tabId, probe.point, pressHoldMs, signal, onlyIfPresent ? verifyPoint : null);
       const waitStarted = Date.now();
       const after = await waitForDrawerClosed(
         probePage,

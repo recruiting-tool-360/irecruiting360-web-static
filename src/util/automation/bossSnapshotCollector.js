@@ -29,7 +29,8 @@ import {
   ensureBossMainTab,
   navigateBossMenuTarget,
 } from "./bossMenuNavigation.js";
-import { closeBossRightsDrawer } from "./bossRightsDrawer.js";
+import { dismissBossDownloadAd } from "./bossDownloadAd.js";
+import { closeBossRightsDrawer, readBossRightsDrawer } from "./bossRightsDrawer.js";
 import {
   BOSS_VERIFICATION_REQUIRED,
   BOSS_VERIFICATION_MESSAGE,
@@ -974,7 +975,8 @@ async function waitForBossResponseOnPath(
   expectedPaths,
   errorCode,
   timeoutMs,
-  signal
+  signal,
+  onPoll
 ) {
   let stopped = false;
   const responsePromise = waitForBossResponseWithin(
@@ -990,6 +992,7 @@ async function waitForBossResponseOnPath(
       if (stopped) return;
       throwIfAborted(signal);
       await ensureBossTabPath(tabId, expectedPaths, errorCode);
+      if (!stopped && onPoll) await onPoll(() => stopped);
     }
   })();
   pathMonitor.catch(() => {});
@@ -1136,11 +1139,11 @@ export function buildFindTextTargetScript({
         else if (allowContains && textValue.indexOf(targetText) >= 0) contains.push(item);
       }
     });
-    var list = preferred.length ? preferred : exact.length ? exact : contains;
+    var list = preferredSelectors.length ? preferred : exact.length ? exact : contains;
     if (!list.length) return { found: false };
     list.sort(function(a, b) { return a.area - b.area; });
     var target = list[0].el;
-    for (var level = 0; level < 5 && target; level += 1) {
+    for (var level = 0; !preferred.length && level < 5 && target; level += 1) {
       var tag = String(target.tagName || '').toLowerCase();
       var role = String(target.getAttribute && target.getAttribute('role') || '').toLowerCase();
       if (tag === 'button' || tag === 'a' || role === 'button') break;
@@ -1164,6 +1167,21 @@ export function buildFindTextTargetScript({
     }
     try { target.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
     target.setAttribute(attr, token);
+    // 仅记录可信点击命中的已知样式和埋点，不读取页面文案或账号信息。
+    if (preferred.length && target.getAttribute('ka') === 'header_nav_rights' && target.addEventListener) {
+      var observe = function(event) {
+        if (!event.isTrusted) return;
+        var hit = event.target;
+        var label = hit.classList && hit.classList.contains('label-name');
+        var rights = hit.getAttribute && hit.getAttribute('ka') === 'header_nav_rights';
+        target.__ikzRightsHit = (label ? 'LABEL_NAME' : 'OTHER') +
+          (rights ? '_HEADER_NAV_RIGHTS' : '_OTHER');
+        target.removeEventListener('click', observe, true);
+      };
+      delete target.__ikzRightsHit;
+      target.addEventListener('click', observe, true);
+      setTimeout(function(){ target.removeEventListener('click', observe, true); }, 3000);
+    }
     var targetRect = target.getBoundingClientRect();
     return {
       found: true,
@@ -1309,25 +1327,6 @@ async function waitForBossPageOverlayToClear(
   );
 }
 
-async function clickBossText(tabId, text, opts = {}) {
-  const marked = await markBossTextTarget(tabId, text, opts);
-  await sleep(opts.beforeClickDelayMs || 120);
-  const clicked = await getAutomationBridge().clickOnTab({
-    tabId,
-    selector: marked.selector,
-    requireVisible: true,
-    hoverSelector: opts.hoverSelector,
-    hoverWaitMs: opts.hoverWaitMs,
-    pressHoldMs: opts.pressHoldMs || 60,
-  });
-  if (!clicked?.ok) {
-    fail(
-      clicked?.error?.code || "CLICK_FAILED",
-      clicked?.error?.message || `click ${text} failed`
-    );
-  }
-}
-
 async function closeBossRightsDrawerOrFail(tabId, step, signal, allowedPaths) {
   return runBossCollectionStep(step, async () => {
     const result = await closeBossRightsDrawer(tabId, {
@@ -1346,6 +1345,55 @@ async function closeBossRightsDrawerOrFail(tabId, step, signal, allowedPaths) {
     }
     return result;
   });
+}
+
+// 只清理已存在的权益抽屉。清理错误独立记录，不覆盖引发清理的采集错误。
+export async function clearResidualBossRights(tabId, ctx, step, allowedPaths) {
+  const { signal, store } = ctx;
+  const checkSession = () => {
+    throwIfAborted(signal);
+    if (!isBossLoggedIn(store)) fail("BOSS_LOGIN_CYCLE_ENDED", "BOSS 已退出登录");
+  };
+  return runBossCollectionStep(step, async () => {
+    checkSession();
+    let lastState;
+    const result = await closeBossRightsDrawer(tabId, {
+      signal,
+      onlyIfPresent: true,
+      allowedPaths,
+      onInspect(probe) {
+        checkSession();
+        const state = probe.drawerType || (probe.shadeVisible ? "SHADE_ONLY" : "CLEAR");
+        if (state !== lastState) logBossCollectionStep(step, "OBSERVED", { state });
+        lastState = state;
+      },
+      onAction(state, attempt) {
+        checkSession();
+        logBossCollectionStep(step, "CLICK", { state, batchNo: attempt });
+      },
+    });
+    checkSession();
+    if (!result.closed) fail(result.errorCode, result.errorMessage);
+    logBossCollectionStep(step, "RESULT", {
+      status: result.skipped ? "NO_DRAWER" : "CLOSED",
+    });
+  });
+}
+
+export async function recoverBossRightsFailure(tabId, ctx, step, original, paths) {
+  throwIfAborted(ctx.signal);
+  const { code, message } = original;
+  // 常规关闭已包含一次安全补点，不能再次对同一残留抽屉连续点击。
+  if (code === "SYSTEM_SUSPEND" || code === BOSS_VERIFICATION_REQUIRED ||
+      String(code).endsWith("_ROUTE_CHANGED") || String(code).startsWith("BOSS_RIGHTS_DRAWER_")) {
+    fail(code, message);
+  }
+  try {
+    await clearResidualBossRights(tabId, ctx, step, paths);
+  } catch {
+    throwIfAborted(ctx.signal);
+    fail(code, message);
+  }
 }
 
 export function buildFindBossJobOperationTriggerScript({
@@ -2475,6 +2523,36 @@ export async function triggerJobListNextPage(tabId, signal) {
   );
 }
 
+async function closeLoginAd(tabId, signal) {
+  const step = "collection.close_download_ad";
+  try {
+    return await dismissBossDownloadAd(tabId, signal, state =>
+      logBossCollectionStep(step, "RESULT", { state })
+    );
+  } catch (error) {
+    logBossCollectionStep(step, "FAILED", { error: toErrorInfo(error) });
+    throw error;
+  }
+}
+
+// 首登推广可能在首次探测后才出现。只在实际关闭了广告时重试受阻的菜单操作。
+export async function navigateSnapshotMenu(tabId, target, options) {
+  try {
+    await navigateBossMenuTarget(tabId, target, options);
+  } catch (error) {
+    throwIfAborted(options.signal);
+    const mayBeBlocked = [
+      "ELEMENT_OCCLUDED",
+      "BOSS_PROFILE_MENU_NOT_READY",
+      "BOSS_USER_CENTER_ENTRY_NOT_READY",
+      "BOSS_JOB_LIST_ENTRY_NOT_READY",
+      "BOSS_NAVIGATION_TIMEOUT",
+    ].includes(error.code);
+    if (!mayBeBlocked || !(await closeLoginAd(tabId, options.signal))) throw error;
+    await navigateBossMenuTarget(tabId, target, options);
+  }
+}
+
 async function collectBossAccount(
   tabId,
   sinceTs,
@@ -2496,7 +2574,7 @@ async function collectBossAccount(
   const clickAccount = () => runBossCollectionStep(
     "account.click_user_center",
     async () =>
-      navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.USER_CENTER, {
+      navigateSnapshotMenu(tabId, BOSS_NAVIGATION_TARGET.USER_CENTER, {
         force: true,
         timeoutMs: pageReadyTimeoutMs,
         signal,
@@ -2633,7 +2711,7 @@ async function collectBossJobs(
       await runBossCollectionStep(
         "jobs.navigate_list",
         async () =>
-          navigateBossMenuTarget(tabId, BOSS_NAVIGATION_TARGET.JOBS, {
+          navigateSnapshotMenu(tabId, BOSS_NAVIGATION_TARGET.JOBS, {
             force: true,
             timeoutMs: pageReadyTimeoutMs,
             signal,
@@ -2822,6 +2900,112 @@ async function collectBossJobs(
   );
 }
 
+async function logAccountRightsHit(tabId, selector, attempt) {
+  // 导航可能已经销毁原文档。诊断失败不能影响已收到的权益响应。
+  let hit;
+  try {
+    const result = await getAutomationBridge().evalOnTab({
+      tabId,
+      code: `(function(){
+        var el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        var value = el.__ikzRightsHit;
+        delete el.__ikzRightsHit;
+        return value;
+      })()`,
+    });
+    hit = result?.result;
+  } catch {
+    hit = null;
+  }
+  logBossCollectionStep("accountPrivileges.click_target", "RESULT", {
+    batchNo: attempt,
+    state: /^(LABEL_NAME|OTHER)_(HEADER_NAV_RIGHTS|OTHER)$/.test(hit) ? hit : "UNKNOWN",
+  });
+}
+
+// 两次点击共用同一个响应监听。补点前重新检查页面，避免把刚出现的抽屉点关。
+export async function openBossAccountRights(tabId, wait, apiTimeoutMs, signal) {
+  let settled = false;
+  const finish = () => { settled = true; };
+  wait.then(finish, finish);
+  let initialPath;
+  let open = false;
+  let busy = false;
+  let attempt = 0;
+  let lastState;
+  let retryAt;
+  let nextProbeAt = 0;
+  const paths = BOSS_ACCOUNT_PRIVILEGES_ALLOWED_PATHS;
+  const routeError = "ACCOUNT_PRIVILEGES_ROUTE_CHANGED";
+  async function probe() {
+    throwIfAborted(signal);
+    const drawer = await readBossRightsDrawer(tabId);
+    throwIfAborted(signal);
+    if (!isBossChatPathIn(drawer.origin + drawer.pathname, paths)) {
+      fail(routeError, "账号权益采集页面已变化");
+    }
+    initialPath ??= drawer.pathname;
+    const changed = initialPath !== drawer.pathname;
+    open ||= drawer.open;
+    busy ||= drawer.open || drawer.shadeVisible || changed;
+    const state = drawer.open ? "DRAWER_OPEN" : drawer.shadeVisible ? "SHADE_VISIBLE"
+      : changed ? "NAVIGATED" : "DRAWER_CLOSED";
+    if (state !== lastState) {
+      logBossCollectionStep("accountPrivileges.drawer", "RESULT", { state, batchNo: attempt });
+      lastState = state;
+    }
+  }
+  async function click(stopped) {
+    throwIfAborted(signal);
+    const marked = await markBossTextTarget(tabId, "账号权益", {
+      allowContains: false,
+      rejectNavigation: true,
+      allowedNavigationPaths: ["/web/chat/user-center"],
+      preferredSelectors: [BOSS_ACCOUNT_PRIVILEGES_SELECTOR],
+      scopeSelectors: ["#header"],
+    });
+    await sleep(120);
+    if (settled || stopped()) return;
+    await probe();
+    if (busy || settled || stopped()) return;
+    throwIfAborted(signal);
+    attempt++;
+    const clicked = await getAutomationBridge().clickOnTab({
+      tabId, selector: marked.selector, requireVisible: true, pressHoldMs: 60,
+    });
+    if (!clicked?.ok) {
+      fail(clicked?.error?.code || "ACCOUNT_PRIVILEGES_CLICK_FAILED",
+        clicked?.error?.message || "账号权益入口点击失败");
+    }
+    retryAt = Date.now() + 1500;
+    await logAccountRightsHit(tabId, marked.selector, attempt);
+    lastState = null;
+  }
+  const step = "accountPrivileges.click_header_entry";
+  await runBossCollectionStep(step, () => click(() => false), { batchNo: 1 });
+  return runBossCollectionStep("accountPrivileges.wait_detail_response", async () => {
+    try {
+      return await waitForBossResponseOnPath(
+        tabId, wait, BOSS_API.ACCOUNT_PRIVILEGES, paths, routeError, apiTimeoutMs, signal,
+        async (stopped) => {
+          if (open || settled || Date.now() < nextProbeAt) return;
+          // 已禁止补点时降低跨进程探测频率，仍识别迟到的抽屉。
+          if (busy || attempt === 2) nextProbeAt = Date.now() + 1000;
+          await probe();
+          if (!busy && !settled && !stopped() && attempt === 1 && Date.now() >= retryAt) {
+            await runBossCollectionStep(step, () => click(stopped), { batchNo: 2 });
+          }
+        }
+      );
+    } catch (error) {
+      if (error.code !== "API_TIMEOUT" || open) throw error;
+      if (busy) fail("ACCOUNT_PRIVILEGES_DRAWER_NOT_OPEN", "页面已响应，但未检测到权益抽屉或详情响应");
+      fail("ACCOUNT_PRIVILEGES_CLICK_INEFFECTIVE", "点击账号权益后未检测到页面变化或详情响应");
+    }
+  });
+}
+
 async function collectBossAccountPrivileges(
   tabId,
   apiTimeoutMs,
@@ -2870,40 +3054,7 @@ async function collectBossAccountPrivileges(
     pageReadyTimeoutMs + apiTimeoutMs + 1000,
     { apiTimeoutMs, pageReadyTimeoutMs }
   );
-  await runBossCollectionStep(
-    "accountPrivileges.click_header_entry",
-    async () =>
-      clickBossText(tabId, "账号权益", {
-        allowContains: false,
-        rejectNavigation: true,
-        allowedNavigationPaths: ["/web/chat/user-center"],
-        preferredSelectors: [BOSS_ACCOUNT_PRIVILEGES_SELECTOR],
-        scopeSelectors: ["#header"],
-      }),
-    {
-      selector: BOSS_ACCOUNT_PRIVILEGES_SELECTOR,
-      scope: "#header",
-      allowedNextPath: "/web/chat/user-center",
-    }
-  );
-  const response = await runBossCollectionStep(
-    "accountPrivileges.wait_detail_response",
-    async () =>
-      waitForBossResponseOnPath(
-        tabId,
-        wait,
-        BOSS_API.ACCOUNT_PRIVILEGES,
-        BOSS_ACCOUNT_PRIVILEGES_ALLOWED_PATHS,
-        "ACCOUNT_PRIVILEGES_ROUTE_CHANGED",
-        apiTimeoutMs,
-        signal
-      ),
-    {
-      api: BOSS_API.ACCOUNT_PRIVILEGES,
-      allowedPaths: BOSS_ACCOUNT_PRIVILEGES_ALLOWED_PATHS,
-      timeoutMs: apiTimeoutMs,
-    }
-  );
+  const response = await openBossAccountRights(tabId, wait, apiTimeoutMs, signal);
   throwIfAborted(signal);
   const normalized = await runBossCollectionStep(
     "accountPrivileges.normalize",
@@ -3101,7 +3252,8 @@ async function collectPurchasedJobPrivileges(
   purchasedJob,
   apiTimeoutMs,
   pageReadyTimeoutMs,
-  signal
+  signal,
+  clearAfterFailure
 ) {
   let lastError = null;
   for (
@@ -3137,6 +3289,7 @@ async function collectPurchasedJobPrivileges(
         retryable: shouldRetryBossPurchasedJobPrivileges(error),
         error: info,
       });
+      await clearAfterFailure("purchased.clear_failed_rights", info, ["/web/chat/job/list"]);
       if (
         attempt >= BOSS_PURCHASED_PRIVILEGES_MAX_ATTEMPTS ||
         !shouldRetryBossPurchasedJobPrivileges(error)
@@ -3233,6 +3386,12 @@ async function runBossSnapshotCollection(store, opts) {
   const overlayOwner = "boss-snapshot-" + collectionId;
   let snapshotOverlayShown = false;
   let collectionStatus = "FAILED";
+  let canRestore = false;
+  const clearAfterFailure = async (step, original, paths) => {
+    canRestore = false;
+    await recoverBossRightsFailure(tabId, ctx, step, original, paths);
+    canRestore = true;
+  };
   try {
     await runBossCollectionStep(
       "collection.prepare",
@@ -3280,6 +3439,9 @@ async function runBossSnapshotCollection(store, opts) {
       () => showBossSnapshotOverlay(overlayOwner, ctx.signal)
     );
     throwIfAborted(ctx.signal);
+    await closeLoginAd(tabId, ctx.signal);
+    await clearResidualBossRights(tabId, ctx, "collection.clear_initial_rights");
+    canRestore = true;
     const activeTabId = tabs.find((tab) => tab.active === true)?.id || "none";
     console.info(
       `${BOSS_COLLECTION_LOG_PREFIX} BOSS tab opened in background tabId=${tabId} activeTabId=${activeTabId}`
@@ -3353,7 +3515,8 @@ async function runBossSnapshotCollection(store, opts) {
                     job,
                     apiTimeoutMs,
                     pageReadyTimeoutMs,
-                    ctx.signal
+                    ctx.signal,
+                    clearAfterFailure
                   )
               );
               if (purchasedStage.ok) {
@@ -3374,6 +3537,9 @@ async function runBossSnapshotCollection(store, opts) {
     }
     throwIfAborted(ctx.signal);
 
+    if (!canRestore && purchasedStage.error) {
+      fail(purchasedStage.error.code, purchasedStage.error.message);
+    }
     let purchasedJobs = [];
     if (jobsStage.ok) {
       purchasedJobs = await runBossCollectionStep(
@@ -3455,6 +3621,13 @@ async function runBossSnapshotCollection(store, opts) {
             ctx.signal
           )
       );
+      if (!accountPrivilegesStage.ok) {
+        await clearAfterFailure(
+          "accountPrivileges.clear_failed_rights",
+          accountPrivilegesStage.error,
+          BOSS_ACCOUNT_PRIVILEGES_ALLOWED_PATHS
+        );
+      }
     }
     throwIfAborted(ctx.signal);
     if (jobsStage.ok) {
@@ -3593,7 +3766,11 @@ async function runBossSnapshotCollection(store, opts) {
     return { ok: false, status: "FAILED", error: info, errors: ctx.errors };
   } finally {
     verificationMonitor?.stop();
-    if (ctx.signal?.reason?.code !== BOSS_VERIFICATION_REQUIRED && !opts.loginCycleSignal?.aborted) {
+    const dialogBlocked = ctx.errors.some(({ code }) =>
+      code === BOSS_VERIFICATION_REQUIRED || String(code).startsWith("BOSS_DOWNLOAD_AD_")
+    );
+    if (canRestore && !dialogBlocked && !ctx.signal.aborted &&
+        !opts.loginCycleSignal?.aborted && isBossLoggedIn(store)) {
       await runBossCollectionStep(
         "collection.restore_job_list",
         async () =>

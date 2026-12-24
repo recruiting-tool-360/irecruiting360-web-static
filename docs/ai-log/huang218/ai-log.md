@@ -1,5 +1,15 @@
 # AI 编码摘要索引
 
+- [清空搜索复用打招呼的互动导航](../../ai_log/huang218/2026-12-24-008-restart-interaction.md)，仅统一进入收藏列表的方式。
+
+- [权益采集关闭 BOSS 首登客户端下载广告](../../ai_log/huang218/2026-12-24-007-login-download-ad.md)，覆盖首登推广、延迟出现和安全关闭。
+
+- [采集前和异常后的残留权益抽屉清理](../../ai_log/huang218/2026-12-24-006-residual-rights-drawer.md)，覆盖入口检查、异常清理和点击保护。
+
+- [BOSS 账号权益入口点击与抽屉校验](../../ai_log/huang218/2026-12-24-005-account-rights-click.md)，覆盖精确定位、一次补点及诊断。
+
+- [画像下拉编辑回显未关联文本](../../ai_log/huang218/2026-12-24-004-profile-text-options.md)，覆盖学历、院校和历史文本。
+
 - [画像草稿隐藏版本号](../../ai_log/huang218/2026-12-24-003-draft-label.md)，保留基础版本校验。
 
 - [简历取帧耗时诊断](../../ai_log/huang218/2026-12-24-002-frame-timing.md)，覆盖分段计时、超时与迟到回调。

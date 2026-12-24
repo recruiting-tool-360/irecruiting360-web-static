@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatSalaryDisplay, parseSalaryDisplay, parseAgeDisplay, formatAgeDisplay, isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
+import { profileSelectOptions, formatSalaryDisplay, parseSalaryDisplay, parseAgeDisplay, formatAgeDisplay, isProfileCardMessage, sameProfileItems, extractProfile, normalizeProfile, toSaveArrays, validateWeights, validateScoreTotals } from "./portrait/profile.js";
 import { matchesProfileBase, profileBase, shouldSaveProfile } from "./portrait/profilePersistence.js";
 import { RULE_TYPES } from "./portrait/dimensions.js";
 
@@ -237,4 +237,39 @@ test("分组取招聘标准，保存既有维度保留原组", () => {
   const rows = toSaveArrays([make("COMPANY_HISTORY"), make("WORK_STABILITY")]).structured;
   assert.deepEqual(rows.map(row => row.group), ["EMPLOYMENT", "EMPLOYMENT_TIME"]);
   assert.equal(toSaveArrays([{ ...make("COMPANY_HISTORY"), group: "EXPERIENCE" }]).structured[0].group, "EXPERIENCE");
+});
+
+test("学历和院校缺少知识库关联时回显原文，加载字典不改画像", () => {
+  const { items } = normalizeProfile({ structured: [
+    { dimension: "HIGHEST_EDUCATION", display_value: ["统招本科及以上"], dataTypeValue: null },
+    { dimension: "SCHOOL", display_value: ["山西大学"], value: ["山西大学"], dataTypeValue: null }
+  ] });
+  const before = structuredClone(items);
+  const [degree, school] = items;
+  const degreeOptions = profileSelectOptions(degree, [{ label: "本科", value: 7 }]);
+  assert.equal(degreeOptions.selected[0].label, "统招本科及以上");
+  assert.equal(degreeOptions.selected[0].textOnly, true);
+  assert.equal(profileSelectOptions(school, []).selected[0].label, "山西大学");
+  const matched = profileSelectOptions(school, [{ label: "山西大学", value: 101 }]);
+  assert.equal(matched.selected[0].value, 101);
+  assert.equal(matched.options.length, 1);
+  assert.deepEqual(items, before);
+  assert.ok(toSaveArrays(items).structured.every((row) => row.dataTypeValue === null));
+});
+
+test("下拉框保留已选 ID、未关联文本和明确不限，避免重复展示学历摘要", () => {
+  const dataTypeValue = [{ dataTypeId: 7, dataTypeValueName: "本科" }];
+  const degree = { dimension: "HIGHEST_EDUCATION", display_value: ["本科及以上"], dataTypeValue };
+  assert.deepEqual(profileSelectOptions(degree, []).selected, [{ label: "本科", value: 7 }]);
+  const mixed = { dimension: "SCHOOL", display_value: ["甲校", "乙校"], dataTypeValue: [{ dataTypeId: 1, dataTypeValueName: "甲校" }] };
+  assert.deepEqual(profileSelectOptions(mixed, []).selected.map((opt) => opt.label), ["甲校", "乙校"]);
+  assert.deepEqual(profileSelectOptions({ display_value: ["不限"] }, []).selected, []);
+});
+
+test("旧院校仅有文本 value 时恢复名称，显式不限时不还原旧值", () => {
+  const school = { dimension: "SCHOOL", value: ["山西大学"] };
+  const display = (row) => normalizeProfile({ structured: [row] }).items[0].display_value;
+  assert.deepEqual(display(school), ["山西大学"]);
+  assert.deepEqual(display({ ...school, display_value: ["不限"] }), ["不限"]);
+  assert.deepEqual(display({ ...school, value: [123] }), ["不限"]);
 });

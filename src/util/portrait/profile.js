@@ -216,6 +216,33 @@ export function selectedOf(item) {
     .filter(Boolean);
 }
 
+// 只为下拉框构建回显选项，加载字典和远程结果不能改写画像。
+export function profileSelectOptions(item, available) {
+  const options = new Map(available.map((opt) => [String(opt.value), opt]));
+  const selected = [];
+  const known = new Set();
+  for (const { dataTypeId, dataTypeValueName } of selectedOf(item)) {
+    if (dataTypeValueName === UNLIMITED_TEXT) continue;
+    const key = String(dataTypeId);
+    const option = options.get(key) || { label: dataTypeValueName, value: dataTypeId };
+    options.set(key, option);
+    selected.push(option);
+    known.add(dataTypeValueName);
+    known.add(option.label);
+  }
+  for (const label of new Set(displayOf(item))) {
+    if (!label || label === UNLIMITED_TEXT || known.has(label)) continue;
+    // 招聘可用一句学历范围概括多个已关联选项，不再追加摘要作为选项。
+    if (known.size && ["HIGHEST_EDUCATION", "FIRST_EDUCATION"].includes(item.dimension)
+      && /及以上|及以下|以上$|以下$/.test(label)) continue;
+    const option = available.find((opt) => opt.label === label)
+      || { label, value: `text-only:${label}`, textOnly: true };
+    options.set(String(option.value), option);
+    selected.push(option);
+  }
+  return { options: [...options.values()], selected };
+}
+
 export function setSelected(item, list) {
   if (!item) return;
   const arr = (list || []).filter((opt) => opt && opt.dataTypeId !== null && opt.dataTypeId !== undefined);
@@ -383,7 +410,14 @@ function normalizeItem(raw, dimension) {
   }
   setRule(item, ruleOf(item) || dimension.defaultRule);
   if (!displayOf(item).length) {
-    setDisplay(item, selectedOf(item).map((option) => option.dataTypeValueName));
+    const names = selectedOf(item).map((option) => option.dataTypeValueName);
+    // 旧对话可能只提供 value。仅兼容下拉维度的文本，不把数字编码当作选项。
+    if (!names.length && item.display_value == null && item.displayValue == null
+      && ["initialize", "remote"].includes(dimension.source)) {
+      const values = Array.isArray(item.value) ? item.value : [item.value];
+      names.push(...values.filter((value) => typeof value === "string" && value.trim() && !/^\d+$/.test(value.trim())));
+    }
+    setDisplay(item, names);
   }
   if (dimension.source === "range-salary") setDisplay(item, salaryDisplay(displayOf(item)));
   // 兼容读取时 structuredContent 是字符串的情况：保持原样，其它字段不动

@@ -101,7 +101,6 @@
 </template>
 
 <script setup>
-import { STRUCTURE_TYPE } from "src/util/portrait/dimensions";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import AreaCascader from "./AreaCascader.vue";
 import {
@@ -120,6 +119,7 @@ import {
   salaryMonthsSuffix,
   parseAgeDisplay,
   parseSalaryDisplay,
+  profileSelectOptions,
   selectedOf,
   setDisplay,
   setSelected,
@@ -188,16 +188,8 @@ function optionListWithUnlimited(list) {
   ];
 }
 
-// 对话生成的标签可以只有名称。临时选项只用于回显，保存时仅提交真实知识库 ID。
-const textTagOptions = computed(() => {
-  if (props.dimension.structureType !== STRUCTURE_TYPE.TAG) return [];
-  const known = new Set(selectedOf(props.item).map((opt) => opt.dataTypeValueName));
-  return [...new Set(displayOf(props.item))]
-    .filter((name) => name && name !== UNLIMITED_TEXT && !known.has(name))
-    .map((label) => ({ label, value: `text-tag:${label}`, textOnly: true }));
-});
-
-const editorOptions = computed(() => [...options.value, ...textTagOptions.value]);
+const selectOptions = computed(() => profileSelectOptions(props.item, options.value));
+const editorOptions = computed(() => isLocalGender.value ? options.value : selectOptions.value.options);
 
 const selectValue = computed({
   get() {
@@ -206,10 +198,7 @@ const selectValue = computed({
       if (!names.length) return props.dimension.multi ? [UNLIMITED_VALUE] : UNLIMITED_VALUE;
       return props.dimension.multi ? names : names[0];
     }
-    const sel = selectedOf(props.item).filter(
-      (s) => String(s.dataTypeValueName ?? "").trim() !== UNLIMITED_TEXT
-    );
-    const values = [...sel.map((s) => s.dataTypeId), ...textTagOptions.value.map((opt) => opt.value)];
+    const values = selectOptions.value.selected.map((opt) => opt.value);
     if (!values.length) {
       return props.dimension.multi ? [UNLIMITED_VALUE] : UNLIMITED_VALUE;
     }
@@ -251,8 +240,8 @@ function onSelectChange(value) {
     return;
   }
   const picked = pickedValues.map((id) =>
-    editorOptions.value.find((opt) => String(opt.value) === String(id)) || { value: id, label: String(id) }
-  );
+    editorOptions.value.find((opt) => String(opt.value) === String(id))
+  ).filter(Boolean);
   setSelected(props.item, picked.filter((opt) => !opt.textOnly).map((opt) => ({
     dataTypeId: opt.value,
     dataTypeValueName: opt.label
