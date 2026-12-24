@@ -1,5 +1,9 @@
 # irecruiting360-web-static
 
+[简历取帧耗时诊断](docs/requirements/huang218/093-frame-timing.md) 在原 screenshot.frame 中记录 IPC、解码、裁剪和导出耗时。Electron captureTab 成功响应增加可选 mainBase64Ms，需配套更新桌面端及 Web 才能导出全部新增字段。
+
+[任务后台执行保护](docs/requirements/huang218/092-task-power-guard.md) 需要配套发布 Web 和 Electron。主页通过可选的 `appLifecycle.syncTaskActive(boolean)` 同步任务运行状态。旧壳跳过电源保护，心跳协议不变。
+
 [搜索简历后台重绘与拖动保护](docs/requirements/huang218/090-resume-frame-input.md) 需要配套发布 Web 与 Electron。旧客户端沿用分步输入，无法主动重绘或在主进程取消拖动。
 
 [多轮权重确认与主动展示画像](docs/requirements/huang218/083-chat-profile.md) 聊天接口新增 `showProfileCard` 和 `profileDraft`，允许用户直接查看职位画像。前后端配套发布，无数据库迁移。

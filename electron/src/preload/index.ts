@@ -115,6 +115,9 @@ const appWindow = {
 
 /** 客户端退出握手：SPA 发送已关闭会话心跳后通知主进程继续退出。 */
 const appLifecycle = {
+  syncTaskActive(active: boolean): void {
+    ipcRenderer.send('app:task-active', active)
+  },
   onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void {
     const handler = (_event: unknown, signal: unknown): void => {
       if (signal === 'suspend' || signal === 'resume') callback(signal)
@@ -793,6 +796,7 @@ const automation = {
       captureMode: 'capturePage' | 'frameSubscription'
       emptyFrameCount?: number
       mainDurationMs?: number
+      mainBase64Ms?: number
       tabActive?: boolean
       windowMinimized?: boolean
       rawFrame: boolean

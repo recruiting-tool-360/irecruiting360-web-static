@@ -283,7 +283,7 @@ function simulateSearchScroll(t, mode, missing = 0) {
       return { ok: true, result };
     }
   });
-  return { captures, inputs, spans, rows };
+  return { captures, inputs, spans, rows, advance: ms => { now += ms; } };
 }
 
 for (const mode of ["normal", "late"]) {
@@ -368,9 +368,10 @@ test("首屏超时先重绘再复核视口，整份简历始终只用帧订阅",
     return capture(options);
   };
   await captureBossResumeLongScreenshot(1, { logContext: context });
-  assert.deepEqual(calls, [[false, false], [true, false], [true, true], [false, false]]);
+  assert.deepEqual(calls, [[true, false], [true, false], [true, true], [false, false]]);
   const frames = rows.filter(row => row.step === "screenshot.frame");
   assert.equal(frames[0].errorCode, "FRAME_SUBSCRIPTION_TIMEOUT");
+  assert.equal(frames[0].repaintRequested, true);
   assert.equal(frames[0].emptyFrameCount, 2);
   assert.equal(frames[0].windowMinimized, true);
   assert.equal(frames[2].repaintRequested, true);
@@ -441,4 +442,99 @@ test("已确认鼠标释放的拖动超时仍可复用 95% 末屏容错", async 
   const result = await captureBossResumeLongScreenshot(1, { logContext: context });
   assert.equal(result.partialReason, "TAIL_STALLED");
   assert.deepEqual(spans, [[0, 740], [740, 590]]);
+});
+
+test("原始帧分别记录 IPC、解码、裁剪与导出，主进程时间包含在 IPC 内", async t => {
+  const { rows, advance } = simulateSearchScroll(t, "normal");
+  window.api.automation.captureTab = async () => {
+    advance(30);
+    return { ok: true, data: {
+      rawFrame: true, base64: "AAAA", sourceViewport: { width: 500, height: 740 },
+      mainDurationMs: 17, mainBase64Ms: 3
+    } };
+  };
+  globalThis.Image.prototype.decode = async () => advance(11);
+  globalThis.document.createElement = () => ({
+    getContext: () => ({
+      drawImage: () => advance(4), fillRect() {},
+      getImageData: () => ({ data: [0, 0, 0, 255, 255, 255, 255, 255] })
+    }),
+    toDataURL: () => {
+      advance(9);
+      return "data:image/png;base64,AAAA";
+    }
+  });
+  await captureBossResumeLongScreenshot(1, { logContext: context });
+  const frames = rows.filter(row => row.step === "screenshot.frame");
+  assert.equal(frames.length, 2);
+  for (const row of frames) {
+    assert.equal(row.frameStage, "PNG_EXPORT");
+    assert.deepEqual([row.ipcMs, row.mainDurationMs, row.mainBase64Ms, row.decodeMs,
+      row.canvasCropMs, row.pngExportMs, row.durationMs], [30, 17, 3, 11, 4, 9, 54]);
+    assert.equal(row.base64, undefined);
+  }
+});
+
+for (const stage of ["IPC", "DECODE", "CANVAS_CROP", "PNG_EXPORT"]) {
+  test("分片超时保留最后阶段及耗时 " + stage, async t => {
+    const { rows, advance } = simulateSearchScroll(t, "normal");
+    const stall = current => {
+      if (stage !== current) return;
+      advance(17000);
+      throw Object.assign(new Error(), { code: "RESUME_SLICE_TIMEOUT" });
+    };
+    window.api.automation.captureTab = async () => {
+      stall("IPC");
+      return { ok: true, data: {
+        rawFrame: true, base64: "AAAA", sourceViewport: { width: 500, height: 740 }
+      } };
+    };
+    globalThis.Image.prototype.decode = async () => stall("DECODE");
+    globalThis.document.createElement = () => ({
+      getContext: () => ({ drawImage: () => stall("CANVAS_CROP") }),
+      toDataURL: () => stall("PNG_EXPORT")
+    });
+    await assert.rejects(captureBossResumeLongScreenshot(1, { logContext: context }),
+      { code: "RESUME_SLICE_TIMEOUT" });
+    const row = rows.find(item => item.step === "screenshot.frame");
+    assert.equal(row.frameStage, stage);
+    assert.equal(row.phase, "FAILED");
+    const keys = ["ipcMs", "decodeMs", "canvasCropMs", "pngExportMs"];
+    const index = ["IPC", "DECODE", "CANVAS_CROP", "PNG_EXPORT"].indexOf(stage);
+    keys.forEach((key, i) => assert.equal(row[key], i > index ? undefined : i === index ? 17000 : 0));
+  });
+}
+
+test("分段字段限于搜索取帧事件，不接收未知阶段、负数或图片内容", () => {
+  const event = { group: "search", step: "screenshot.frame", phase: "FAILED" };
+  assert.deepEqual(sanitizeEvent({ ...event, frameStage: "UNKNOWN", decodeMs: -1,
+    ipcMs: "AAAA", canvasCropMs: 0.3, pngExportMs: Infinity, base64: "AAAA" }), event);
+  const other = { ...event, step: "screenshot.scroll" };
+  assert.deepEqual(sanitizeEvent({ ...other, frameStage: "IPC", ipcMs: 1 }), other);
+});
+
+test("解码尚未返回时触发截止信号，保留等待时间且迟到结果不追加帧日志", async t => {
+  const { rows, advance } = simulateSearchScroll(t, "normal");
+  let current, finishDecode;
+  t.mock.method(AbortSignal, "timeout", () => {
+    current = new AbortController();
+    return current.signal;
+  });
+  window.api.automation.captureTab = async () => ({
+    ok: true, data: { rawFrame: true, base64: "AAAA", sourceViewport: { width: 500, height: 740 } }
+  });
+  globalThis.Image.prototype.decode = () => new Promise(resolve => {
+    finishDecode = resolve;
+    advance(16000);
+    current.abort();
+  });
+  await assert.rejects(captureBossResumeLongScreenshot(1, { logContext: context }),
+    { code: "RESUME_SLICE_TIMEOUT" });
+  finishDecode();
+  await new Promise(resolve => setImmediate(resolve));
+  const frames = rows.filter(row => row.step === "screenshot.frame");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].frameStage, "DECODE");
+  assert.equal(frames[0].decodeMs, 16000);
+  assert.equal(frames[0].canvasCropMs, undefined);
 });

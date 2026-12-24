@@ -8,6 +8,7 @@ import icon from '../../resources/icon.png?asset'
 import icon128 from '../../resources/icons/128x128.png?asset'
 import iconIco from '../../resources/icons/128x128.png?asset'
 import { registerBossRestrictionLog } from './bossRestrictionLog'
+import { registerTaskPowerGuard } from './taskPowerGuard'
 import { registerSystemPower } from './systemPower'
 import { recordRuntimeEvent, registerRuntimeLog } from './runtimeLog'
 import { tabManager, pickChannelForUrl } from './TabManager'
@@ -1316,11 +1317,16 @@ function registerIpc(): void {
         }
         const size = image.getSize()
         const png = image.toPNG()
+        const timing = diagnostics()
+        const encodeStarted = Date.now()
+        const base64 = png.toString('base64')
+        const mainBase64Ms = Math.max(0, Date.now() - encodeStarted)
         return {
           ok: true,
           data: {
-            ...diagnostics(),
-            base64: png.toString('base64'),
+            ...timing,
+            mainBase64Ms,
+            base64,
             width: size.width,
             height: size.height,
             bytes: png.length,
@@ -1398,6 +1404,12 @@ app.whenReady().then(() => {
   const qaDiagnostics = diagnosticOrigin.origin === PROD_TARGET_URL_QA2 && (!app.isPackaged || isQa2Build())
   registerRuntimeLog(resolveTargetUrl, () => mainWindow, localDev || qaDiagnostics)
   registerSystemPower(() => tabManager.getHomeWebContents())
+  registerTaskPowerGuard(
+    () => tabManager.getHomeWebContents(),
+    resolveTargetUrl,
+    () => mainWindow,
+    () => tabManager.getBossBackgroundThrottling()
+  )
   registerBossRestrictionLog()
   // 用户确认二级修复后，必须在创建 persist:ihr360-main session 之前备份旧分区。
   // BOSS 等招聘渠道分区与 launcher-data.json 都不在该目录内，不受影响。

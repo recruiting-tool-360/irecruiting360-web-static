@@ -75,6 +75,7 @@ export interface AppWindowBridge {
 
 /** 客户端正常退出前的 SPA 会话关闭握手。 */
 export interface AppLifecycleBridge {
+  syncTaskActive(active: boolean): void
   onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void
   onBeforeQuit(callback: (data: { requestId: string }) => void): () => void
   beforeQuitDone(requestId: string): void
@@ -577,6 +578,7 @@ export interface AutomationBridge {
       captureMode: 'capturePage' | 'frameSubscription'
       emptyFrameCount?: number
       mainDurationMs?: number
+      mainBase64Ms?: number
       tabActive?: boolean
       windowMinimized?: boolean
       rawFrame: boolean

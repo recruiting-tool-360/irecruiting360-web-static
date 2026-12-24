@@ -581,6 +581,11 @@ class TabManager {
     console.log(`[TabManager] BOSS 页签已销毁 tabs=${bossIds.join(',')}`)
   }
 
+  getBossBackgroundThrottling(): boolean | undefined {
+    const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null
+    return tab ? this.getUsableTabWebContents(tab)?.getBackgroundThrottling() : undefined
+  }
+
   /** 当前 BOSS 单例 tab 的 URL（无则空串） */
   getBossTabUrl(): string {
     const tab = this.bossTabId ? this.tabs.get(this.bossTabId) : null

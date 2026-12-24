@@ -1,6 +1,26 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-23
+最后更新：2026-12-24
+
+## 搜索简历取帧耗时
+
+每次 search / screenshot.frame 只记录本次尝试，单位为毫秒。未进入阶段省略，0 表示不足计时精度或同一毫秒完成。
+
+| 字段 | 范围 |
+| --- | --- |
+| frameStage | 最后进入的阶段 IPC、DECODE、CANVAS_CROP 或 PNG_EXPORT |
+| ipcMs | 主页调用 captureTab 至收到响应或等待终止，含主进程耗时和调度等待 |
+| mainDurationMs | 保留原口径，主进程取帧至 PNG 编码结束 |
+| mainBase64Ms | 主进程将 PNG 转成 Base64 的时间，成功响应可选 |
+| decodeMs | 主页创建 Image、设置数据源并等待 decode |
+| canvasCropMs | 裁剪坐标换算、Canvas 初始化及 drawImage |
+| pngExportMs | toDataURL、结果组装及收尾 |
+
+ipcMs 已经包含两段主进程耗时。差值还包括调度、序列化及跨进程传递。frameStage 仅指最后进入的阶段，定位瓶颈时对比各段数值。
+
+## 任务后台执行保护
+
+app:task-active 只接收布尔值。power.guard 记录 onBattery、blockerActive、homeThrottled、bossThrottled、windowVisible、windowFocused、windowMinimized、mainLagMs 和 signalAgeMs。heartbeat.health 记录 webLagMs、heartbeatPending、healthyAgeMs、tokenReadMs 与总耗时 durationMs。电池供电不代表 Windows 已开启省电模式。
 
 ## 招聘画像模板与默认十三薪
 

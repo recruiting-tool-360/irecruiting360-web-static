@@ -799,7 +799,7 @@ const ATTACHMENT_SCROLL_STEP_PERCENT = 70;
 const MAX_ATTACHMENT_SCREENSHOTS = 80;
 const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
-  "2026-12-23-recommend-repaint-v27";
+  "2026-12-24-recommend-repaint-v28";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
   "2026-12-10-attachment-scrollbar-v6";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
@@ -931,13 +931,29 @@ async function loadScreenshot(base64) {
   return image;
 }
 
-async function cropCapturedFrame(shot, rect) {
+// 每次取帧独立计时。超时先结算当前阶段，迟到的异步回调不能修改已发出的记录。
+const frameTimingKeys = { IPC: "ipcMs", DECODE: "decodeMs", CANVAS_CROP: "canvasCropMs", PNG_EXPORT: "pngExportMs" };
+function createFrameTiming() {
+  const fields = {};
+  let since;
+  function mark(stage) {
+    const now = Date.now();
+    if (since !== undefined) fields[frameTimingKeys[fields.frameStage]] = Math.max(0, now - since);
+    since = stage ? now : undefined;
+    if (stage) fields.frameStage = stage;
+  }
+  return { fields, mark };
+}
+
+async function cropCapturedFrame(shot, rect, mark) {
   if (!shot?.rawFrame) return shot;
   const viewport = shot.sourceViewport;
   if (!viewport || !(viewport.width > 0) || !(viewport.height > 0)) {
     throw new Error("RESUME_SCREENSHOT_VIEWPORT_MISSING");
   }
+  mark?.("DECODE");
   const image = await loadScreenshot(shot.base64);
+  mark?.("CANVAS_CROP");
   const scaleX = image.naturalWidth / viewport.width;
   const scaleY = image.naturalHeight / viewport.height;
   const sourceX = Math.max(0, Math.round(rect.x * scaleX));
@@ -970,6 +986,7 @@ async function cropCapturedFrame(shot, rect) {
       output.width,
       output.height
     );
+    mark?.("PNG_EXPORT");
     const dataUrl = output.toDataURL("image/png");
     const base64 = dataUrl.split(",")[1];
     if (!base64) throw new Error("RESUME_SCREENSHOT_CROP_FAILED");
@@ -2281,32 +2298,40 @@ export async function captureBossResumeLongScreenshot(
   };
 
   const captureSlice = async (rect, signature) => {
-    // 所有分片只订阅目标页。首次失败后重绘，最后一次同时复核后台视口。
+    // 所有分片只订阅目标页。首屏主动重绘，后续分片仅重试时重绘，最后一次同时复核后台视口。
     for (let attempt = 1; attempt <= 3; attempt++) {
       checkStopped();
       const started = Date.now();
-      const repaint = attempt > 1;
+      const repaint = captureStage === "FIRST_PROBE" || attempt > 1;
+      const { fields, mark } = createFrameTiming();
       let stats;
       let errorCode;
       try {
-        const result = await withinDeadline(() => automation.captureTab({
-          tabId, rect, captureMode: BOSS_RESUME_CAPTURE_MODE, rawFrame: true,
-          repaint, restoreViewport: attempt === 3, deadline: sliceDeadline
-        }), sliceDeadline, "RESUME_SLICE_TIMEOUT");
+        const result = await withinDeadline(async () => {
+          mark("IPC");
+          const response = await automation.captureTab({
+            tabId, rect, captureMode: BOSS_RESUME_CAPTURE_MODE, rawFrame: true,
+            repaint, restoreViewport: attempt === 3, deadline: sliceDeadline
+          });
+          mark();
+          stats = response?.data || response?.error;
+          return response;
+        }, sliceDeadline, "RESUME_SLICE_TIMEOUT");
         checkStopped();
-        stats = result?.data || result?.error;
         if (!result?.ok || !result.data?.base64) {
           throw captureError(result?.error?.code || "RESUME_CAPTURE_EMPTY");
         }
-        return await withinDeadline(() => cropCapturedFrame(result.data, rect),
+        return await withinDeadline(() => cropCapturedFrame(result.data, rect, mark),
           sliceDeadline, "RESUME_SLICE_TIMEOUT");
       } catch (error) {
         errorCode = error?.code || "RESUME_CAPTURE_FAILED";
         if (attempt === 3 || ["TASK_STOPPED", "FRAME_NAVIGATED", "TAB_NOT_FOUND", "WEB_CONTENTS_DESTROYED",
           "WC_DESTROYED", "RESUME_SLICE_TIMEOUT", "BAD_REQUEST"].includes(errorCode)) throw error;
       } finally {
+        mark();
         runtimeEvent("search", "screenshot.frame", errorCode ? "FAILED" : "SUCCESS", {
-          ...captureContext(), frameAttempt: attempt, repaintRequested: repaint, errorCode,
+          ...captureContext(), ...fields, mainBase64Ms: stats?.mainBase64Ms,
+          frameAttempt: attempt, repaintRequested: repaint, errorCode,
           durationMs: Date.now() - started, mainDurationMs: stats?.mainDurationMs,
           emptyFrameCount: stats?.emptyFrameCount, tabActive: stats?.tabActive,
           windowMinimized: stats?.windowMinimized
