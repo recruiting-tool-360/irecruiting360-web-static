@@ -118,19 +118,23 @@ test("停止任务保留停止码，不误报滚动失败", async t => {
   assert.equal(rows.some(row => row.step === "screenshot.scroll"), false);
 });
 
-test("回复在线简历每轮保留输入、回退与实测位移，导出不含 DOM 和候选人内容", async t => {
+function setupOnlineResume(t, mode = "mixed") {
   let now = 0;
   let top = 0;
   let round = 0;
-  let visible = true;
+  let visible = false;
+  const clicks = [];
+  let writes = 0;
   t.mock.method(Date, "now", () => now);
   t.mock.method(globalThis, "setTimeout", (done, ms) => { now += ms; done(); });
   const rows = setup(t, {
     clickOnTab: async ({ selector }) => {
+      clicks.push(selector);
       visible = selector !== "close";
       return { ok: true };
     },
     evalOnTab: async ({ code }) => {
+      if (/\.scrollTop\s*[+-]?=(?!=)|\.scroll(?:To|By)?\s*\(/.test(code)) writes++;
       let result = { found: false };
       if (code.includes("resume-btn-online")) result = { found: true, visible: true, selector: "open" };
       else if (code.includes(".close-btn") && !code.includes("detectBossEntitlementDialog")) {
@@ -138,40 +142,84 @@ test("回复在线简历每轮保留输入、回退与实测位移，导出不�
       } else if (code.includes("contentVisible")) {
         result = { dialogVisible: visible, contentVisible: visible };
       } else if (code.includes("buildElementKey")) {
-        result = { targets: [{ key: "private", scrollTop: top }] };
+        result = { targets: mode === "unmeasured" ? [] : [{ key: "private", scrollTop: top }] };
       }
       return { ok: true, result };
     },
     mouseWheel: async () => {
       round++;
-      if (round === 2) throw Object.assign(new Error("private"), { code: "WHEEL_ERROR" });
-      if (round === 1) top += 123.5;
+      if (mode === "error" || (mode === "mixed" && round === 2)) {
+        throw Object.assign(new Error("private"), { code: "WHEEL_ERROR" });
+      }
+      if (mode === "mixed" && round === 1) top += 123.5;
       return { ok: true, data: { eventCount: 3 } };
     },
     sendCdp: async ({ params }) => {
-      if (round === 2 && params.type === "mouseWheel") top += params.deltaY;
+      if (mode === "error") throw new Error("CDP failed");
+      if (mode === "mixed" && round === 2 && params.type === "mouseWheel") top += params.deltaY;
       return { ok: true };
     }
   });
-  await viewBossOnlineResume({ tabId: 1, random: () => 0, logContext: { ...context, jobName: "private" } });
+  t.after(() => assert.equal(writes, 0, "在线简历禁止用脚本修改滚动位置"));
+  return { rows, clicks };
+}
+
+test("回复在线简历每轮保留输入、回退与实测位移，导出不含 DOM 和候选人内容", async t => {
+  const { rows } = setupOnlineResume(t);
+  const result = await viewBossOnlineResume({ tabId: 1, random: () => 0, logContext: { ...context, jobName: "private" } });
+  assert.equal(result.scrolled, true);
   const logs = rows.filter(row => row.step === "candidate.online_resume.scroll");
   assert.equal(logs[0].phase, "PLAN");
   assert.equal(logs[0].dwellMs, 4000);
   assert.equal(logs[0].scrollCount, 3);
-  assert.equal(logs.filter(row => row.phase === "START").length, 6);
+  assert.equal(logs.filter(row => row.phase === "START").length, 5);
   assert.deepEqual(logs.filter(row => !["PLAN", "START"].includes(row.phase))
     .map(row => [row.scrollIndex, row.inputMode, row.phase, row.actualDelta]), [
     [1, "native-wheel", "SUCCESS", 123.5],
     [2, "native-wheel", "FAILED", undefined],
     [2, "cdp-wheel", "SUCCESS", 320],
     [3, "native-wheel", "TIMEOUT", 0],
-    [3, "cdp-wheel", "TIMEOUT", 0],
-    [3, "dom-fallback", "TIMEOUT", 0]
+    [3, "cdp-wheel", "TIMEOUT", 0]
   ]);
   assert.equal(logs.at(-1).reason, "NO_MOVEMENT");
   assert.equal(logs.at(-1).candidateIndex, 0);
   assert.equal(logs.at(-1).taskId, context.taskId);
   assert.doesNotMatch(JSON.stringify(rows), /private/);
+});
+
+for (const mode of ["stuck", "unmeasured", "error"]) {
+  test("回复在线简历两种滚轮均未确认位移，按计划结束并关闭 " + mode, async t => {
+    const { rows, clicks } = setupOnlineResume(t, mode);
+    const result = await viewBossOnlineResume({ tabId: 1, random: () => 0 });
+    assert.deepEqual(clicks, ["open", "close"]);
+    assert.equal(result.closed, true);
+    assert.equal(result.scrolled, false);
+    const logs = rows.filter(row => row.step === "candidate.online_resume.scroll");
+    const attempts = logs.filter(row => row.phase === "START");
+    assert.deepEqual(attempts.map(row => row.inputMode), [
+      "native-wheel", "cdp-wheel", "native-wheel", "cdp-wheel", "native-wheel", "cdp-wheel"
+    ]);
+    const phase = mode === "error" ? "FAILED" : "TIMEOUT";
+    const outcomes = logs.filter(row => row.phase === phase);
+    assert.equal(outcomes.length, 6);
+    if (mode !== "error") {
+      const reason = mode === "stuck" ? "NO_MOVEMENT" : "NO_MEASUREMENT";
+      assert.ok(outcomes.every(row => row.reason === reason));
+    }
+  });
+}
+
+test("回复在线简历等待滚动期间停止，不再发出输入或强制关闭", async t => {
+  const { rows, clicks } = setupOnlineResume(t, "stuck");
+  const code = "BOSS_REPLY_TASK_STOPPED_USER";
+  await assert.rejects(viewBossOnlineResume({
+    tabId: 1,
+    beforeOperation: () => {
+      if (rows.some(row => row.inputMode === "native-wheel")) throw Object.assign(new Error(), { code });
+    }
+  }), { code });
+  assert.deepEqual(clicks, ["open"]);
+  assert.deepEqual(rows.filter(row => row.inputMode && row.phase === "START").map(row => row.inputMode), ["native-wheel"]);
 });
 
 test("搜索滚轮发出后中断仍能关联输入方式和请求位移", async t => {

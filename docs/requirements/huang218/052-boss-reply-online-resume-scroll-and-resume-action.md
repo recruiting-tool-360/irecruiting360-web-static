@@ -1,6 +1,8 @@
 # BOSS 回复任务在线简历滚动与求简历动作修复
 
-最后更新：2026-12-03
+最后更新：2026-12-24
+
+> 原文中的 DOM 滚动降级已由[需求 099](099-reply-online-resume-wheel-only.md)取代。在线简历仅使用原生和 CDP 滚轮，禁止写入 `scrollTop`。
 
 状态：已实现待真实 Electron/BOSS 复测
 
