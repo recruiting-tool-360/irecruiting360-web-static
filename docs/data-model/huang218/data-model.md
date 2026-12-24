@@ -1,6 +1,70 @@
 # irecruiting360-web-static：数据模型
 
-最后更新：2026-12-21
+最后更新：2026-12-24
+
+## 搜索简历取帧耗时
+
+每次 search / screenshot.frame 只记录本次尝试，单位为毫秒。未进入阶段省略，0 表示不足计时精度或同一毫秒完成。
+
+| 字段 | 范围 |
+| --- | --- |
+| frameStage | 最后进入的阶段 IPC、DECODE、CANVAS_CROP 或 PNG_EXPORT |
+| ipcMs | 主页调用 captureTab 至收到响应或等待终止，含主进程耗时和调度等待 |
+| mainDurationMs | 保留原口径，主进程取帧至 PNG 编码结束 |
+| mainBase64Ms | 主进程将 PNG 转成 Base64 的时间，成功响应可选 |
+| decodeMs | 主页创建 Image、设置数据源并等待 decode |
+| canvasCropMs | 裁剪坐标换算、Canvas 初始化及 drawImage |
+| pngExportMs | toDataURL、结果组装及收尾 |
+
+ipcMs 已经包含两段主进程耗时。差值还包括调度、序列化及跨进程传递。frameStage 仅指最后进入的阶段，定位瓶颈时对比各段数值。
+
+## 任务后台执行保护
+
+app:task-active 只接收布尔值。power.guard 记录 onBattery、blockerActive、homeThrottled、bossThrottled、windowVisible、windowFocused、windowMinimized、mainLagMs 和 signalAgeMs。heartbeat.health 记录 webLagMs、heartbeatPending、healthyAgeMs、tokenReadMs 与总耗时 durationMs。电池供电不代表 Windows 已开启省电模式。
+
+## 招聘画像模板与默认十三薪
+
+历任公司使用 EMPLOYMENT，工作稳定性使用 EMPLOYMENT_TIME。薪资 display_value 兼容旧格式及带薪数区间的文本，金额按元展示。
+
+## 搜索简历截图 IPC
+
+取帧可携带 repaint、restoreViewport、deadline。resumeDrag 传入 tabId、operationId、x、startY、endY、steps、deadline，截止时间使用 Unix 毫秒。结果包含 ok、code、stage、durationMs、eventCount、safe。cancelResumeDrag 按标签和操作编号取消。运行状态不持久化，日志仅记录受限的状态、操作耗时、空帧数和窗口标记。
+
+## 画像月薪统一为元
+
+卡片和编辑框共用月薪解析，兼容万、千、K、元、单边及混合单位。保留薪数后缀，不改原始消息。等值比较使用元，历史未知格式保留原文。
+
+## 画像评分格式和多轮确认
+
+手动编辑保留分值原文，先校验正整数格式再生成数字载荷。格式错误时禁用保存并阻止从搜索提交。历史同维度同规则空分可保留，字母、空格等错误输入不能按空分放行。
+
+## 加减分确认与历史空分值兼容
+
+沿用 score 和待确认消息结构。加减分均为 1 至 10 的正整数，减分方向由 PENALTY 表达。两组分别最多 10 分，不参与权重 90 分的分配。原维度原规则的历史空值保留为空。
+
+## 多轮权重确认与主动展示画像
+
+流式和静态响应增加布尔字段 `showProfileCard` 和 `profileDraft`，分别表示主动展示、展示的是本地草稿。历史 Map 使用字符串形式的 `showProfileCard`，未发布草稿沿用 `profileChanged`。旧消息仍支持 `[&AI_SEARCH&]`。内部权重方案不返回前端。
+
+## 待确认方案版本校验与自动搜索
+
+画像接口可返回 weightExpiry 失效提示或 weightCheckError 校验失败提示。静态和流式聊天返回 weightExpired，失效时 positionProfile 为最新画像，profileChanged、weightPending 和 searchReady 均为 false。历史响应已含失效消息，按消息 ID 去重。无需数据库迁移。
+
+## 搜索前确认是否放弃权重修改
+
+GET `/ihire/chat/refreshHarnessProfile` 返回的 `data.weightConfirmation` 在有待确认方案时含 `id` 和 `summary`。POST `/ihire/chat/discardWeightPlan` 传查询参数 `chatId` 和 `planId`。成功返回助手消息，其中 `weightPending` 是字符串 `false`。方案不匹配、无权访问或并发更新返回空对象，客户端停止本次搜索。无需数据库迁移。
+
+## 职位画像权重确认
+
+流式及静态聊天响应新增布尔字段 `weightPending`，会话历史中为字符串。按会话取最近一次明确的状态，忽略无此字段的任务消息。待确认时 `profileChanged` 和 `searchReady` 均为 false。
+
+## 职位画像版本校验
+
+编辑基线由画像主体 ID、版本编码及状态组成。i快招提交 expectedProfileId、expectedProfileVersion 和 expectedProfileStatus，由招聘 i 快招代理读取平台当前画像比较，平台保存协议保持不变。CANDIDATE 和 PUBLISHED 分开校验，无需新增数据库字段。
+
+## 职位画像规则与搜索保存
+
+职位画像的 structured 和 tagContent 仅包含已有维度。标签的 rule_type 支持六种规则，weight 表示权重，score 表示加扣分。空标签组表示缺失，明确选择「不限」的维度保留。
 
 ## 简历滚动事件
 
@@ -231,3 +295,7 @@ system.power 事件的 phase 为 LOCK_SCREEN、UNLOCK_SCREEN、SUSPEND 或 RESUM
 JSONL 运行事件 collection/jobs.rights/RESULT 的 collectionId、batchNo（从 1 开始）对应追加的 jobs.raw 行。后者包含整行 raw、reason、rightsSource、rawRightsSource 和 rightsPagePath。reason 区分 VIEW_RIGHTS_URL_MISSING、OUTER_URL_INVALID、H5_URL_MISSING、INNER_URL_INVALID、UNSUPPORTED_RIGHTS_PATH、PURCHASED 和 ACCOUNT_POOL。
 
 RuntimeLogFilter 在 start、end、taskId 之外支持可选 jobBatch，含 collectionId、capturedAt 和 rows。仅在支持此能力、无任务筛选且时间命中左闭右开范围时附带。每条 raw 保留接口原始对象，外层元数据由共享格式化函数构造。
+
+## 2026-12-22 推荐简历采集统计与提示
+
+任务内存字段 collectionStats 包含 success、failed 和分阶段 failures。统计仅覆盖实际采集，成功表示上传成功，不代表评分达标。渠道完成沿用 errorCode、errorMessage。RESUME_COLLECTION_FAILED 对应 FAILED，RESUME_COLLECTION_PARTIAL 对应 COMPLETED。无表结构变更。

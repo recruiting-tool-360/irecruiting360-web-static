@@ -1,18 +1,17 @@
 /**
- * BOSS 推荐牛人「立即沟通」新逻辑。
+ * BOSS 推荐牛人搜索任务自动打招呼。
  *
- * 旧逻辑（bossScheduleInterview）：收藏候选人 → 打开 BOSS 互动消息页。
- * 新逻辑（本模块）：
+ * 手动「立即沟通」由 bossInteractionGreet 独立处理。
  *   1) 定位**已打开的 BOSS 推荐牛人列表 tab**（zhipin.com/web/chat/recommend）。
  *      - 不存在 / 当前没有这个推荐列表页面 → 报错码 NO_RECOMMEND_TAB，由调用方提示用户。
  *   2) 在该列表 DOM 里按 data-geekid / data-geek 找这个牛人卡片
  *      （卡片结构见 docs/boss地址资料.md L1198-1446）。
  *      - 找不到 → 报错码 GEEK_NOT_IN_LIST，由调用方提示用户。
- *   3) 切换到该 tab（activate）→ 把卡片滚到可视区 →
+ *   3) 保持用户当前标签，在推荐页将卡片滚到可视区，
  *      CDP 自动点击卡片右侧的「打招呼」按钮（button.btn-greet，见 L1430-1432）。
  *
  * 依赖 Electron 客户端的 CDP 自动化能力：
- *   - window.api.tabs.list / window.api.tabs.activate
+ *   - window.api.tabs.list
  *   - window.api.automation.evalOnTab（只读 DOM + scrollIntoView，零风控）
  *   - window.api.automation.clickOnTab（CDP Input.dispatchMouseEvent，isTrusted=true）
  *
@@ -20,17 +19,17 @@
  *    不会误点到卡片信息块。
  */
 
-import { lookupGeekId } from "src/util/automation/recommendGeekIdMap";
+import { lookupGeekId } from "./recommendGeekIdMap.js";
 import {
   createBossRecommendGreetingNotConfirmedResult,
   isBossLoginLocation,
   resolveBossRecommendGreetingProbe
-} from "src/util/automation/bossRecommendGreetingConfirmation";
+} from "./bossRecommendGreetingConfirmation.js";
 import {
   BOSS_ENTITLEMENT_REQUIRED,
   detectBossEntitlementDialog,
   probeOccludedEntitlement
-} from "src/util/automation/bossEntitlementDialog";
+} from "./bossEntitlementDialog.js";
 
 const BOSS_CHANNEL = "boss";
 /** 推荐牛人列表的 URL 片段（宿主 chat 页 + 内嵌 iframe 页都算） */
@@ -65,7 +64,7 @@ function isRecommendTab(t) {
  * 从 resume 里抽取所有可能用于匹配 BOSS 推荐卡 data-geekid / data-geek 的候选 ID。
  * BOSS 推荐卡 DOM 上 data-geekid = encryptGeekId（见 bossHumanizeBrowse.js DOM 假设）。
  *
- * @param {object} resume ResumeCard 的 resume 对象（推荐牛人通常带 _raw 原始 geek）
+ * @param {object} resume 搜索任务中的候选人（推荐牛人通常带 _raw 原始 geek）
  * @returns {string[]}
  */
 export function extractGeekIds(resume) {
@@ -571,7 +570,7 @@ async function waitForGreetingConfirmation(tabId, geekIds, geekName) {
 /**
  * 在已打开的 BOSS 推荐牛人列表里，找到该牛人并自动点「打招呼」。
  *
- * @param {object} resume ResumeCard 的 resume 对象
+ * @param {object} resume 搜索任务中的候选人
  * @returns {Promise<{ ok: boolean, code?: string, message?: string, tabId?: string }>}
  *   code 取值：
  *     - NOT_IN_CLIENT      非客户端环境
@@ -684,17 +683,7 @@ export async function greetBossRecommendGeek(resume) {
 
   const tabId = matched.tab.id;
 
-  // 3) 切到该 tab，让用户看到推荐列表页
-  try {
-    if (typeof window.api.tabs.activate === "function") {
-      await window.api.tabs.activate(tabId);
-    }
-  } catch (e) {
-    console.warn("[bossRecommendGreet] tabs.activate 失败（忽略）:", e?.message || e);
-  }
-  await sleep(300);
-
-  // 3.5) 把打招呼按钮滚到可视区（否则 clickOnTab requireVisible 会失败）
+  // 3) 搜索任务锁定的 BOSS 标签在后台仍有真实视口，按 tabId 滚动即可，保留用户当前标签。
   try {
     await window.api.automation.evalOnTab({
       tabId,

@@ -1,3 +1,4 @@
+import { canFinishRecommendation, createSearchExecutionGate, executeSearchWhenFree } from "../../util/searchExecutionGate.js";
 import { powerBlocksTasks, powerGeneration } from "../../util/clientPowerState.js";
 import { runtimeEvent, runtimeFailure, captureRuntimeTask } from "../../util/runtimeLog.js";
 /**
@@ -1065,6 +1066,8 @@ const getters = {
 
 // ---------- actions ----------
 
+const executionGate = createSearchExecutionGate();
+
 const actions = {
   /**
    * 拉取当前用户的任务队列（GET /search/task/queue）。
@@ -1451,7 +1454,14 @@ const actions = {
    *
    * 返回：`{ ok, stoppedChannels, errors, message? }`
    */
-  async stopForChat({ state, commit, getters, dispatch, rootGetters, rootState }, payload) {
+  async stopForChat({ dispatch }, payload) {
+    return executionGate.stop(
+      () => dispatch("stopAndCleanUp", payload),
+      () => dispatch("processQueue")
+    );
+  },
+
+  async stopAndCleanUp({ state, commit, getters, dispatch, rootGetters, rootState }, payload) {
     // 兼容两种入参：字符串 chatId（用户点停止）/ 对象 { chatId, skipFinish }（登录失效暂停，不 finish channel）
     const chatId = typeof payload === "string" ? payload : payload?.chatId;
     const skipFinish = typeof payload === "object" && payload ? !!payload.skipFinish : false;
@@ -2111,7 +2121,10 @@ const actions = {
     if (state.runningTaskId) return;
     const next = state.queue[0];
     if (!next) return;
-    await dispatch("runTask", next);
+    await executionGate.run(
+      () => dispatch("runTask", next),
+      () => dispatch("processQueue")
+    );
   },
 
   /**
@@ -2135,7 +2148,7 @@ const actions = {
   async runTask({ state, commit, dispatch, rootState, rootGetters }, taskId) {
     if (powerBlocksTasks()) return;
     const task = state.tasksById[taskId];
-    if (!task || !task.channels?.length) {
+    if (!task || !task.channels?.length || state.userStoppedTaskIds?.[String(taskId)]) {
       commit("dequeue", taskId);
       return;
     }
@@ -2657,7 +2670,7 @@ const actions = {
 
         const executionChatId =
           state.tasksById[taskId]?.uiChatId || uiChatId || task.chatId;
-        const execRes = await executor({
+        const execute = () => executor({
           chatId: executionChatId,
           selectedModules: { search: hasSearch, recommend: hasRecommend },
           matchedBossJobId,
@@ -2677,35 +2690,12 @@ const actions = {
           // 跳过重复 saveCondition（节省一个 API 调用 + 保证条件 id 跟 channel 绑定一致）
           searchRequestData: searchRequestDataForExec
         });
-        if (execRes && execRes.status === "FAILED") {
+        const execRes = await executeSearchWhenFree(execute, () =>
+          state.runningTaskId !== taskId || state.userStoppedTaskIds?.[String(taskId)] || powerBlocksTasks()
+        );
+        if (execRes?.status !== "SUCCESS") {
           runFailed = true;
-          runError = { code: "EXECUTOR_FAILED", message: execRes.message || "聚合搜索失败" };
-        } else if (execRes && execRes.status === "SKIPPED") {
-          // SKIPPED 表示 aggregateSearchInFlight=true（前一次 executor 还在跑）
-          // 这种情况下 ChannelConfig 可能正在被填充，等 inFlight 变 false 再继续，
-          // 否则下面调 postSearchResults 拿到的可能是空 / 不完整数据
-          //
-          // ⚠️ 节奏说明：2026-05-24 把上限从 60s 延长到 20 分钟。
-          // 原因：runRealAggregateSearch 在 try 内调 doFetchRecommend，doFetchRecommend
-          // 内部跑 runBossRecommend（含 humanize+pagination 循环，可能 10+ 分钟），
-          // 这期间 inFlight 一直 true。旧版 60s 远远不够 → 这里超时跳出后 runTask
-          // 继续往下走 finish，把还在跑的 humanize 流程提前中断。
-          // 新版 20 分钟兜底，跟下面推荐 phase 等待一致（注意：inFlight 一旦释放就立刻
-          // break，正常情况下不会真等满 20 分钟，只有异常死锁才会触发这个上限）。
-          console.log(
-            `[任务流程] [SearchTasks] runTask: executor SKIPPED（前一次还在跑），等 inFlight 释放...`
-          );
-          const POLL_INTERVAL_MS = 500;
-          const MAX_WAIT_MS = 20 * 60_000; // 20 分钟兜底
-          const startWait = Date.now();
-          while (Date.now() - startWait < MAX_WAIT_MS) {
-            const stillRunning = rootGetters && rootGetters.getAggregateSearchInFlight === true;
-            if (!stillRunning) break;
-            await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
-          }
-          console.log(
-            `[任务流程] [SearchTasks] runTask: inFlight 释放 / 超时，等待耗时 ${Date.now() - startWait}ms`
-          );
+          runError = { code: execRes?.code || "EXECUTOR_FAILED", message: execRes?.message || "聚合搜索未完成" };
         }
         } catch (e) {
           runtimeFailure("search", "execution.aggregate", e, { ...logContext, errorCode: "RUN_ERROR" });
@@ -2734,7 +2724,7 @@ const actions = {
       //
       // 同时加 **最小等待 2s**：给 scoreAutoUpdater 启动（被 Vue watcher 触发，next tick 才跑）留时间。
       const precheckBlocked = state.recommendClientOutcome?.[taskId]?.phase === "QUOTA_PRECHECK";
-      if (!runFailed && !(precheckBlocked && !hasSearch)) {
+      if (!runFailed && hasSearch) {
         const MAX_WAIT_AI_MS = 10 * 60 * 1000;
         const MIN_WAIT_AI_MS = 2000; // 给异步状态推送 settle 时间
         // ★ 「等 AI 启动」窗口：AI 评分是 saveResumeDetailPlus 异步触发的（详情解析完才
@@ -2812,15 +2802,7 @@ const actions = {
             ` recommendPending=${recommendScoreUpdater?.pendingBlindIds?.size || 0}` +
             ` aiStoreActive=${rootGetters && rootGetters.getAiAnalyzingActive === true}`
         );
-        // 推荐渠道：AI 评分 + 详情都跑完 → 标 DONE，TaskStatusCard 推荐卡进入"完毕"
-        if (hasRecommend) {
-          const recommendOutcome = state.recommendClientOutcome?.[taskId];
-          commit("setRecommendClientPhase", {
-            taskId,
-            phase:
-              recommendOutcome?.code === "BOSS_ENTITLEMENT_REQUIRED" ? "PARTIAL" : "DONE"
-          });
-        }
+        // 推荐阶段由实际执行器维护，队列空闲不能替代预筛和采集完成。
       }
 
       // 4) 不论成功失败，都要给每个 channel 调接口（成功 → SUCCESS + results；失败 → FAILED）
@@ -2949,100 +2931,12 @@ const actions = {
           continue;
         }
 
-        // ★ 推荐通道独立保险：finish 推荐前**再等一次推荐 AI 评分完成**。
-        //
-        // 背景：runTask 顶层 AI wait loop 已经检查了 recommendScoreUpdater，但实际跑下来
-        // 可能时序漂移（IndexPage runRealAggregateSearch fire-and-forget 跟 runTask
-        // executor SKIPPED polling 是两条并行流程，AI wait loop 可能在 doFetchRecommend
-        // 启动 recommendScoreUpdater **之前**就退出了，此时 recommendScoreUpdater.timer=null
-        // → 看起来 "AI 已经完成"，但实际推荐流程压根没启动 → 这里给推荐 channel 调 finish
-        // 是错的，应该等推荐真正跑完）。
-        //
-        // 这里加 per-channel 保险：finish RECOMMEND 之前再 polling 一次 recommendScoreUpdater，
-        // **既要等 timer 启动**（推荐流程开始），**也要等 pending 清零**（评分跑完）。
-        // 最长 10 分钟兜底，避免推荐通道异常时永远卡死。
-        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" && !runFailed && !precheckBlocked && finishPayload.errorCode !== "RIGHTS_EXHAUSTED") {
-          try {
-            const rsuMod = await import("src/utils/recommendScoreUpdater");
-            const rsu = rsuMod.default || rsuMod;
-            if (rsu) {
-              // ⚠️ 节奏说明（2026-05-24 改）：
-              //
-              // 旧版用「60s 内没看到 scoreUpdater active 就放弃」当兜底，原因是早期
-              // doFetchRecommend 不带 humanize 几秒内就跑到 recommendScoreUpdater.start()。
-              //
-              // 现在加了 humanize+pagination 循环（每轮 70-230s，N 轮可能 10+ 分钟），
-              // scoreUpdater 必须等 humanize 全部跑完才能启动。60s 窗口远远不够 →
-              // runTask 误判推荐异常 → 提前 finish → 中断 humanize → 数据丢失。
-              //
-              // 新版改用 recommendClientPhase 状态机驱动：
-              //   - phase=DONE   → humanize 完成 + scoreUpdater 完成 → break
-              //   - phase=FAILED → 推荐流程失败 → break
-              //   - phase 30s 内一直 IDLE → 真没启动（doFetchRecommend 异常/没调）→ break
-              //   - 其它中间态（WAITING/OPENING/SELECTING/SELECTED/FETCHING/FETCHED/SAVED/SCORING）→ 继续等
-              //   - 总上限 20 分钟兜底（humanize 极端情况 + AI 评分 60 条简历）
-              const REC_WAIT_MAX_MS = 20 * 60 * 1000; // 20 分钟硬兜底
-              const REC_POLL_MS = 1000;
-              const REC_NO_PHASE_GRACE_MS = 30 * 1000; // 30s 没看到任何 phase 推进 = 真没启动
-              const recStart = Date.now();
-              let seenActiveAi = false;
-              let seenAnyPhase = false;
-              const phaseHistory = []; // 调试用，记 phase 变化轨迹
-              let lastPhase = null;
-              console.log(
-                `[任务流程] [SearchTasks] runTask: finish RECOMMEND/BOSS 前等推荐 phase 终态 (channelId=${maskLogIdentifier(ch.taskChannelId)}, taskId=${maskLogIdentifier(taskId)})`
-              );
-              while (Date.now() - recStart < REC_WAIT_MAX_MS) {
-                const timerOn = !!rsu.timer;
-                const pending = rsu.pendingBlindIds?.size || 0;
-                const phase = state.recommendClientPhase?.[taskId]?.phase || "IDLE";
-                const elapsed = Date.now() - recStart;
-
-                if (timerOn || pending > 0) seenActiveAi = true;
-                if (phase && phase !== "IDLE") seenAnyPhase = true;
-                if (phase !== lastPhase) {
-                  phaseHistory.push(`${elapsed}ms:${phase}`);
-                  lastPhase = phase;
-                }
-
-                // 终态判定
-                if (phase === "FAILED") {
-                  console.warn(
-                    `[任务流程] [SearchTasks] runTask: 推荐 phase=FAILED (耗时 ${elapsed}ms) → finish`
-                  );
-                  break;
-                }
-                if ((phase === "DONE" || phase === "PARTIAL") && !timerOn && pending === 0) {
-                  // phase=DONE 表示 doFetchRecommend 业务流程跑完（含 humanize + /results + /detail）
-                  // 同时 scoreUpdater 已停（timer null + pending 0）→ AI 评分也跑完 → 真正可 finish
-                  break;
-                }
-
-                // 兜底：30s 内 phase 一直 IDLE → 推荐根本没启动（doFetchRecommend 异常或没调）
-                if (!seenAnyPhase && elapsed >= REC_NO_PHASE_GRACE_MS) {
-                  console.warn(
-                    `[任务流程] [SearchTasks] runTask: 推荐 phase 30s 内一直 IDLE，doFetchRecommend 可能异常，跳过等待 → finish`
-                  );
-                  break;
-                }
-
-                await new Promise((r) => setTimeout(r, REC_POLL_MS));
-              }
-              const recWaitMs = Date.now() - recStart;
-              console.log(
-                "[任务流程]", `[SearchTasks] runTask: 推荐 phase 等待结束 耗时=${recWaitMs}ms ` +
-                  `final phase=${state.recommendClientPhase?.[taskId]?.phase || "IDLE"} ` +
-                  `seenActiveAi=${seenActiveAi} seenAnyPhase=${seenAnyPhase} ` +
-                  `timer=${!!rsu.timer} pending=${rsu.pendingBlindIds?.size || 0} ` +
-                  `轨迹=[${phaseHistory.join(" → ")}]`
-              );
-            }
-          } catch (e) {
-            console.warn(
-              "[任务流程] [SearchTasks] runTask: 加载 recommendScoreUpdater 失败，跳过等待:",
-              e?.message || e
-            );
-          }
+        // 仅执行器明确完成后允许普通成功。保留权益耗尽等有原因的终止协议。
+        if (ch.businessChannel === "RECOMMEND" && ch.channelSubType === "BOSS" &&
+            !canFinishRecommendation(finishPayload, state.recommendClientPhase?.[taskId]?.phase)) {
+          finishWriteFailed = true;
+          console.warn("[任务流程] 推荐执行尚未完成，跳过成功上报");
+          continue;
         }
 
         try {
@@ -3139,6 +3033,7 @@ const actions = {
         `[任务流程] [SearchTasks] runTask: 任务收敛 taskId=${maskLogIdentifier(taskId)} status=${state.tasksById[taskId]?.taskStatus} totalCollected=${totalCollected} finishWriteFailed=${finishWriteFailed}`
       );
 
+      if (state.runningTaskId != null && state.runningTaskId !== taskId) return;
       // 6) 清理 SSE + 队列状态 + taskResumeIdMap
       taskSse.disconnect();
       if (!finishWriteFailed) {
@@ -3171,6 +3066,7 @@ const actions = {
       // 后端按 RUNNING > WAITING > RESTING + create_time 排序，前端不再维护本地排队
       void dispatch("resumeFromCurrent");
     } catch (err) {
+      if (state.runningTaskId != null && state.runningTaskId !== taskId) return;
       // ===== finally 保护：无论怎么挂掉，都要清 runningTaskId =====
       console.error(
         `[任务流程] [SearchTasks] runTask 未捕获异常 taskId=${maskLogIdentifier(taskId)}：清理 runningTaskId 避免卡死`,
@@ -4132,6 +4028,7 @@ const actions = {
         error: null,
         targetCount:
           Number(data.targetCount ?? data.target_count ?? existing?.targetCount) || 0,
+        collectionStats: existing?.collectionStats,
         searchRequestData: existing?.searchRequestData || null,
         bossFilters: existing?.bossFilters || null,
         restartCleanup:

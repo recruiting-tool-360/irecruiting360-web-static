@@ -1,5 +1,65 @@
 # AI 编码摘要索引
 
+- [清空搜索复用打招呼的互动导航](../../ai_log/huang218/2026-12-24-008-restart-interaction.md)，仅统一进入收藏列表的方式。
+
+- [权益采集关闭 BOSS 首登客户端下载广告](../../ai_log/huang218/2026-12-24-007-login-download-ad.md)，覆盖首登推广、延迟出现和安全关闭。
+
+- [采集前和异常后的残留权益抽屉清理](../../ai_log/huang218/2026-12-24-006-residual-rights-drawer.md)，覆盖入口检查、异常清理和点击保护。
+
+- [BOSS 账号权益入口点击与抽屉校验](../../ai_log/huang218/2026-12-24-005-account-rights-click.md)，覆盖精确定位、一次补点及诊断。
+
+- [画像下拉编辑回显未关联文本](../../ai_log/huang218/2026-12-24-004-profile-text-options.md)，覆盖学历、院校和历史文本。
+
+- [画像草稿隐藏版本号](../../ai_log/huang218/2026-12-24-003-draft-label.md)，保留基础版本校验。
+
+- [简历取帧耗时诊断](../../ai_log/huang218/2026-12-24-002-frame-timing.md)，覆盖分段计时、超时与迟到回调。
+
+- [任务后台执行保护](../../ai_log/huang218/2026-12-24-001-task-power-guard.md)，覆盖动态节流、首屏主动重绘和心跳调度诊断。
+
+- [招聘画像模板与默认十三薪](../../ai_log/huang218/2026-12-23-012-recruit-template.md)，覆盖历史薪资、默认薪数和招聘分组。
+
+- [简历取帧重绘与滚动超时](../../ai_log/huang218/2026-12-23-011-resume-frame-input.md)，验证帧订阅、重绘顺序、取消、释放及实际位置复核。
+
+- [搜索自动打招呼保留当前标签](../../ai_log/huang218/2026-12-23-010-background-greeting.md)，连续两次自动沟通不激活标签。
+
+- [搜索简历末屏容错](../../ai_log/huang218/2026-12-23-009-search-resume-tail.md)，复现拖动反向 1px，验证 95% 边界及取消。
+
+- [画像月薪统一为元](../../ai_log/huang218/2026-12-23-008-salary-yuan.md)，覆盖薪资范围换算和等值判断。
+
+- [画像评分格式和多轮确认](../../ai_log/huang218/2026-12-23-007-profile-score-format.md)，覆盖原始输入校验与分批纠正。
+
+- [加减分确认与历史空分值兼容](../../ai_log/huang218/2026-12-23-006-profile-score.md)，覆盖缺分、独立上限和存量空值。
+
+- [年龄滑块回显与画像版本冲突提示](../../ai_log/huang218/2026-12-23-005-profile-editor.md)，已验证单边上限及两种弹窗操作。
+
+- [多轮权重确认与主动展示画像](../../ai_log/huang218/2026-12-23-004-chat-profile.md)，覆盖草稿、补分、均分与重复查看。
+
+- [重新搜索配置卡展示画像版本](../../ai_log/huang218/2026-12-23-003-retry-profile-version.md)，两种配置卡均已本地验证。
+
+- [限定画像版本保护范围](../../ai_log/huang218/2026-12-23-002-ihire-profile-guard.md)，仅 i 快招代理执行校验，待联调。
+
+- [职位画像相同内容不升版](../../ai_log/huang218/2026-12-23-001-profile-equality.md)，本地验证记录见详细日志，待联调。
+
+- [待确认方案版本校验与自动搜索](../../ai_log/huang218/2026-12-22-009-weight-version.md)，待联调。
+
+- [搜索前确认是否放弃权重修改](../../ai_log/huang218/2026-12-22-008-weight-search-choice.md)，待联调。
+
+- [职位画像权重确认](../../ai_log/huang218/2026-12-22-007-profile-weight-confirmation.md)，待联调。
+
+- [职位画像版本校验](../../ai_log/huang218/2026-12-22-006-profile-version-guard.md)，待联调。
+
+## 2026-12-22
+
+- [职位画像规则与搜索保存](../../ai_log/huang218/2026-12-22-005-profile-rules.md)，本地验证通过，待招聘联调。
+
+- [取消连续失败自动停止](../../ai_log/huang218/2026-12-22-004-remove-collection-limit.md)，保留失败统计、结束提示和既有安全停止条件。
+
+- [简历采集失败保护](../../ai_log/huang218/2026-12-22-003-collection-failure-guard.md)，统计与提示本地验证通过，待真实渠道联调。
+
+- [推荐简历首屏复用与延迟位移](../../ai_log/huang218/2026-12-22-002-search-first-slice.md)，365 项测试通过，待桌面联调。
+
+- [搜索预筛与任务结束](../../ai_log/huang218/2026-12-22-001-search-prefilter-finish.md)，本地验证完成，待联调。
+
 ## 2026-12-21
 
 - [后台登录监视焦点保护](../../ai_log/huang218/2026-12-21-005-boss-monitor-focus.md) 记录定时刷新、页签恢复和登录监听的验证结果。

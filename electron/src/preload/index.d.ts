@@ -1,3 +1,4 @@
+import type { ResumeDrag, ResumeDragResult } from '../types/resumeInput'
 import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { ElectronAPI } from '@electron-toolkit/preload'
 
@@ -74,6 +75,7 @@ export interface AppWindowBridge {
 
 /** 客户端正常退出前的 SPA 会话关闭握手。 */
 export interface AppLifecycleBridge {
+  syncTaskActive(active: boolean): void
   onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void
   onBeforeQuit(callback: (data: { requestId: string }) => void): () => void
   beforeQuitDone(requestId: string): void
@@ -527,6 +529,9 @@ export interface AutomationBridge {
     error?: { code: string; message: string }
   }>
 
+  /** 搜索简历专用，按同页操作编号取消拖动。 */
+  resumeDrag(opts: ResumeDrag): Promise<ResumeDragResult>
+  cancelResumeDrag(tabId: string, id: string): Promise<void>
   /** 长截图使用的受限 CDP 通道（输入事件）。 */
   sendCdp(opts: {
     tabId: string
@@ -558,6 +563,9 @@ export interface AutomationBridge {
     tabId: string
     rect?: { x: number; y: number; width: number; height: number }
     captureMode?: 'capturePage' | 'frameSubscription'
+    repaint?: boolean
+    restoreViewport?: boolean
+    deadline?: number
     rawFrame?: boolean
   }): Promise<{
     ok: boolean
@@ -568,6 +576,11 @@ export interface AutomationBridge {
       bytes: number
       foundRect: { x: number; y: number; width: number; height: number } | null
       captureMode: 'capturePage' | 'frameSubscription'
+      emptyFrameCount?: number
+      mainDurationMs?: number
+      mainBase64Ms?: number
+      tabActive?: boolean
+      windowMinimized?: boolean
       rawFrame: boolean
       sourceViewport: {
         width: number
@@ -575,7 +588,14 @@ export interface AutomationBridge {
         devicePixelRatio: number
       } | null
     }
-    error?: { code: string; message: string }
+    error?: {
+      code: string
+      message: string
+      emptyFrameCount?: number
+      mainDurationMs?: number
+      tabActive?: boolean
+      windowMinimized?: boolean
+    }
   }>
 }
 

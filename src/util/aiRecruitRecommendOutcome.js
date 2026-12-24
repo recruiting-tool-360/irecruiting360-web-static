@@ -27,6 +27,9 @@ export function buildAiRecruitRecommendFinishPayload({
   const code = text(outcome?.code || runError?.code).toUpperCase();
   const message = text(outcome?.message || runError?.message);
 
+  if (code === "RESUME_COLLECTION_PARTIAL" && !runFailed) {
+    return { status: "COMPLETED", errorCode: code, errorMessage: message };
+  }
   if (COMPLETED_OUTCOME_STOP_REASONS.has(code)) {
     return {
       status: outcome?.phase === "QUOTA_PRECHECK" ? "STOPPED" : "COMPLETED",

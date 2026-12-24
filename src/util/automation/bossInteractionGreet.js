@@ -30,7 +30,6 @@ import {
   ensureBossMainTab,
 } from "src/util/automation/bossMenuNavigation";
 
-const INTERACTION_URL = "https://www.zhipin.com/web/chat/interaction";
 const TARGET_ATTRIBUTE = "data-ikz-interaction-target";
 
 const COLLECTED_TAB_SELECTOR =
@@ -243,21 +242,6 @@ async function waitForInteractionPageReady(tabId) {
   );
 }
 
-async function openInteractionTabInBackground() {
-  // background=true：BOSS view 保持真实尺寸渲染，CDP 可以正常点击；
-  // 但 active tab 仍停留在 i快招，直到沟通动作与结果校验全部完成。
-  const opened = await window.api.automation.openOrActivate({
-    channel: "boss",
-    url: INTERACTION_URL,
-    background: true,
-  });
-  const tabId = opened?.tabId;
-
-  if (!tabId) throw new Error("打开 BOSS 互动页面失败：未返回 tabId");
-  await waitForInteractionPageReady(tabId);
-  return tabId;
-}
-
 async function activateBossTab(tabId) {
   if (typeof window.api.tabs.activate !== "function") return false;
   return window.api.tabs.activate(tabId);
@@ -468,15 +452,10 @@ async function resetInteractionListScroll(tabId) {
  * 打开 BOSS 互动页并准备好“收藏牛人”列表，供沟通和取消收藏 RPA 共用。
  * 返回的 tab 保持后台渲染，不会提前把用户从 i 快招切走。
  */
-async function openInteractionForGreeting() {
+export async function prepareBossCollectedInteractionTab() {
   const { tabId } = await ensureBossMainTab();
   await enterBossInteraction(tabId);
   await waitForInteractionPageReady(tabId);
-  return tabId;
-}
-
-export async function prepareBossCollectedInteractionTab(openTab = openInteractionTabInBackground) {
-  const tabId = await openTab();
   await closeExistingInteractionDialogs(tabId);
   await ensureCollectedTab(tabId);
   await resetInteractionListScroll(tabId);
@@ -1063,7 +1042,7 @@ export async function greetBossInteractionGeek(resume, options = {}) {
 
   let tabId;
   try {
-    tabId = await prepareBossCollectedInteractionTab(openInteractionForGreeting);
+    tabId = await prepareBossCollectedInteractionTab();
   } catch (error) {
     return {
       ok: false,

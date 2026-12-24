@@ -1,3 +1,4 @@
+import type { ResumeDrag, ResumeDragResult } from '../types/resumeInput'
 import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
@@ -114,6 +115,9 @@ const appWindow = {
 
 /** 客户端退出握手：SPA 发送已关闭会话心跳后通知主进程继续退出。 */
 const appLifecycle = {
+  syncTaskActive(active: boolean): void {
+    ipcRenderer.send('app:task-active', active)
+  },
   onPowerTransition(callback: (signal: 'suspend' | 'resume') => void): () => void {
     const handler = (_event: unknown, signal: unknown): void => {
       if (signal === 'suspend' || signal === 'resume') callback(signal)
@@ -715,6 +719,11 @@ const automation = {
     error?: { code: string; message: string }
   }> => ipcRenderer.invoke('automation:mouseWheel', opts),
 
+  /** 搜索简历专用，按同页操作编号取消拖动。 */
+  resumeDrag: (opts: ResumeDrag): Promise<ResumeDragResult> =>
+    ipcRenderer.invoke('automation:resumeDrag', opts),
+  cancelResumeDrag: (tabId: string, id: string): Promise<void> =>
+    ipcRenderer.invoke('automation:cancelResumeDrag', tabId, id),
   /**
    * 长截图使用的受限 CDP 通道：目标招聘站 tab 的原生滚轮。
    * 具体允许的方法由主进程校验。
@@ -772,6 +781,9 @@ const automation = {
     tabId: string
     rect?: { x: number; y: number; width: number; height: number }
     captureMode?: 'capturePage' | 'frameSubscription'
+    repaint?: boolean
+    restoreViewport?: boolean
+    deadline?: number
     rawFrame?: boolean
   }): Promise<{
     ok: boolean
@@ -782,6 +794,11 @@ const automation = {
       bytes: number
       foundRect: { x: number; y: number; width: number; height: number } | null
       captureMode: 'capturePage' | 'frameSubscription'
+      emptyFrameCount?: number
+      mainDurationMs?: number
+      mainBase64Ms?: number
+      tabActive?: boolean
+      windowMinimized?: boolean
       rawFrame: boolean
       sourceViewport: {
         width: number
@@ -789,7 +806,14 @@ const automation = {
         devicePixelRatio: number
       } | null
     }
-    error?: { code: string; message: string }
+    error?: {
+      code: string
+      message: string
+      emptyFrameCount?: number
+      mainDurationMs?: number
+      tabActive?: boolean
+      windowMinimized?: boolean
+    }
   }> => ipcRenderer.invoke('automation:captureTab', opts),
 
   captureViaNewTab: (req: {

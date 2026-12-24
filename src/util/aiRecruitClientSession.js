@@ -1,3 +1,4 @@
+import { watchTaskPower, hasLocalTask } from "./taskPowerGuard.js";
 import currentTaskPoller from "./automation/currentTaskPoller.js";
 import { expectPowerHeartbeat, beginPowerRecovery, finishPowerRecovery, powerBlocksTasks, powerGeneration, suspendTasks } from "./clientPowerState.js";
 import { captureRuntimeTask, runtimeEvent } from "./runtimeLog.js";
@@ -39,6 +40,8 @@ let sleepSession = null;
 let powerRetry = null;
 let recoverPower = null;
 let heartbeatTimer = null;
+let taskPower = null;
+let healthySession = "";
 const heartbeatsBySession = new Map();
 let openInflight = null;
 let openInflightScopeKey = "";
@@ -208,7 +211,9 @@ async function sendHeartbeat(state) {
   if (["CLOSED", "ERROR"].includes(String(client.state || ""))) return null;
 
   const sessionKey = currentSessionKey(store);
+  const started = Date.now();
   const recruitAccessTokenValid = await readRecruitAccessTokenValid();
+  const tokenReadMs = Date.now() - started;
   if (generation !== closeGeneration || currentSessionKey(store) !== sessionKey) return null;
   const heartbeatPayload = buildHeartbeatPayload(store, state, recruitAccessTokenValid);
   const heartbeatContext = heartbeatPayload.currentTaskId ? captureRuntimeTask(heartbeatPayload.currentTaskId) : {};
@@ -248,7 +253,15 @@ async function sendHeartbeat(state) {
       state: data.state, status: data.taskLeaseState
     });
   }
-  if (leaseResponseCurrent && (!heartbeatPayload.currentTaskId || data.taskLeaseState === "ACTIVE")) lastHealthyHeartbeat = Date.now();
+  if (leaseResponseCurrent && (!heartbeatPayload.currentTaskId || data.taskLeaseState === "ACTIVE")) {
+    lastHealthyHeartbeat = Date.now();
+    healthySession = sessionKey;
+  }
+  if (heartbeatPayload.currentTaskId && !state) {
+    runtimeEvent("session", "heartbeat.health", "RESPONSE", {
+      ...heartbeatContext, tokenReadMs, durationMs: Date.now() - started, status: data.taskLeaseState
+    });
+  }
   if (leaseResponseCurrent) {
     sessionPatch.taskLeaseState = String(data.taskLeaseState || "NONE").toUpperCase();
     sessionPatch.currentTaskLeaseEpoch = Number(data.taskLeaseEpoch) || 0;
@@ -355,7 +368,23 @@ function runHeartbeat(allowRecovery = true) {
 
 function startHeartbeatTimer() {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
-  heartbeatTimer = setInterval(runHeartbeat, HEARTBEAT_INTERVAL_MS);
+  taskPower ||= watchTaskPower(storeRef, window.api?.appLifecycle);
+  let previous = Date.now();
+  heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    const webLagMs = Math.max(0, now - previous - HEARTBEAT_INTERVAL_MS);
+    previous = now;
+    if (!powerBlocksTasks() && hasLocalTask(storeRef.state)) {
+      taskPower?.refresh();
+      const key = currentSessionKey(storeRef);
+      runtimeEvent("session", "heartbeat.health", "CHECK", {
+        ...captureRuntimeTask(storeRef.state.AiRecruitClient.currentTaskId),
+        webLagMs, heartbeatPending: heartbeatsBySession.has(key),
+        healthyAgeMs: healthySession === key ? Math.max(0, now - lastHealthyHeartbeat) : undefined
+      });
+    }
+    void runHeartbeat();
+  }, HEARTBEAT_INTERVAL_MS);
 }
 
 function scheduleHeartbeat(allowImmediateRecovery = true) {
@@ -594,6 +623,8 @@ function handleSystemPower(signal) {
   if (!store) return;
   if (signal === "suspend") {
     if (!suspendTasks()) return;
+    taskPower?.stop();
+    taskPower = null;
     clearTimeout(powerRetry);
     recoverPower = null;
     closeGeneration++;
@@ -885,6 +916,8 @@ export async function closeAiRecruitClientSession(reason = "CLIENT_CLOSED", opti
   recoverPower = null;
   finishPowerRecovery(powerGeneration());
   closeGeneration += 1;
+  taskPower?.stop();
+  taskPower = null;
   if (!options.skipClearTimer && heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;

@@ -1,5 +1,7 @@
 const groups = new Set(["search", "reply", "collection", "session", "boss", "client"]);
 const ids = new Set(["taskId", "taskChannelId", "collectionId"]);
+const powerFlags = new Set(["onBattery", "blockerActive", "homeThrottled", "bossThrottled", "windowVisible", "windowMinimized", "windowFocused"]);
+const healthNumbers = new Set(["webLagMs", "healthyAgeMs", "tokenReadMs"]);
 const numbers = new Set("taskLeaseEpoch candidateIndex candidateCount sliceCount durationMs jobCount resultCount batchNo coveredHeight scrollHeight clientHeight lastScrollTop line column httpStatus exitCode clickId netError".split(" "));
 const codes = new Set("status actionType triggerSource errorCode reason state errorType".split(" "));
 const flags = new Set(["targetFound", "targetVisible", "targetDisabled"]);
@@ -17,13 +19,15 @@ function id(value) {
 }
 
 // 搜索截图仅接收明确的数值、布尔值和输入模式，禁止整段透传页面诊断对象。
-const captureSteps = new Set(["screenshot.capture", "screenshot.scroll", "screenshot.slice", "candidate.collection"]);
+const captureSteps = new Set(["screenshot.frame", "screenshot.input", "screenshot.capture", "screenshot.scroll", "screenshot.slice", "candidate.collection"]);
+const frameTimings = new Set(["ipcMs", "mainBase64Ms", "decodeMs", "canvasCropMs", "pngExportMs"]);
+const frameStages = new Set(["IPC", "DECODE", "CANVAS_CROP", "PNG_EXPORT"]);
 const captureNumbers = new Set((
-  "collectionBatchNo detailAttempt sliceNo requestedOffset fromScrollTop targetScrollTop " +
+  "mainDurationMs frameAttempt emptyFrameCount collectionBatchNo detailAttempt sliceNo requestedOffset fromScrollTop targetScrollTop " +
   "actualScrollTop actualDelta minimumProgress scrollerIndex scrollerRange totalHeight " +
   "inputEventCount frameDepth waitedMs stableReads restoredScrollTop rootShift"
 ).split(" "));
-const captureFlags = new Set(["insideScroller", "layoutReady", "viewportReady", "targetReached", "progressed"]);
+const captureFlags = new Set(["inputSafe", "tabActive", "windowMinimized", "repaintRequested", "insideScroller", "layoutReady", "viewportReady", "targetReached", "progressed"]);
 const captureModes = new Set(["native", "cdp", "scrollbar-drag", "blocked-by-iframe"]);
 
 const replyScrollModes = new Set(["native-wheel", "cdp-wheel", "dom-fallback"]);
@@ -78,7 +82,14 @@ export function sanitizeEvent(input, dev = false) {
   const attachmentInput = group === "reply" && (step === "attachment.drag" || step === "attachment.wheel");
   for (const [key, value] of Object.entries(input)) {
     if (key === "group" || key === "step" || key === "phase") continue;
-    if (ids.has(key)) {
+    if (group === "client" && step === "power.guard" && powerFlags.has(key)) {
+      if (typeof value === "boolean") row[key] = value;
+    } else if (group === "session" && step === "heartbeat.health" && key === "heartbeatPending") {
+      if (typeof value === "boolean") row[key] = value;
+    } else if ((group === "client" && step === "power.guard" && ["mainLagMs", "signalAgeMs"].includes(key)) ||
+               (group === "session" && step === "heartbeat.health" && healthNumbers.has(key))) {
+      if (Number.isSafeInteger(value) && value >= 0) row[key] = value;
+    } else if (ids.has(key)) {
       const normalized = id(value);
       if (normalized !== undefined) row[key] = normalized;
     } else if (group === "reply" && step === "attachment.layout" && key === "changes" && value) {
@@ -109,6 +120,10 @@ export function sanitizeEvent(input, dev = false) {
     } else if (group === "search" && step === "screenshot.scroll" &&
                (key === "scrollIndex" || key === "requestedDeltaY")) {
       if (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) row[key] = value;
+    } else if (capture && step === "screenshot.frame" && frameTimings.has(key)) {
+      if (Number.isSafeInteger(value) && value >= 0) row[key] = value;
+    } else if (capture && step === "screenshot.frame" && key === "frameStage") {
+      if (frameStages.has(value)) row[key] = value;
     } else if (capture && captureNumbers.has(key)) {
       if (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) row[key] = value;
     } else if (capture && captureFlags.has(key)) {

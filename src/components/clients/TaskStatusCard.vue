@@ -70,6 +70,7 @@
 import { computed } from 'vue';
 import { useStore } from 'vuex';
 import ExecutionLog from 'src/components/clients/ExecutionLog.vue';
+import { collectionCounts } from 'src/util/recommendCollection';
 
 const props = defineProps({
   taskId: { type: [String, Number], default: '' },
@@ -395,6 +396,7 @@ const recommendCardContent = computed(() => {
   if (!bossRec) return '推荐牛人数据获取流程';
   if (t.restartCleanup?.status === 'RUNNING') return '正在清理上次推荐任务收藏...';
   if (quotaPrecheckStopped.value) return '本轮推荐搜索已结束';
+  if (bossRec.taskChannelStatus === 'COMPLETED' && t.collectionStats?.failed) return '推荐已完成，部分简历采集失败';
   if (bossRec.taskChannelStatus === 'COMPLETED') return '推荐牛人流程已完成';
   if (bossRec.taskChannelStatus === 'FAILED') return '推荐牛人流程异常停止';
   if (bossRec.taskChannelStatus === 'STOPPED') return '推荐牛人流程已停止';
@@ -527,6 +529,15 @@ const recommendCardSteps = computed(() => {
     { title: summaryTitle, status: s(4) },
     { title: '推荐牛人流程执行完毕', status: s(5) }
   ];
+
+  const stats = t.collectionStats;
+  if (stats && (stats.success || stats.failed)) {
+    const ended = isChannelDone || isChannelFailed || phase === 'DONE';
+    steps.splice(3, 0, {
+      title: collectionCounts(stats),
+      status: isChannelFailed ? 'skipped' : ended || phase === 'SCORING' ? 'complete' : 'processing'
+    });
+  }
 
   const cleanup = t.restartCleanup;
   if (!cleanup) return steps;

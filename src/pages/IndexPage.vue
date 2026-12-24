@@ -39,6 +39,7 @@
             @aggregate="currentView = 'results'"
             @view-results="handleViewResults"
             @aggregate-search="handleAggregateSearch"
+            @continue-weight-edit="currentView = 'chat'"
             @profile-skills-edit="onProfileSkillsEdit"
           />
         </div>
@@ -267,6 +268,9 @@ import {
   AI_RECRUIT_SCORE_BATCH_ACTION,
   decideAiRecruitScoreBatchAction
 } from "src/util/aiRecruitScoreBatchFlow";
+import {
+  createCollectionStats, recordCollectionResult, collectionOutcome
+} from "src/util/recommendCollection";
 import {
   buildAiRecruitSearchExecutionContext,
   buildAiRecruitTaskLeaseContext,
@@ -1491,6 +1495,15 @@ async function doFetchRecommend(args) {
     if (!_taskIdForPhase) return;
     store.commit("SearchTasks/setRecommendClientPhase", { taskId: _taskIdForPhase, phase });
   };
+  store.commit("SearchTasks/clearRecommendClientOutcome", _taskIdForPhase);
+  let collectionStats = createCollectionStats();
+  const publishCollectionStats = () => {
+    if (!_taskIdForPhase) return;
+    store.commit("SearchTasks/patchTask", {
+      taskId: _taskIdForPhase, patch: { collectionStats }
+    });
+  };
+  publishCollectionStats();
   setPhase("WAITING");
 
   // 串行化：如果同时勾了搜索 + 推荐，先 await 搜索完成再开始推荐，避免 BOSS 同账号
@@ -2151,12 +2164,16 @@ async function doFetchRecommend(args) {
     return true;
   };
 
+  // 任务停止时立即解除 SSE 等待。后续同会话的重搜有独立的任务与渠道。
+  const currentExecutionTask = () => store.state.SearchTasks.tasksById[_taskIdForPhase] || _taskForPhase;
+  const executionAbort = new AbortController();
+  const unwatchStop = store.watch(isUserStopped, stopped => {
+    if (stopped) executionAbort.abort();
+  }, { immediate: true, flush: "sync" });
+
   try {
     while (collectionBatches < MAX_SCORE_BATCHES) {
-      const latestTaskForBatch = cid
-        ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
-        : null;
-      const batchTask = latestTaskForBatch || _taskForPhase;
+      const batchTask = currentExecutionTask();
       const batchChannel =
         batchTask?.channels?.find(
           (channel) =>
@@ -2257,6 +2274,10 @@ async function doFetchRecommend(args) {
         res = { ok: false, errorCode: "EXCEPTION", message: e?.message || String(e) };
       }
 
+      if (isUserStopped()) {
+        hardFailed = true;
+        break;
+      }
       if (res?.tabId) recommendTabId = res.tabId;
       pendingRecommendGeeks = Array.isArray(res?.pendingGeekList) ? res.pendingGeekList : [];
 
@@ -2278,9 +2299,7 @@ async function doFetchRecommend(args) {
         if (res?.errorCode === "LOGIN_EXPIRED") {
           hardFailed = true;
           const cidForStop = args?.chatId || store.getters.getLatestChatId;
-          const taskForStop = cidForStop
-            ? store.getters["SearchTasks/getLatestTaskByChat"](cidForStop)
-            : null;
+          const taskForStop = currentExecutionTask();
           const aiRecruitTask =
             taskForStop?.taskKind === "SEARCH" && !!taskForStop?.dayPlanId;
           if (aiRecruitTask) {
@@ -2371,10 +2390,7 @@ async function doFetchRecommend(args) {
         break;
       }
 
-      const latestTaskForPrefilter = cid
-        ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
-        : null;
-      const prefilterTask = latestTaskForPrefilter || _taskForPhase;
+      const prefilterTask = currentExecutionTask();
       const prefilterChannel =
         prefilterTask?.channels?.find(
           (channel) =>
@@ -2497,7 +2513,9 @@ async function doFetchRecommend(args) {
             );
           }
 
+          if (isUserStopped()) break;
           prefilterOutcome = await runAiRecruitPrefilterBatch({
+            signal: executionAbort.signal,
             taskId: prefilterTaskId,
             taskChannelId: prefilterTaskChannelId,
             prefilterBatchNo,
@@ -2544,6 +2562,10 @@ async function doFetchRecommend(args) {
           }
         }
 
+        if (isUserStopped()) {
+          hardFailed = true;
+          break;
+        }
         if (!prefilterOutcome.received) {
           hardFailed = true;
           const code = prefilterOutcome.timedOut
@@ -2621,6 +2643,8 @@ async function doFetchRecommend(args) {
             geek, key || String(index + 1), res.tabId, isUserStopped, logContext
           );
           uploads.set(geek, uploaded);
+          collectionStats = recordCollectionResult(collectionStats);
+          publishCollectionStats();
           runtimeEvent("search", "candidate.collection", "SUCCESS", logContext);
         } catch (error) {
           if (error?.code === "TASK_STOPPED" || isUserStopped()) throw error;
@@ -2642,6 +2666,8 @@ async function doFetchRecommend(args) {
           runtimeFailure("search", "candidate.collection", error, {
             ...logContext, errorCode: error.collectionCode
           });
+          collectionStats = recordCollectionResult(collectionStats, error.collectionCode);
+          publishCollectionStats();
         }
       }
       if (isUserStopped()) {
@@ -3073,9 +3099,7 @@ async function doFetchRecommend(args) {
         break;
       }
 
-      const latestTaskForScoring = cid
-        ? store.getters["SearchTasks/getLatestTaskByChat"](cid)
-        : null;
+      const latestTaskForScoring = currentExecutionTask();
       const taskIdForScoring = latestTaskForScoring?.taskId || _taskIdForPhase;
       if (!taskIdForScoring) {
         console.warn(
@@ -3093,12 +3117,11 @@ async function doFetchRecommend(args) {
         ) || recommendTaskChannel;
       // 必须先注册 SSE 监听再封批。若等封批请求返回后才监听，后端极快返回的
       // RESUME_SCORE_BATCH_COMPLETED 会直接丢失。
-      const batchCompletionAbortController = new AbortController();
       const batchCompletionPromise = waitForScoreBatchCompleted({
         taskId: taskIdForScoring,
         scoreBatchNo,
         timeoutMs: 10 * 60 * 1000,
-        signal: batchCompletionAbortController.signal
+        signal: executionAbort.signal
       });
       try {
         await sealScoreBatch({
@@ -3113,7 +3136,7 @@ async function doFetchRecommend(args) {
           executionContext
         });
       } catch (e) {
-        batchCompletionAbortController.abort();
+        executionAbort.abort();
         console.warn(
           `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 封批失败:`,
           e?.message || e
@@ -3367,7 +3390,7 @@ async function doFetchRecommend(args) {
           }
 
           const taskForGreeting =
-            (cid ? store.getters["SearchTasks/getLatestTaskByChat"](cid) : null) ||
+            currentExecutionTask() ||
             prefilterTask ||
             _taskForPhase;
           const channelForGreeting =
@@ -3543,6 +3566,8 @@ async function doFetchRecommend(args) {
       message: e?.message || "推荐流程执行失败"
     };
   } finally {
+    unwatchStop();
+    executionAbort.abort();
     store.commit("SearchTasks/setBossRecommendRpaActive", false);
     // 流程结束 / 失败都要关蒙层；放 finally 防止 throw 时蒙层卡住
     try {
@@ -3558,6 +3583,15 @@ async function doFetchRecommend(args) {
     }
   }
 
+  const summary = collectionOutcome(collectionStats);
+  if (summary && !hardFailed && !isUserStopped()) {
+    hardFailed = summary.failed;
+    if (hardFailed) hardFailure = summary;
+    store.commit("SearchTasks/setRecommendClientOutcome", {
+      taskId: _taskIdForPhase, outcome: summary
+    });
+    notify.warning(summary.message, { timeout: 6000 });
+  }
   setPhase(hardFailed ? "FAILED" : "DONE");
   if (!hardFailed) {
     return { status: "SUCCESS" };
@@ -3838,6 +3872,7 @@ async function runRealAggregateSearch(opts) {
     if (searchPromise) await searchPromise;
     if (recommendPromise) {
       const recommendResult = await recommendPromise;
+      if (recommendResult?.status === "SKIPPED") return { status: "FAILED", message: "推荐渠道已终态" };
       if (recommendResult?.status === "FAILED") {
         return {
           status: "FAILED",
@@ -4969,12 +5004,8 @@ const searchJobList = () => {
     if (chatCard && typeof chatCard.startSearchFromFilter === "function") {
       chatCard.startSearchFromFilter();
     } else {
-      // 兜底：直接走任务创建入口
-      handleAggregateSearch({
-        chatId: chatIdToSearch,
-        taskType: "RESTART",
-        selectedModules: { search: false, recommend: true }
-      });
+      // 画像检查尚不可用时不能绕过待确认方案直接创建任务。
+      notify.warning("职位对话尚未加载完成，请稍后重试");
     }
   });
 };

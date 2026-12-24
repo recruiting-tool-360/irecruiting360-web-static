@@ -1,3 +1,6 @@
+import { captureBackgroundTabFrame, type CaptureViewport } from './resumeFrame'
+import { cancelDrag, dragResumeScrollbar, inputBusy } from './resumeInput'
+import type { ResumeDrag } from '../types/resumeInput'
 import { app, shell, BrowserWindow, ipcMain, Menu, nativeImage } from 'electron'
 import path, { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
@@ -5,6 +8,7 @@ import icon from '../../resources/icon.png?asset'
 import icon128 from '../../resources/icons/128x128.png?asset'
 import iconIco from '../../resources/icons/128x128.png?asset'
 import { registerBossRestrictionLog } from './bossRestrictionLog'
+import { registerTaskPowerGuard } from './taskPowerGuard'
 import { registerSystemPower } from './systemPower'
 import { recordRuntimeEvent, registerRuntimeLog } from './runtimeLog'
 import { tabManager, pickChannelForUrl } from './TabManager'
@@ -264,104 +268,6 @@ function requestClientLifecycleClose(): Promise<void> {
     clientCloseWait = null
   })
   return clientCloseWait
-}
-
-/**
- * 后台 WebContentsView 不能用 capturePage：
- * Electron 38 在 macOS 上会通过 IncrementCapturerCount 短暂改变 view 的可见性，
- * 把被遮挡的 BOSS view 提升到壳层上方一帧，表现为 i快招顶部 tab 栏闪成 BOSS header。
- *
- * beginFrameSubscription 通过目标 RenderWidgetHost 的 FrameSinkVideoCapturer 取帧，
- * 不参与父窗口的 view 合成，也不会改变可见 view 栈。它返回完整 webContents viewport，
- * 再按 captureTab 的 CSS 像素 rect 裁剪。高 DPI 下主进程 NativeImage.crop 对帧坐标的
- * 解释不稳定，rawFrame 模式会返回完整帧，由渲染端按实际 PNG 尺寸裁切。
- * 其他兄弟 WebContentsView 不会进入图片。
- */
-interface CaptureViewport {
-  width: number
-  height: number
-  devicePixelRatio: number
-}
-
-async function readCaptureViewport(wc: Electron.WebContents): Promise<CaptureViewport> {
-  const viewport = await wc.executeJavaScript(
-    `(() => ({
-      width: window.innerWidth,
-      height: window.innerHeight,
-      devicePixelRatio: window.devicePixelRatio
-    }))()`,
-    false
-  )
-  const width = Number(viewport?.width)
-  const height = Number(viewport?.height)
-  const devicePixelRatio = Number(viewport?.devicePixelRatio)
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
-    throw new Error('FRAME_VIEWPORT_UNAVAILABLE')
-  }
-  return {
-    width,
-    height,
-    devicePixelRatio: Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1
-  }
-}
-
-async function captureBackgroundTabFrame(
-  wc: Electron.WebContents,
-  rect?: Electron.Rectangle,
-  rawFrame = false
-): Promise<{ image: Electron.NativeImage; viewport: CaptureViewport }> {
-  const viewport = await readCaptureViewport(wc)
-  return new Promise((resolve, reject) => {
-    let settled = false
-    let subscribed = false
-    let timeout: NodeJS.Timeout | null = null
-
-    const cleanup = (): void => {
-      if (timeout) {
-        clearTimeout(timeout)
-        timeout = null
-      }
-      wc.removeListener('destroyed', onDestroyed)
-      if (subscribed) {
-        subscribed = false
-        if (!wc.isDestroyed()) {
-          try {
-            wc.endFrameSubscription()
-          } catch {
-            /* renderer may already be gone */
-          }
-        }
-      }
-    }
-    const finish = (error: Error | null, image?: Electron.NativeImage): void => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (error) reject(error)
-      else resolve({ image: image as Electron.NativeImage, viewport })
-    }
-    const onDestroyed = (): void => finish(new Error('WEB_CONTENTS_DESTROYED'))
-
-    wc.once('destroyed', onDestroyed)
-    try {
-      subscribed = true
-      wc.beginFrameSubscription(false, (image) => {
-        if (settled || image.isEmpty()) return
-        try {
-          finish(null, rect && !rawFrame ? image.crop(rect) : image)
-        } catch (e) {
-          finish(new Error(`FRAME_CROP_FAILED: ${(e as Error)?.message || String(e)}`))
-        }
-      })
-      if (!settled) {
-        timeout = setTimeout(() => {
-          finish(new Error('FRAME_SUBSCRIPTION_TIMEOUT'))
-        }, 2000)
-      }
-    } catch (e) {
-      finish(new Error(`FRAME_SUBSCRIPTION_FAILED: ${(e as Error)?.message || String(e)}`))
-    }
-  })
 }
 
 // =============== Deep Link 处理 ===============
@@ -982,6 +888,27 @@ function registerIpc(): void {
     stopBossLoginWatcher()
     return { ok: true }
   })
+  ipcMain.handle('automation:resumeDrag', (event, opts: ResumeDrag) => {
+    const wc =
+      event.sender === tabManager.getHomeWebContents() && tabManager.resumeTarget(opts?.tabId, opts)
+    if (!wc) {
+      return {
+        ok: false,
+        code: 'INVALID_TARGET',
+        safe: false,
+        stage: 'CHECK',
+        durationMs: 0,
+        eventCount: 0
+      }
+    }
+    return dragResumeScrollbar(wc, opts)
+  })
+  ipcMain.handle('automation:cancelResumeDrag', (event, tabId: string, id: string) => {
+    if (event.sender !== tabManager.getHomeWebContents()) return
+    const wc = tabManager.getWebContentsById(tabId)
+    if (wc) cancelDrag(wc, id)
+  })
+
   // ========== CDP Input dispatch：同进程 CDP 模拟点击 ==========
   //
   // 用途：在招聘站 tab 上"以用户身份"点击元素。同进程 CDP（webContents.debugger）
@@ -1007,6 +934,9 @@ function registerIpc(): void {
         return { ok: false, error: { code: 'BAD_REQUEST', message: 'tabId & selector required' } }
       }
       const wc = tabManager.getWebContentsById(opts.tabId)
+      if (wc && inputBusy(wc)) {
+        return { ok: false, error: { code: 'INPUT_BUSY', message: 'Scrollbar input pending' } }
+      }
       if (!wc) {
         return {
           ok: false,
@@ -1088,6 +1018,9 @@ function registerIpc(): void {
         }
       }
       const wc = tabManager.getWebContentsById(opts.tabId)
+      if (wc && inputBusy(wc)) {
+        return { ok: false, error: { code: 'INPUT_BUSY', message: 'Scrollbar input pending' } }
+      }
       if (!wc) {
         return {
           ok: false,
@@ -1147,8 +1080,7 @@ function registerIpc(): void {
 
   // ========== 截图业务使用的受限 CDP 命令 ==========
   //
-  // 长截图用当前招聘站 tab 的 CDP 会话发送原生滚轮；截图单独走
-  // automation:captureTab（webContents.capturePage），避免抓取共享合成面。
+  // 搜索长截图仅使用目标页帧订阅。
   ipcMain.handle(
     'automation:sendCdp',
     async (
@@ -1176,6 +1108,9 @@ function registerIpc(): void {
       }
 
       const wc = tabManager.getWebContentsById(opts.tabId)
+      if (wc && inputBusy(wc)) {
+        return { ok: false, error: { code: 'INPUT_BUSY', message: 'Scrollbar input pending' } }
+      }
       if (!wc) {
         return {
           ok: false,
@@ -1272,11 +1207,14 @@ function registerIpc(): void {
   ipcMain.handle(
     'automation:captureTab',
     async (
-      _e,
+      event,
       opts: {
         tabId: string
         rect?: { x: number; y: number; width: number; height: number }
         captureMode?: 'capturePage' | 'frameSubscription'
+        repaint?: boolean
+        restoreViewport?: boolean
+        deadline?: number
         rawFrame?: boolean
       }
     ) => {
@@ -1333,6 +1271,14 @@ function registerIpc(): void {
         }
       }
 
+      const frameStats = { emptyFrameCount: 0 }
+      const startedAt = Date.now()
+      const diagnostics = (): object => ({
+        ...frameStats,
+        mainDurationMs: Date.now() - startedAt,
+        tabActive: tabManager.getActiveTabId() === opts.tabId,
+        windowMinimized: !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isMinimized()
+      })
       try {
         const isActive = opts.tabId === tabManager.getActiveTabId()
         const resolvedCaptureMode =
@@ -1342,7 +1288,24 @@ function registerIpc(): void {
         if (resolvedCaptureMode === 'capturePage') {
           image = await wc.capturePage(rect, { stayHidden: true })
         } else {
-          const captured = await captureBackgroundTabFrame(wc, rect, !!opts.rawFrame)
+          if (
+            (opts.restoreViewport || opts.repaint) &&
+            event.sender !== tabManager.getHomeWebContents()
+          ) {
+            return { ok: false, error: { code: 'BAD_REQUEST', message: 'Invalid frame caller' } }
+          }
+          if (opts.restoreViewport) tabManager.restoreResumeBounds(opts.tabId)
+          const deadline = Number.isSafeInteger(opts.deadline)
+            ? Math.min(opts.deadline!, startedAt + 4000)
+            : startedAt + 4000
+          const captured = await captureBackgroundTabFrame(
+            wc,
+            rect,
+            !!opts.rawFrame,
+            !!opts.repaint,
+            deadline,
+            frameStats
+          )
           image = captured.image
           sourceViewport = captured.viewport
         }
@@ -1354,10 +1317,16 @@ function registerIpc(): void {
         }
         const size = image.getSize()
         const png = image.toPNG()
+        const timing = diagnostics()
+        const encodeStarted = Date.now()
+        const base64 = png.toString('base64')
+        const mainBase64Ms = Math.max(0, Date.now() - encodeStarted)
         return {
           ok: true,
           data: {
-            base64: png.toString('base64'),
+            ...timing,
+            mainBase64Ms,
+            base64,
             width: size.width,
             height: size.height,
             bytes: png.length,
@@ -1370,7 +1339,20 @@ function registerIpc(): void {
       } catch (e) {
         return {
           ok: false,
-          error: { code: 'CAPTURE_FAILED', message: (e as Error)?.message || String(e) }
+          error: {
+            ...diagnostics(),
+            code: [
+              'FRAME_NAVIGATED',
+              'FRAME_SUBSCRIPTION_BUSY',
+              'FRAME_VIEWPORT_UNAVAILABLE',
+              'FRAME_VIEWPORT_TIMEOUT',
+              'FRAME_SUBSCRIPTION_TIMEOUT',
+              'WEB_CONTENTS_DESTROYED'
+            ].includes((e as Error).message)
+              ? (e as Error).message
+              : 'CAPTURE_FAILED',
+            message: (e as Error)?.message || String(e)
+          }
         }
       }
     }
@@ -1422,6 +1404,12 @@ app.whenReady().then(() => {
   const qaDiagnostics = diagnosticOrigin.origin === PROD_TARGET_URL_QA2 && (!app.isPackaged || isQa2Build())
   registerRuntimeLog(resolveTargetUrl, () => mainWindow, localDev || qaDiagnostics)
   registerSystemPower(() => tabManager.getHomeWebContents())
+  registerTaskPowerGuard(
+    () => tabManager.getHomeWebContents(),
+    resolveTargetUrl,
+    () => mainWindow,
+    () => tabManager.getBossBackgroundThrottling()
+  )
   registerBossRestrictionLog()
   // 用户确认二级修复后，必须在创建 persist:ihr360-main session 之前备份旧分区。
   // BOSS 等招聘渠道分区与 launcher-data.json 都不在该目录内，不受影响。

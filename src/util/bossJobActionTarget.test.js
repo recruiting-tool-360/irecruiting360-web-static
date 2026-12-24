@@ -727,6 +727,63 @@ test("find job action falls back from an empty trigger scope to the job card", (
   assert.equal(card.getAttribute("data-test-card"), "card-token");
 });
 
+test("find text target keeps the nested rights DIV instead of its same-text parent", () => {
+  const other = new FakeElement("div", "账号权益", {
+    className: "publish-entry",
+  });
+  const header = new FakeElement("div", "", {
+    className: "top-nav",
+    attributes: { id: "header" },
+  });
+  const target = new FakeElement("div", "账号权益", {
+    className: "label-name",
+    attributes: {
+      ka: "header_nav_rights",
+    },
+  });
+  const nav = new FakeElement("div", "账号权益", { className: "nav-item" }).append(target);
+  const page = new FakeElement("main", "").append(header.append(nav), other);
+  const document = createDocument(page);
+  const script = buildFindTextTargetScript({
+    text: "账号权益",
+    attr: "data-test-target",
+    token: "target-token",
+    allowContains: false,
+    rejectNavigation: true,
+    allowedNavigationPaths: ["/web/chat/user-center"],
+    preferredSelectors: ['[ka="header_nav_rights"]'],
+    scopeSelectors: ["#header"],
+  });
+
+  let listener;
+  target.addEventListener = (_, callback) => { listener = callback; };
+  target.removeEventListener = () => { listener = null; };
+  target.classList = { contains: name => name === target.className };
+  const result = vm.runInNewContext(script, {
+    setTimeout() {},
+    document,
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { href: "https://www.zhipin.com/web/chat/user-center" },
+    },
+    URL,
+  });
+
+  assert.equal(result.found, true);
+  assert.equal(target.getAttribute("data-test-target"), "target-token");
+  assert.equal(nav.getAttribute("data-test-target"), null);
+  listener({ isTrusted: false, target });
+  assert.equal(target.__ikzRightsHit, undefined);
+  listener({ isTrusted: true, target });
+  assert.equal(target.__ikzRightsHit, "LABEL_NAME_HEADER_NAV_RIGHTS");
+  assert.equal(listener, null);
+  target.removeAttribute("ka");
+  assert.equal(vm.runInNewContext(script, {
+    document, window: { innerWidth: 1280, innerHeight: 800 }, URL,
+  }).found, false);
+});
+
 test("find text target prefers the known account privileges header entry", () => {
   const other = new FakeElement("div", "账号权益", {
     className: "publish-entry",

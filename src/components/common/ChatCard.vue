@@ -141,25 +141,29 @@
             <div class="chat-message-bubble">
               <!--
                 bot 消息分两种渲染：
-                  1. 含 [&AI_SEARCH&] 且能解析出画像数据
-                     → 统一用 JobProfileCard 渲染 13 个固定维度 + ActionPanel
+                  1. 主动展示画像或含 [&AI_SEARCH&] 且能解析出画像数据
+                     → 统一用 JobProfileCard 渲染已有维度 + ActionPanel
                        （优先消息级 positionProfile，缺失时兼容 harnessPositionProfile / 旧 JD 结构映射兜底）
                   2. 其它 bot 消息 → 直接 v-html
               -->
               <template
-                v-if="msg.type === 'bot' && msg.content && msg.content.includes('[&AI_SEARCH&]')"
+                v-if="isProfileCardMessage(msg)"
               >
                 <div v-if="getAISearchPrefix(msg.content)" class="ai-profile-intro">
                   {{ getAISearchPrefix(msg.content) }}
                 </div>
-                <!-- 新版：13 维画像卡（数据源 getChatHistory 消息级 positionProfile，兼容 harnessPositionProfile） -->
+                <!-- 新版：职位画像卡（数据源 getChatHistory 消息级 positionProfile，兼容 harnessPositionProfile） -->
                 <JobProfileCard
                   v-if="resolveCardProfile(msg) || currentProfileLockType"
                   :ref="(el) => setProfileCardRef(msg, el)"
                   :profile="resolveCardProfile(msg)"
                   :version="resolveCardVersion(msg)"
                   :enabled="currentProfileEnabled"
-                  :editable="index === displayMessages.length - 1"
+                  :current="msg === activeProfileMessage"
+                  :busy="profileRefreshing && msg === activeProfileMessage"
+                  :editable="msg === activeProfileMessage && !isTaskRunningForCurrentChat && !chatFluxStatus"
+                  @refresh="refreshCard(msg, 'manual')"
+                  @edit="refreshCard(msg, 'edit')"
                   :lock-type="currentProfileLockType"
                   @copy="handleProfileCopy"
                   @save="(payload) => handleProfileSave(msg, payload)"
@@ -169,7 +173,7 @@
                       v-if="!(chatFluxStatus && index === displayMessages.length - 1)"
                       :ref="(el) => setActionPanelRef(msg, el)"
                       :message="msg"
-                      :disabled="hasResultCardAfter(index) || isTaskRunningForCurrentChat"
+                      :disabled="msg !== activeProfileMessage || profileRefreshing || hasResultCardAfter(index) || isTaskRunningForCurrentChat"
                       @change="(s) => handleActionPanelChange(msg, s)"
                       @aggregate="() => handleSearch(msg)"
                       @clear-and-restart="(s) => onAiPanelRetry(msg, 'RESTART', s)"
@@ -245,6 +249,7 @@
               <RetryConfigCard
                 v-else-if="msg.type === 'retry_config_card'"
                 :card-data="msg.cardData || {}"
+                :profile-version="retryProfileVersion(msg.cardData)"
                 @start="onRetryConfigStart(msg, $event)"
               />
               <!--
@@ -283,7 +288,7 @@
             >
               <div class="chat-message-time text-grey-6">{{ msg.time || "" }}</div>
               <q-btn
-                v-if="!chatFluxStatus && !(msg.content && msg.content.includes('[&AI_SEARCH&]'))"
+                v-if="!chatFluxStatus && !isProfileCardMessage(msg)"
                 class="btn-common"
                 flat
                 size="sm"
@@ -365,6 +370,7 @@
           enter 键发送也要拦：keydown 时 check 这两个 flag，命中就 prevent 不调 sendChatMessage
         -->
         <q-input
+          ref="chatInput"
           v-model="chatMessage"
           borderless
           type="textarea"
@@ -452,16 +458,20 @@ import {
   getChatHistory,
   getCurrentConditionByChatId,
   clearChatHistory,
+  refreshHarnessProfile,
+  discardWeightPlan,
   updateHarnessProfile
 } from "src/api/chat/ChatApi";
 import { fetchStream } from "src/api/chat/ChatUtil2";
 import { v4 as uuidv4 } from "uuid";
 import LoginRequiredPanel from "src/components/clients/LoginRequiredPanel.vue";
 import AIProfileActionPanel from "src/components/clients/AIProfileActionPanel.vue";
+import ProfileReloadDialog from "src/components/clients/ProfileReloadDialog.vue";
 import JobProfileCard from "src/components/clients/JobProfileCard.vue";
 import { legacyProfileFromParsed } from "src/util/portrait/legacy";
-import { extractProfile } from "src/util/portrait/profile";
-import { resolveProfileSaveResult } from "src/util/portrait/profilePersistence";
+import { isProfileCardMessage, extractProfile, normalizeProfile, sameProfileItems, validateWeights, validateScoreTotals, weightHint } from "src/util/portrait/profile";
+import { resolveWeightSearch } from "src/util/portrait/weightSearchChoice";
+import { matchesProfileBase, profileBase, resolveProfileSaveResult, shouldSaveProfile } from "src/util/portrait/profilePersistence";
 import {
   maskLogIdentifier,
   summarizeErrorForLog
@@ -860,31 +870,152 @@ function resolveOwnProfile(msg) {
   return extractProfile(msg.positionProfile) || extractProfile(msg.harnessPositionProfile);
 }
 
-const firstProfileCard = computed(() => {
-  // 更早的历史还未加载时，当前页第一张卡未必是会话首卡。
-  if (historyPagination.value.hasNext) return null;
-  return displayMessages.value.find(
-    (msg) => msg.type === "bot" && msg.content?.includes?.("[&AI_SEARCH&]")
-  );
-});
+// 最新一张画像卡承载正式版本，其余消息始终使用各自的历史快照。
+const activeProfileMessage = computed(() => [...displayMessages.value].reverse().find(isProfileCardMessage));
+const profileRefreshing = ref(false);
+
+function isDraft(msg) {
+  return msg?.profileChanged === true && !profilePublishedByMsgId.has(msg.id);
+}
 
 function resolveCardVersion(msg) {
-  if (msg.harnessProfileVersion) return msg.harnessProfileVersion;
-  if (msg !== firstProfileCard.value || resolveOwnProfile(msg)) return "";
+  if (isDraft(msg)) return "草稿";
+  if (msg === activeProfileMessage.value && currentHarnessProfile.value) {
+    return currentHarnessProfile.value.version;
+  }
+  return resolveOwnProfile(msg)?.versionCode || msg.harnessProfileVersion || "";
+}
+
+// 配置中沿用当前画像卡的版本及草稿标识，启动后保留搜索前校验的版本。
+function retryProfileVersion(cardData) {
+  if (cardData?.actionExecuted) return cardData.profileVersion || "";
+  const chatId = currentChatId.value || props.chatId;
+  if (!chatId || String(cardData?.chatId) !== String(chatId)) return "";
+  const msg = activeProfileMessage.value;
+  if (msg && (!msg.chatId || String(msg.chatId) === String(chatId))) {
+    return resolveCardVersion(msg);
+  }
   return currentHarnessProfile.value?.version || "";
 }
 
-/**
- * 卡片数据源优先级：
- *   1. 本地保存覆盖或消息自己的画像；仅首卡可使用当前会话画像
- *   2. 后端还没返回画像时，用 [&AI_SEARCH&] 的旧 JD 结构映射成 13 维（缺的维度补「不限」）
- *   3. 都拿不到返回 null → 走 markdown fallback
- */
 function resolveCardProfile(msg) {
-  const profile = resolveOwnProfile(msg) || (msg === firstProfileCard.value && currentHarnessProfile.value?.profile);
+  if (msg === activeProfileMessage.value && !isDraft(msg) && currentHarnessProfile.value?.profile) {
+    return currentHarnessProfile.value.profile;
+  }
+  const profile = resolveOwnProfile(msg);
   if (profile) return profile;
-  if (!msg?.content || !msg.content.includes("[&AI_SEARCH&]")) return null;
+  if (!msg?.content?.includes("[&AI_SEARCH&]")) return null;
   return legacyProfileFromParsed(parseAISearchJD(msg.content));
+}
+
+function confirmProfileReload(base, latest, conflict) {
+  return new Promise((resolve) => {
+    $q.dialog({
+      component: ProfileReloadDialog,
+      componentProps: {
+        currentVersion: base?.expectedProfileVersion,
+        latestVersion: latest.versionCode,
+        conflict
+      }
+    }).onOk(() => resolve(true)).onDismiss(() => resolve(false));
+  });
+}
+
+function acceptLatestProfile(msg, profile) {
+  currentHarnessProfile.value = { profile, version: profile.versionCode };
+  msg.profileChanged = false;
+  profileCardRefs.value[msg.id]?.completeSave(profile);
+}
+
+// 只替换当前画像，保留历史卡片。失效提示在打开会话和实时返回时可能同时出现。
+function applyWeightExpiry(profile, notice, chatId) {
+  const msg = activeProfileMessage.value;
+  if (msg) acceptLatestProfile(msg, profile);
+  else currentHarnessProfile.value = { profile, version: profile.versionCode };
+  if (notice?.id && !internalMessages.value.some((item) => item.id === notice.id)) {
+    addMessage(mapHistoryMessage(notice, chatId));
+  }
+}
+
+function checkedProfile(data) {
+  if (data?.weightCheckError) {
+    const error = new Error(data.weightCheckError);
+    error.code = "WEIGHT_CHECK_UNAVAILABLE";
+    throw error;
+  }
+  if (!data?.profile || !["READY", "PROFILE_VERSION_CONFLICT"].includes(data.status)) return null;
+  const profile = extractProfile(data);
+  return matchesProfileBase(profileBase(profile), profile) ? profile : null;
+}
+
+// 冲突后即使选择加载最新版本，也需由用户重新发起保存或搜索。
+async function refreshCard(msg, action, suppliedData = null) {
+  const card = profileCardRefs.value[msg?.id];
+  if (!card || msg !== activeProfileMessage.value || profileRefreshing.value) return false;
+  const chatId = msg.chatId || currentChatId.value || props.chatId;
+  const generation = historyReqVersion.value;
+  const valid = () => generation === historyReqVersion.value && msg === activeProfileMessage.value
+    && card === profileCardRefs.value[msg.id] && String(chatId) === String(currentChatId.value || props.chatId);
+  if (!chatId || !valid()) return false;
+  profileRefreshing.value = true;
+  try {
+    const base = card.getEditBase();
+    const data = suppliedData || (await refreshHarnessProfile(chatId)).data;
+    if (!valid()) return false;
+    let latest = checkedProfile(data);
+    if (!latest) throw new Error("PROFILE_NOT_READY");
+    if (data.weightExpiry) {
+      applyWeightExpiry(latest, data.weightExpiry, chatId);
+      $q.notify({ message: data.weightExpiry.content, color: "warning" });
+      return false;
+    }
+    if (data.weightConfirmation) {
+      $q.notify({ message: "当前评分方案仍待确认，请在对话中补分或取消修改", color: "warning" });
+      return false;
+    }
+    // 多轮对话或手动调整可能将草稿改回招聘原值。只同步会话，不调用发布。
+    if ((action === "search" || action === "save") && isDraft(msg) && latest.versionStatus === "PUBLISHED"
+        && matchesProfileBase(base, latest)) {
+      const payload = card.flushEdit();
+      if (payload && sameProfileItems(normalizeProfile(payload).items, normalizeProfile(latest).items)) {
+        // 未编辑的等价草稿只读。用户主动将不同的草稿改回原值时才同步会话。
+        if (card.isDirty()) {
+          latest = checkedProfile((await refreshHarnessProfile(chatId, true)).data);
+          if (!valid() || !latest) return false;
+          if (!matchesProfileBase(base, latest)) {
+            $q.notify({ message: "职位画像已更新，请刷新后重试", color: "warning" });
+            return false;
+          }
+        }
+        acceptLatestProfile(msg, latest);
+        return true;
+      }
+    }
+    const pending = card.isDirty() || isDraft(msg);
+    const conflict = action === "conflict" || (pending && !matchesProfileBase(base, latest));
+    if (conflict || (pending && action === "manual")) {
+      if (!(await confirmProfileReload(base, latest, conflict)) || !valid()) return false;
+      if (isDraft(msg)) {
+        latest = checkedProfile((await refreshHarnessProfile(chatId, true)).data);
+        if (!valid()) return false;
+        if (!latest) throw new Error("PROFILE_NOT_READY");
+      }
+      acceptLatestProfile(msg, latest);
+      return !conflict;
+    }
+    if (!pending) acceptLatestProfile(msg, latest);
+    if (action === "edit") {
+      await nextTick();
+      if (valid()) card.startEdit();
+    }
+    return valid();
+  } catch (error) {
+    const message = error?.code === "WEIGHT_CHECK_UNAVAILABLE" ? error.message : "暂时无法加载最新职位画像，已保留当前内容，请重试";
+    if (valid()) $q.notify({ message, color: "warning" });
+    return false;
+  } finally {
+    if (generation === historyReqVersion.value) profileRefreshing.value = false;
+  }
 }
 
 function isOffFlag(v) {
@@ -1088,6 +1219,7 @@ const emit = defineEmits([
   "send-message",
   "update:expanded",
   "edit-search", // 添加编辑搜索条件事件
+  "continue-weight-edit",
   "aggregate-search", // 添加聚合搜索事件
   "aggregate", // 嵌入式模式：向父级（WorkspaceContainer）请求切换到 results 视图
   "view-results", // 调试 / 测试：直接切到 results 视图（不触发真正聚合）
@@ -1444,12 +1576,29 @@ async function handleProfileCopy(text) {
   }
 }
 
-/**
- * 保存职位画像：POST /ihire/chat/updateHarnessProfile
- * 只有招聘侧保存并重新读取为 READY 后，才覆盖本地画像和卡片编辑态。
- */
+function hasPendingWeights(chatId) {
+  const messages = internalMessages.value.length ? internalMessages.value : props.messages;
+  const last = messages?.findLast((m) => m.weightPending != null && (!m.chatId || String(m.chatId) === String(chatId)));
+  if (String(last?.weightPending) !== "true") return false;
+  $q.notify({ message: "请先在对话中确认画像评分，或回复“取消修改”", color: "warning" });
+  return true;
+}
+
+function validSearchScores(profile) {
+  const items = normalizeProfile(profile).items;
+  const validation = validateWeights(items);
+  const errors = validateScoreTotals(items, items).errors;
+  if (!validation.valid) errors.unshift(weightHint(validation));
+  if (errors.length) $q.notify({ message: errors.join("。"), color: "warning" });
+  return errors.length === 0;
+}
+
 async function persistProfile(msg, payload) {
   const chatId = msg?.chatId || props.chatId || currentChatId.value;
+  if (hasPendingWeights(chatId)) {
+    profileCardRefs.value[msg?.id]?.failSave();
+    return { ok: false, errorCode: "WEIGHT_PENDING" };
+  }
   if (!chatId || !payload) {
     return {
       ok: false,
@@ -1458,16 +1607,38 @@ async function persistProfile(msg, payload) {
     };
   }
 
+  const generation = historyReqVersion.value;
+  const card = profileCardRefs.value[msg?.id];
+  if (!card || msg !== activeProfileMessage.value || profileRefreshing.value) {
+    card?.failSave();
+    return { ok: false };
+  }
+  const base = card.getEditBase();
+  if (!base?.expectedProfileVersion || !base.expectedProfileId || !base.expectedProfileStatus) {
+    card.failSave();
+    await refreshCard(msg, "manual");
+    return { ok: false };
+  }
   const saveKey = msg?.id || chatId;
   if (profileSaveByMsgId.has(saveKey)) return profileSaveByMsgId.get(saveKey);
 
   const saveTask = (async () => {
     try {
       const response = await updateHarnessProfile({
+        ...base,
         chatId,
         source: "IHIRE_CHAT_PROFILE_EDIT",
         profile: payload
       });
+      if (generation !== historyReqVersion.value || msg !== activeProfileMessage.value) {
+        card.failSave();
+        return { ok: false };
+      }
+      if (response?.data?.status === "PROFILE_VERSION_CONFLICT") {
+        card.failSave();
+        await refreshCard(msg, "conflict", response.data);
+        return { ok: false };
+      }
       const result = resolveProfileSaveResult(response, payload);
       if (!result.ok) {
         console.warn("[任务流程] [ChatCard] updateHarnessProfile 失败:", {
@@ -1482,7 +1653,7 @@ async function persistProfile(msg, payload) {
         return result;
       }
 
-      const profile = extractProfile(result.profileSource);
+      const profile = checkedProfile(result.profileSource);
       if (!profile) {
         const emptyResult = {
           ok: false,
@@ -1508,12 +1679,14 @@ async function persistProfile(msg, payload) {
       currentHarnessProfile.value = { profile, version: result.version };
       if (msg) {
         msg.positionProfile = profile;
+        msg.profileChanged = false;
         if (result.version) msg.harnessProfileVersion = result.version;
       }
       profileCardRefs.value[msg?.id]?.completeSave?.(profile);
       store.commit("triggerChatListRefresh");
       return result;
     } catch (e) {
+      if (generation !== historyReqVersion.value) return { ok: false };
       console.warn(
         "[任务流程] [ChatCard] updateHarnessProfile 异常:",
         summarizeErrorForLog(e)
@@ -1536,31 +1709,29 @@ async function persistProfile(msg, payload) {
   try {
     return await saveTask;
   } finally {
-    profileSaveByMsgId.delete(saveKey);
+    if (profileSaveByMsgId.get(saveKey) === saveTask) profileSaveByMsgId.delete(saveKey);
   }
 }
 
 async function handleProfileSave(msg, payload) {
+  const card = profileCardRefs.value[msg?.id];
+  if (card && isDraft(msg) && !(await refreshCard(msg, "save"))) {
+    card.failSave();
+    return;
+  }
+  if (card && !needsProfileSave(msg, card)) {
+    card.completeSave(resolveCardProfile(msg));
+    return;
+  }
   await persistProfile(msg, payload);
 }
 
-/**
- * 判断画像卡是否紧跟在用户发送的文字消息之后。
- *
- * 用户可能通过聊天让 AI 调整画像细节，AI 随后返回新的画像卡。这种画像虽然不是用户
- * 在卡片里手动编辑的，但点击搜索时也必须先用 updateHarnessProfile 落库，避免搜索
- * 仍使用旧画像。
- */
-function isProfileCardAfterUserText(msg) {
-  const messages = internalMessages.value.length ? internalMessages.value : props.messages;
-  if (!Array.isArray(messages) || messages.length === 0) return false;
-  const index = messages.findIndex(
-    (item) => item === msg || (msg?.id && item?.id === msg.id)
-  );
-  if (index <= 0) return false;
-  const previous = messages[index - 1];
-  const isUser = previous?.type === "user" || previous?.role === "user";
-  return isUser && String(previous?.content || "").trim() !== "";
+function needsProfileSave(msg, card) {
+  return shouldSaveProfile({
+    dirty: card.isDirty(),
+    message: msg,
+    published: profilePublishedByMsgId.has(msg.id)
+  });
 }
 
 /** 找到当前会话最后一张职位画像卡，供没有直接持有画像卡消息的重搜入口复用保存逻辑 */
@@ -1577,8 +1748,7 @@ function findLatestProfileMessage(chatId) {
       continue;
     }
     if (
-      item?.type === "bot" &&
-      item?.content?.includes("[&AI_SEARCH&]") &&
+      isProfileCardMessage(item) &&
       resolveCardProfile(item)
     ) {
       return item;
@@ -1587,53 +1757,133 @@ function findLatestProfileMessage(chatId) {
   return null;
 }
 
-async function prepareLatestProfileForSearch(chatId) {
-  const profileMessage = findLatestProfileMessage(chatId);
-  return profileMessage ? prepareProfileForSearch(profileMessage) : true;
+const chatInput = ref(null);
+let weightDialog = null;
+let checkingSearch = null;
+
+function chooseWeightAction(confirmation, expired) {
+  return new Promise((resolve) => {
+    let confirmed = false;
+    const dialog = $q.dialog({
+      title: expired ? "职位画像已更新" : "职位画像评分尚未确认",
+      message: expired ? `${confirmation.content} 是否使用最新画像搜索？`
+        : `${confirmation.summary}。本次修改尚未生效。要放弃本次评分修改，使用招聘系统的原画像搜索吗？`,
+      ok: { label: expired ? "使用最新画像搜索" : "放弃修改并搜索", color: expired ? "primary" : "negative" },
+      cancel: { label: expired ? "先查看画像" : "继续调整评分", flat: true, color: "primary" },
+      focus: "cancel"
+    }).onOk(() => { confirmed = true; }).onDismiss(() => {
+      if (weightDialog === dialog) weightDialog = null;
+      resolve(confirmed);
+    });
+    weightDialog = dialog;
+  });
 }
 
-/**
- * 聚合搜索类入口共用的画像保存前置步骤。
- * 启动聚合搜索、清空重新搜索、保留增量搜索都必须先走这里。
- */
-async function prepareProfileForSearch(msg) {
-  let profileReady = true;
+async function confirmWeightSearch(chatId, confirmation, profile, current, expired) {
+  let discarded = false;
   try {
-    const profileCard = msg?.id ? profileCardRefs.value[msg.id] : null;
+    const original = await resolveWeightSearch({
+      confirmation,
+      expired,
+      profile,
+      current,
+      choose: async (plan) => {
+        if (!(await chooseWeightAction(plan, expired)) || !current()) return false;
+        // 用户确认后仍须校验正式画像。
+        return validSearchScores(profile);
+      },
+      discard: async (planId) => (await discardWeightPlan(chatId, planId)).data,
+      onDiscard: (notice) => {
+        discarded = true;
+        addMessage(mapHistoryMessage(notice, chatId));
+      },
+      refresh: async () => {
+        const { data } = await refreshHarnessProfile(chatId);
+        if (!current()) return {};
+        const refreshed = checkedProfile(data);
+        if (data?.weightExpiry && refreshed) applyWeightExpiry(refreshed, data.weightExpiry, chatId);
+        return { profile: refreshed, confirmation: data?.weightConfirmation, expired: !!data?.weightExpiry };
+      }
+    });
+    if (!current()) return false;
+    if (!original) {
+      emit("continue-weight-edit");
+      await nextTick();
+      if (current()) chatInput.value?.focus();
+      return false;
+    }
+    if (!validSearchScores(original)) return false;
+    currentHarnessProfile.value = { profile: original, version: original.versionCode };
+    return true;
+  } catch (error) {
+    if (current()) {
+      const message = expired
+        ? "画像或评分方案已变化，或暂时无法核实最新版本。本次未搜索，请刷新后重试"
+        : discarded
+          ? "已放弃本次评分修改，但原画像已变化或无法核实，请刷新后重新搜索"
+          : error?.message === "WEIGHT_PLAN_CHANGED"
+            ? "评分方案已变化，请核对最新对话后重新搜索"
+            : "无法确认是否已放弃修改，本次未发起搜索，请重试";
+      $q.notify({ message, color: "warning" });
+    }
+    return false;
+  }
+}
+
+async function prepareLatestProfileForSearch(chatId) {
+  return prepareProfileForSearch(findLatestProfileMessage(chatId), chatId);
+}
+
+// 画像卡、筛选栏和结果卡共用本次检查，确认前不创建任务占位或发布草稿。
+async function prepareProfileForSearch(msg, chatId = msg?.chatId || currentChatId.value || props.chatId) {
+  const generation = historyReqVersion.value;
+  const current = () => generation === historyReqVersion.value && !chatFluxStatus.value
+    && String(chatId) === String(currentChatId.value || props.chatId);
+  if (!chatId || !currentProfileEnabled.value || !current() || profileRefreshing.value || checkingSearch === generation) {
+    unlockActionPanel(msg);
+    return false;
+  }
+  checkingSearch = generation;
+  let profileReady = false;
+  try {
     const pendingSave = msg?.id ? profileSaveByMsgId.get(msg.id) : null;
-    if (pendingSave) {
-      const pendingResult = await pendingSave;
-      if (!pendingResult.ok) {
+    if (pendingSave && !(await pendingSave).ok) return false;
+    if (!current()) return false;
+    const { data } = await refreshHarnessProfile(chatId);
+    if (!current()) return false;
+    const latest = checkedProfile(data);
+    if (!latest) throw new Error("PROFILE_NOT_READY");
+    if (data.weightExpiry || data.weightConfirmation) {
+      if (data.weightExpiry) applyWeightExpiry(latest, data.weightExpiry, chatId);
+      // 两种选择均只使用正式画像，不顺带提交本地草稿。
+      profileReady = await confirmWeightSearch(chatId, data.weightExpiry || data.weightConfirmation,
+        latest, current, !!data.weightExpiry);
+      return profileReady;
+    }
+    const profileCard = msg?.id ? profileCardRefs.value[msg.id] : null;
+    if (!profileCard) {
+      if (isDraft(msg)) return false;
+      currentHarnessProfile.value = { profile: latest, version: latest.versionCode };
+      profileReady = validSearchScores(latest);
+      return profileReady;
+    }
+    if (!(await refreshCard(msg, "search", data)) || !current()) return false;
+    if (!needsProfileSave(msg, profileCard)) {
+      profileReady = validSearchScores(resolveCardProfile(msg));
+      return profileReady;
+    } else {
+      const editedPayload = profileCard.flushEdit();
+      if (!editedPayload) {
         profileReady = false;
+        $q.notify({
+          message: "请检查画像权重、加减分分值和合计后再发起搜索",
+          color: "warning",
+          timeout: 2500
+        });
         return;
       }
-    }
-    if (profileCard) {
-      const dirty = profileCard.isDirty?.() === true;
-      const afterUserText = isProfileCardAfterUserText(msg);
-      const needsProfileSave =
-        dirty || (afterUserText && !profilePublishedByMsgId.has(msg?.id));
-      if (profileCard.isEditing || needsProfileSave) {
-        const editedPayload = profileCard.flushEdit();
-        if (!editedPayload) {
-          profileReady = false;
-          $q.notify({
-            message: "权重评分合计需等于 90 分，请调整后再发起搜索",
-            color: "warning",
-            timeout: 2500
-          });
-          return;
-        }
-        if (needsProfileSave) {
-          const saveResult = await persistProfile(msg, editedPayload);
-          if (!saveResult.ok) {
-            profileReady = false;
-            return;
-          }
-        } else if (profileCard.isEditing) {
-          profileCard.completeSave?.(resolveCardProfile(msg));
-        }
-      }
+      const saveResult = await persistProfile(msg, editedPayload);
+      profileReady = saveResult.ok && current();
     }
   } catch (e) {
     profileReady = false;
@@ -1641,8 +1891,10 @@ async function prepareProfileForSearch(msg) {
       "[任务流程] [ChatCard] 搜索前置画像保存异常:",
       summarizeErrorForLog(e)
     );
-    $q.notify({ message: "职位画像保存失败，请稍后重试", color: "negative", timeout: 2500 });
+    const message = e?.code === "WEIGHT_CHECK_UNAVAILABLE" ? e.message : "无法核实最新职位画像，请稍后重试";
+    if (current()) $q.notify({ message, color: "warning" });
   } finally {
+    if (checkingSearch === generation) checkingSearch = null;
     if (!profileReady) unlockActionPanel(msg);
   }
   return profileReady;
@@ -2710,6 +2962,7 @@ async function onRetryConfigStart(msg, payload) {
   if (!(await prepareLatestProfileForSearch(chatIdForSearch))) return;
 
   // 锁定卡片 UI（input disabled + 按钮变"聚合搜索已启动"）
+  cd.profileVersion = currentHarnessProfile.value?.version || "";
   cd.actionExecuted = true;
   cd.initialResumeCount = resumeCount;
   cd.matchedBossJobId = matchedBossJobId;
@@ -2887,6 +3140,7 @@ const endDrag = () => {
 
 // 清理事件监听
 onUnmounted(() => {
+  invalidateHistoryRequests();
   document.removeEventListener("mousemove", doDrag);
   document.removeEventListener("mouseup", endDrag);
   document.removeEventListener("compositionstart", () => (isComposing.value = true));
@@ -3087,7 +3341,9 @@ const historyLoadingMore = ref(false);
 // 避免「清空 / 切走的瞬间，上一页 loadMore 请求回来又把旧消息 prepend 回来」。
 const historyReqVersion = ref(0);
 function invalidateHistoryRequests() {
+  weightDialog?.hide();
   historyReqVersion.value++;
+  profileRefreshing.value = false;
 }
 
 /**
@@ -3122,6 +3378,9 @@ function mapHistoryMessage(msg, chatIdToUse) {
     searchConditionId: msg.searchConditionId,
     previousSearchTaskId: msg.previousSearchTaskId,
     positionProfile: msg.positionProfile ?? null,
+    showProfileCard: String(msg.showProfileCard) === "true",
+    weightPending: msg.weightPending == null ? undefined : String(msg.weightPending) === "true",
+    profileChanged: msg.profileChanged === true || msg.profileChanged === "true",
     harnessPositionProfile: msg.harnessPositionProfile || null,
     harnessProfileVersion: msg.harnessProfileVersion || null,
     ...(isCompletionCard ? { html: msg.content } : {})
@@ -3143,7 +3402,8 @@ const loadHistory = async () => {
     total: 0
   };
   // 新一轮首屏加载 → 自增版本，作废之前在途的 loadMore/loadHistory 回包
-  const reqVer = ++historyReqVersion.value;
+  invalidateHistoryRequests();
+  const reqVer = historyReqVersion.value;
   currentHarnessProfile.value = null;
   profileOverrideByMsgId.value = {};
   profilePublishedByMsgId.clear();
@@ -3164,10 +3424,10 @@ const loadHistory = async () => {
 
     // 职位画像：兼容顶层 positionProfile / harnessPositionProfile / profile
     const source = data?.positionProfile || data?.harnessPositionProfile || data?.profile;
-    const profile = extractProfile(source);
+    const profile = source?.weightCheckError ? null : extractProfile(source);
     currentHarnessProfile.value = profile ? {
       profile,
-      version: source === data?.harnessPositionProfile ? source.profileVersion : null
+      version: profile.versionCode || source.profileVersion
     } : null;
 
     if (data?.chatHistory?.length) {
@@ -3177,6 +3437,12 @@ const loadHistory = async () => {
       });
     } else {
       console.log("没有历史消息");
+    }
+
+    if (source?.weightCheckError) {
+      $q.notify({ message: source.weightCheckError, color: "warning" });
+    } else if (source?.weightExpiry && profile) {
+      applyWeightExpiry(profile, source.weightExpiry, chatIdToUse);
     }
 
     // 维护分页元数据（后端不传时按"无下一页"处理）
@@ -3350,6 +3616,22 @@ const setMsgContainer = (msg) => {
   });
   const content = msg.choices?.[0]?.delta?.content;
 
+  if (msg.showProfileCard === true) {
+    const activeChat = currentChatId.value || props.chatId;
+    if (activeChat && String(msg.chatId) !== String(activeChat)) return;
+    // 新卡片可能已读取到新版正式画像，不能再以打开会话时的缓存覆盖。
+    if (msg.profileDraft === true) {
+      msg.profileChanged = true;
+    } else if (!msg.weightPending) {
+      const profile = extractProfile(msg.positionProfile);
+      if (profile) currentHarnessProfile.value = { profile, version: profile.versionCode };
+    }
+  }
+  if (msg.weightExpired === true) {
+    if (String(msg.chatId) !== String(currentChatId.value || props.chatId)) return;
+    const updated = extractProfile(msg.positionProfile);
+    if (updated) applyWeightExpiry(updated, null, msg.chatId);
+  }
   const profileFields = ["positionProfile", "harnessPositionProfile", "profile"];
   const hasProfile = profileFields.some((field) => msg?.[field] != null);
   const updateMessageMetadata = (target) => {
@@ -3360,9 +3642,11 @@ const setMsgContainer = (msg) => {
     [
       "searchConditionId",
       "previousSearchTaskId",
+      "showProfileCard",
       "searchReady",
       "harnessProfileVersion",
-      "profileChanged"
+      "profileChanged",
+      "weightPending"
     ].forEach((field) => {
       if (msg[field] != null) target[field] = msg[field];
     });
