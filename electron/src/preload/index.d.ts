@@ -1,3 +1,4 @@
+import type { ReplyClickGuard } from '../types/replyClick'
 import type { ResumeDrag, ResumeDragResult } from '../types/resumeInput'
 import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { ElectronAPI } from '@electron-toolkit/preload'
@@ -479,6 +480,7 @@ export interface AutomationBridge {
     hoverSelector?: string
     hoverWaitMs?: number
     strictHitTest?: boolean
+    replyGuard?: ReplyClickGuard
   }): Promise<{
     ok: boolean
     data?: {

@@ -1,5 +1,7 @@
 # irecruiting360-web-static
 
+[回复任务点击复核](docs/requirements/huang218/103-reply-click-recheck.md) 需配套更新 Electron 与 Web。先更新客户端，再发布 Web。原 `clickOnTab` 可选传入 `replyGuard`，旧客户端忽略该字段，无法在鼠标按下、释放前复核动作与会话，也可能打印原生选择器。
+
 [简历取帧耗时诊断](docs/requirements/huang218/093-frame-timing.md) 在原 screenshot.frame 中记录 IPC、解码、裁剪和导出耗时。Electron captureTab 成功响应增加可选 mainBase64Ms，需配套更新桌面端及 Web 才能导出全部新增字段。
 
 [任务后台执行保护](docs/requirements/huang218/092-task-power-guard.md) 需要配套发布 Web 和 Electron。主页通过可选的 `appLifecycle.syncTaskActive(boolean)` 同步任务运行状态。旧壳跳过电源保护，心跳协议不变。

@@ -1,3 +1,4 @@
+import { nativeSelector } from "./bossNativeSelector.js";
 import { replyScrollMetrics } from "./resumeScrollDiagnostics.js";
 import { captureRuntimeTask, runtimeEvent } from "../runtimeLog.js";
 import {
@@ -43,16 +44,6 @@ import {
 } from "../logRedaction.js";
 
 const REPLY_LOG_PREFIX = "[任务流程] [AI寻聘回复任务]";
-const TARGET_ATTRIBUTE = "data-ai-recruit-reply-target";
-const JOB_TOGGLE_ATTRIBUTE = "data-ai-recruit-job-toggle";
-const JOB_OPTION_ATTRIBUTE = "data-ai-recruit-job-option";
-const UNREAD_FILTER_ATTRIBUTE = "data-ai-recruit-unread-filter";
-const ATTACHMENT_BUTTON_ATTRIBUTE = "data-ai-recruit-attachment-button";
-const ONLINE_RESUME_BUTTON_ATTRIBUTE = "data-ai-recruit-online-resume-button";
-const ONLINE_RESUME_DIALOG_ATTRIBUTE = "data-ai-recruit-online-resume-dialog";
-const ONLINE_RESUME_CLOSE_ATTRIBUTE = "data-ai-recruit-online-resume-close";
-const ACTION_TRIGGER_ATTRIBUTE = "data-ai-recruit-reply-action-trigger";
-const ACTION_CONFIRM_ATTRIBUTE = "data-ai-recruit-reply-action-confirm";
 const READY_LOG_INTERVAL = 5;
 const CANDIDATE_LIST_SELECTOR = ".user-container .user-list, .user-list";
 const CANDIDATE_LIST_READY_ATTEMPTS = 40;
@@ -99,7 +90,7 @@ const ACTION_LABELS = Object.freeze({
   EXCHANGE_WECHAT: "换微信",
 });
 
-const conversationMarkerCache = new Map();
+const conversationCache = new Map();
 
 function replyLogDetails(logContext = {}, details = {}) {
   return {
@@ -322,19 +313,35 @@ async function clickOnTab(tabId, selector, options = {}) {
     ...options,
   });
   if (!result?.ok) {
-    const error = new Error(
-      result?.error?.message || `BOSS 元素点击失败: ${selector}`
-    );
+    const error = new Error(result?.error?.message || "BOSS 元素点击失败");
     error.code = result?.error?.code || "BOSS_CLICK_FAILED";
     throw error;
   }
   return result;
 }
 
+// 真实操作等待期间列表、工具栏或弹窗可能重绘。按业务条件重新定位，
+// 不复用等待前的位置选择器。目标丢失时沿用原有重试和停止路径。
+async function currentClickTarget(tabId, code) {
+  const target = await evalOnTab(tabId, code);
+  if (!target?.selector || target.disabled) {
+    const error = new Error("BOSS 点击目标已变化或不可用");
+    error.code = "ELEMENT_NOT_FOUND";
+    throw error;
+  }
+  return target;
+}
+
+async function clickCurrentTarget(tabId, code, replyGuard = {}) {
+  const target = await currentClickTarget(tabId, code);
+  return clickOnTab(tabId, target.selector, { replyGuard });
+}
+
 function isElementFoundError(error) {
   return [
     "ELEMENT_NOT_FOUND",
     "ELEMENT_NOT_VISIBLE",
+    "ELEMENT_NOT_STABLE",
     "ELEMENT_OCCLUDED",
   ].includes(String(error?.code || ""));
 }
@@ -406,7 +413,7 @@ function buildJobStateScript() {
   })()`;
 }
 
-function buildMarkJobToggleScript() {
+function buildJobToggleScript() {
   return `(() => {
     const isVisible = (element) => {
       const rect = element?.getBoundingClientRect?.();
@@ -421,15 +428,14 @@ function buildMarkJobToggleScript() {
     )).filter(isVisible);
     const target = candidates[0];
     if (!target) return { found: false, selector: null };
-    document.querySelectorAll('[${JOB_TOGGLE_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${JOB_TOGGLE_ATTRIBUTE}');
-    });
-    target.setAttribute('${JOB_TOGGLE_ATTRIBUTE}', '1');
-    return { found: true, selector: '[${JOB_TOGGLE_ATTRIBUTE}="1"]' };
+    const base = target.matches('.chat-select-job')
+      ? '.job-select .chat-select-job' : '.job-select .ui-dropmenu-label';
+    const selector = (${nativeSelector})(target, base);
+    return { found: Boolean(selector), selector };
   })()`;
 }
 
-function buildMarkJobOptionScript(jobName) {
+function buildJobOptionScript(jobName) {
   return `(() => {
     const targetName = ${JSON.stringify(String(jobName || ""))};
     const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
@@ -445,9 +451,6 @@ function buildMarkJobOptionScript(jobName) {
         style && style.display !== 'none' && style.visibility !== 'hidden'
       );
     };
-    document.querySelectorAll('[${JOB_OPTION_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${JOB_OPTION_ATTRIBUTE}');
-    });
     const options = Array.from(document.querySelectorAll(
       '.job-select .ui-dropmenu-list li[value]'
     )).filter(isVisible);
@@ -463,12 +466,10 @@ function buildMarkJobOptionScript(jobName) {
         searchEmpty: Boolean(document.querySelector('.job-select .search-empty'))
       };
     }
-    target.setAttribute('${JOB_OPTION_ATTRIBUTE}', '1');
-    return {
-      found: true,
-      selector: '[${JOB_OPTION_ATTRIBUTE}="1"]',
-      value: target.getAttribute('value') || ''
-    };
+    const value = target.getAttribute('value');
+    const selector = (${nativeSelector})(target,
+      '.job-select .ui-dropmenu-list li[value="' + CSS.escape(value) + '"]');
+    return { found: Boolean(selector), selector, value };
   })()`;
 }
 
@@ -490,22 +491,23 @@ function buildTypeJobSearchScript(jobName) {
   })()`;
 }
 
-function buildMarkUnreadFilterScript() {
+function buildUnreadFilterScript() {
   return `(() => {
     const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
     const nodes = Array.from(document.querySelectorAll(
       '.chat-message-filter-left > span'
     ));
-    const target = nodes.find((node) => clean(node.textContent) === '未读');
-    if (!target) return { found: false, active: false, selector: null };
-    document.querySelectorAll('[${UNREAD_FILTER_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${UNREAD_FILTER_ATTRIBUTE}');
-    });
-    target.setAttribute('${UNREAD_FILTER_ATTRIBUTE}', '1');
+    const matches = nodes.filter((node) =>
+      clean(node.textContent) === '未读' && node.getClientRects().length &&
+      getComputedStyle(node).visibility !== 'hidden'
+    );
+    if (matches.length !== 1) return { found: false, active: false, selector: null };
+    const [target] = matches;
+    const selector = (${nativeSelector})(target, '.chat-message-filter-left > span');
     return {
-      found: true,
+      found: Boolean(selector),
       active: target.classList.contains('active'),
-      selector: '[${UNREAD_FILTER_ATTRIBUTE}="1"]'
+      selector
     };
   })()`;
 }
@@ -572,7 +574,6 @@ function buildScanUnreadScript(
       return null;
     };
     const candidates = new Map();
-    let markerIndex = 0;
     const collect = () => {
       const currentRoot = getListRoot();
       if (currentRoot && initialListRoot && currentRoot !== initialListRoot) {
@@ -590,9 +591,6 @@ function buildScanUnreadScript(
         const hash = stableHash(locatorKey);
         const legacyHash = stableHash(legacyKey);
         const conversationId = 'boss_conv_' + hash;
-        const domMarker = 't' + markerIndex;
-        markerIndex += 1;
-        element.setAttribute('${TARGET_ATTRIBUTE}', domMarker);
         candidates.set(dataId, {
           conversationId,
           candidateRef: 'boss_candidate_' + hash,
@@ -602,8 +600,7 @@ function buildScanUnreadScript(
           dataId,
           uid: dataId.includes('-') ? dataId.slice(0, dataId.indexOf('-')) : dataId,
           unread: true,
-          hasAttachment: false,
-          domMarker
+          hasAttachment: false
         });
       }
     };
@@ -729,28 +726,30 @@ function buildInspectAttachmentScript() {
       return rect.width > 8 && rect.height > 8 &&
         style.display !== 'none' && style.visibility !== 'hidden';
     };
-    document.querySelectorAll('[${ATTACHMENT_BUTTON_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${ATTACHMENT_BUTTON_ATTRIBUTE}');
-    });
     const shell = document.querySelector(
       ${JSON.stringify(BOSS_REPLY_ATTACHMENT_SHELL_SELECTOR)}
     );
     const buttons = Array.from(document.querySelectorAll(
       ${JSON.stringify(BOSS_REPLY_ATTACHMENT_BUTTON_SELECTOR)}
     )).filter(isVisible);
-    const available = buttons.find((button) =>
+    const enabled = buttons.filter((button) =>
       !button.classList.contains('disabled') &&
       button.getAttribute('aria-disabled') !== 'true' &&
       !button.hasAttribute('disabled')
     );
+    // 多个可用入口可能来自新旧会话同时渲染。继续轮询，不能当作无附件。
+    if (enabled.length > 1) return { shellFound: true, available: false };
+    const [available] = enabled;
     if (available) {
-      available.setAttribute('${ATTACHMENT_BUTTON_ATTRIBUTE}', '1');
+      const selector = (${nativeSelector})(available,
+        ${JSON.stringify(BOSS_REPLY_ATTACHMENT_BUTTON_SELECTOR)});
+      if (!selector) return { shellFound: Boolean(shell), available: false };
       return {
         shellFound: Boolean(shell),
         buttonCount: buttons.length,
         available: true,
         disabled: false,
-        selector: '[${ATTACHMENT_BUTTON_ATTRIBUTE}="1"]',
+        selector,
         fileName: clean(available.textContent)
       };
     }
@@ -800,30 +799,34 @@ function buildAttachmentPreviewStateScript() {
   })()`;
 }
 
-function buildMarkAttachmentCloseScript() {
+function buildResumeCloseScript(dialogSelector) {
   return `(() => {
-    const dialogs = Array.from(document.querySelectorAll('${ATTACHMENT_DIALOG_SELECTOR}'));
-    const visible = dialogs.find((node) => {
+    const scope = ${JSON.stringify(dialogSelector)};
+    const dialogs = Array.from(document.querySelectorAll(scope)).filter((node) => {
       const rect = node.getBoundingClientRect();
       const style = getComputedStyle(node);
       return rect.width > 8 && rect.height > 8 &&
         style.display !== 'none' && style.visibility !== 'hidden';
     });
-    const button = visible?.querySelector('.close-btn');
-    if (!button) return { found: false, selector: null, dialogVisible: Boolean(visible) };
-    document.querySelectorAll('[data-ai-recruit-attachment-close]').forEach((node) => {
-      node.removeAttribute('data-ai-recruit-attachment-close');
-    });
-    button.setAttribute('data-ai-recruit-attachment-close', '1');
-    return {
-      found: true,
-      selector: '[data-ai-recruit-attachment-close="1"]',
-      dialogVisible: true
-    };
+    // 动画期间可能有新旧两个弹窗，等到只剩一个可见弹窗才允许关窗。
+    if (dialogs.length !== 1) {
+      return { found: false, selector: null, dialogVisible: dialogs.length > 0 };
+    }
+    const [dialog] = dialogs;
+    const locate = ${nativeSelector};
+    const buttons = Array.from(dialog.querySelectorAll('.close-btn')).filter((node) =>
+      node.closest(scope) === dialog && node.getClientRects().length &&
+      getComputedStyle(node).visibility !== 'hidden' &&
+      !node.matches(':disabled, [disabled], .disabled, [aria-disabled="true"]')
+    );
+    const button = buttons.length === 1 ? buttons[0] : null;
+    const dialogSelector = locate(dialog, scope);
+    const selector = dialogSelector && locate(button, dialogSelector + ' .close-btn');
+    return { found: Boolean(selector), selector, dialogVisible: true };
   })()`;
 }
 
-function buildMarkOnlineResumeButtonScript() {
+function buildOnlineResumeButtonScript() {
   return `(() => {
     const isVisible = (element) => {
       if (!element) return false;
@@ -832,25 +835,23 @@ function buildMarkOnlineResumeButtonScript() {
       return rect.width > 8 && rect.height > 8 &&
         style.display !== 'none' && style.visibility !== 'hidden';
     };
-    document.querySelectorAll('[${ONLINE_RESUME_BUTTON_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${ONLINE_RESUME_BUTTON_ATTRIBUTE}');
-    });
     const buttons = Array.from(document.querySelectorAll(
       ${JSON.stringify(ONLINE_RESUME_BUTTON_SELECTOR)}
     ));
-    const button = buttons.find(isVisible);
+    const visible = buttons.filter(isVisible);
+    const button = visible.length === 1 ? visible[0] : null;
     if (!button) {
       return { found: false, visible: false, disabled: false, selector: null };
     }
     const disabled = button.disabled === true ||
       button.getAttribute('aria-disabled') === 'true' ||
       button.classList.contains('disabled');
-    button.setAttribute('${ONLINE_RESUME_BUTTON_ATTRIBUTE}', '1');
+    const selector = (${nativeSelector})(button, ${JSON.stringify(ONLINE_RESUME_BUTTON_SELECTOR)});
     return {
       found: true,
       visible: true,
       disabled,
-      selector: '[${ONLINE_RESUME_BUTTON_ATTRIBUTE}="1"]'
+      selector
     };
   })()`;
 }
@@ -876,10 +877,6 @@ function buildOnlineResumeDialogStateScript() {
         rect: null
       };
     }
-    document.querySelectorAll('[${ONLINE_RESUME_DIALOG_ATTRIBUTE}]').forEach((node) => {
-      if (node !== dialog) node.removeAttribute('${ONLINE_RESUME_DIALOG_ATTRIBUTE}');
-    });
-    dialog.setAttribute('${ONLINE_RESUME_DIALOG_ATTRIBUTE}', '1');
     const root = dialog.querySelector('.new-resume-online-main-ui') || dialog;
     const scrollViewportCandidate = dialog.querySelector('.resume-detail-wrap');
     const scrollViewport = isVisible(scrollViewportCandidate)
@@ -905,41 +902,6 @@ function buildOnlineResumeDialogStateScript() {
         width: rect.width,
         height: rect.height
       }
-    };
-  })()`;
-}
-
-function buildMarkOnlineResumeCloseScript() {
-  return `(() => {
-    const isVisible = (element) => {
-      if (!element) return false;
-      const rect = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      return rect.width > 8 && rect.height > 8 &&
-        style.display !== 'none' && style.visibility !== 'hidden';
-    };
-    const dialogs = Array.from(document.querySelectorAll(
-      ${JSON.stringify(ONLINE_RESUME_DIALOG_SELECTOR)}
-    )).filter(isVisible);
-    const dialog = dialogs.find((node) =>
-      node.hasAttribute('${ONLINE_RESUME_DIALOG_ATTRIBUTE}')
-    ) || dialogs[0];
-    const button = dialog?.querySelector('.close-btn');
-    if (!button) {
-      return {
-        found: false,
-        selector: null,
-        dialogVisible: Boolean(dialog)
-      };
-    }
-    document.querySelectorAll('[${ONLINE_RESUME_CLOSE_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${ONLINE_RESUME_CLOSE_ATTRIBUTE}');
-    });
-    button.setAttribute('${ONLINE_RESUME_CLOSE_ATTRIBUTE}', '1');
-    return {
-      found: true,
-      selector: '[${ONLINE_RESUME_CLOSE_ATTRIBUTE}="1"]',
-      dialogVisible: true
     };
   })()`;
 }
@@ -1031,10 +993,11 @@ function buildOnlineResumeScrollStateScript() {
   })()`;
 }
 
-function buildMarkReplyActionScript(actionType) {
-  const label = ACTION_LABELS[actionType] || "";
+// 点击、确认和等待气泡消失都按当前动作文本查找，避免重排后沿用旧位置。
+function buildReplyActionScript(actionType, phase = "trigger") {
   return `(() => {
-    const targetLabel = ${JSON.stringify(label)};
+    const phase = ${JSON.stringify(phase)};
+    const label = ${JSON.stringify(ACTION_LABELS[actionType] || "")};
     const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
     const isVisible = (element) => {
       if (!element) return false;
@@ -1043,92 +1006,38 @@ function buildMarkReplyActionScript(actionType) {
       return rect.width > 0 && rect.height > 0 &&
         style.display !== 'none' && style.visibility !== 'hidden';
     };
-    document.querySelectorAll('[${ACTION_TRIGGER_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${ACTION_TRIGGER_ATTRIBUTE}');
-    });
-    const items = Array.from(document.querySelectorAll(
-      '.operate-exchange-left > .operate-icon-item'
-    ));
-    const item = items.find((node) =>
-      clean(node.querySelector('.operate-btn')?.textContent) === targetLabel
+    const scope = '.operate-exchange-left > .operate-icon-item';
+    const items = Array.from(document.querySelectorAll(scope));
+    const matching = items.filter((node) =>
+      clean(node.querySelector('.operate-btn')?.textContent) === label
     );
-    const trigger = item?.querySelector('.operate-btn');
-    if (!trigger || !isVisible(trigger) ||
-        trigger.classList.contains('disabled') ||
-        trigger.getAttribute('aria-disabled') === 'true' ||
-        trigger.hasAttribute('disabled')) {
-      return { found: false, state: trigger ? 'UNAVAILABLE' : 'MISSING', selector: null };
+    const visibleItems = matching.filter((node) => isVisible(node.querySelector('.operate-btn')));
+    if (visibleItems.length > 1) {
+      return { found: false, state: 'NOT_READY', selector: null, settled: false };
     }
-    trigger.setAttribute('${ACTION_TRIGGER_ATTRIBUTE}', '1');
-    return {
-      found: true,
-      state: 'AVAILABLE',
-      selector: '[${ACTION_TRIGGER_ATTRIBUTE}="1"]'
-    };
-  })()`;
-}
-
-function buildMarkReplyActionConfirmScript(actionSelector, actionType = "") {
-  const label = ACTION_LABELS[actionType] || "";
-  return `(() => {
-    const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const targetLabel = ${JSON.stringify(label)};
-    const trigger = document.querySelector(${JSON.stringify(
-      String(actionSelector || "")
-    )}) ||
-      Array.from(document.querySelectorAll(
-        '.operate-exchange-left > .operate-icon-item'
-      )).find((item) =>
-        clean(item.querySelector('.operate-btn')?.textContent) === targetLabel
-      )?.querySelector('.operate-btn');
-    if (!trigger) return { found: false, selector: null };
-    const scope = trigger.closest('.operate-icon-item') || trigger.parentElement;
-    const buttons = Array.from(scope?.querySelectorAll(
-      '.exchange-tooltip .boss-btn-primary'
-    ) || []);
-    const visible = buttons.find((button) => {
-      const rect = button.getBoundingClientRect();
-      const style = getComputedStyle(button);
-      return rect.width > 0 && rect.height > 0 &&
-        style.display !== 'none' && style.visibility !== 'hidden';
-    });
-    if (!visible) return { found: false, selector: null };
-    document.querySelectorAll('[${ACTION_CONFIRM_ATTRIBUTE}]').forEach((node) => {
-      node.removeAttribute('${ACTION_CONFIRM_ATTRIBUTE}');
-    });
-    visible.setAttribute('${ACTION_CONFIRM_ATTRIBUTE}', '1');
-    return { found: true, selector: '[${ACTION_CONFIRM_ATTRIBUTE}="1"]' };
-  })()`;
-}
-
-function buildReplyActionSettledScript(actionSelector, actionType = "") {
-  const label = ACTION_LABELS[actionType] || "";
-  return `(() => {
-    const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const targetLabel = ${JSON.stringify(label)};
-    const trigger = document.querySelector(${JSON.stringify(
-      String(actionSelector || "")
-    )}) ||
-      Array.from(document.querySelectorAll(
-        '.operate-exchange-left > .operate-icon-item'
-      )).find((item) =>
-        clean(item.querySelector('.operate-btn')?.textContent) === targetLabel
-      )?.querySelector('.operate-btn');
-    if (!trigger) return { settled: true, triggerFound: false, confirmationVisible: false };
-    const scope = trigger.closest('.operate-icon-item') || trigger.parentElement;
-    const confirmationVisible = Array.from(scope?.querySelectorAll(
-      '.exchange-tooltip .boss-btn-primary'
-    ) || []).some((button) => {
-      const rect = button.getBoundingClientRect();
-      const style = getComputedStyle(button);
-      return rect.width > 0 && rect.height > 0 &&
-        style.display !== 'none' && style.visibility !== 'hidden';
-    });
-    return {
-      settled: !confirmationVisible,
-      triggerFound: true,
-      confirmationVisible
-    };
+    const item = visibleItems[0] || (matching.length === 1 ? matching[0] : null);
+    const trigger = item?.querySelector('.operate-btn');
+    const locate = ${nativeSelector};
+    if (phase === 'trigger') {
+      if (!isVisible(trigger) || trigger.classList.contains('disabled') ||
+          trigger.getAttribute('aria-disabled') === 'true' || trigger.hasAttribute('disabled')) {
+        return { found: false, state: trigger ? 'UNAVAILABLE' : 'MISSING', selector: null };
+      }
+      const selector = locate(trigger, scope + ' .operate-btn');
+      return { found: Boolean(selector), state: selector ? 'AVAILABLE' : 'MISSING', selector };
+    }
+    const confirm = '.exchange-tooltip .boss-btn-primary';
+    const buttons = Array.from(item?.querySelectorAll(confirm) || []).filter(isVisible);
+    if (phase === 'settled') {
+      return { settled: !buttons.length, triggerFound: Boolean(trigger), confirmationVisible: buttons.length > 0 };
+    }
+    if (buttons.length !== 1 || buttons[0].matches(':disabled, [disabled], .disabled, [aria-disabled="true"]')) {
+      return { found: false, selector: null };
+    }
+    const [button] = buttons;
+    const itemSelector = locate(item, scope);
+    const selector = itemSelector && locate(button, itemSelector + ' ' + confirm);
+    return { found: Boolean(selector), selector };
   })()`;
 }
 
@@ -1214,7 +1123,7 @@ async function waitForConversation(
   throw error;
 }
 
-async function revealConversationTarget(tabId, dataId, conversationId) {
+async function revealConversationTarget(tabId, dataId) {
   const targetDataId = String(dataId || "");
   if (!targetDataId) return null;
   return evalOnTab(
@@ -1285,22 +1194,16 @@ async function revealConversationTarget(tabId, dataId, conversationId) {
         }
       }
       if (!target || !isVisible(target)) return { found: false, selector: null };
-      document.querySelectorAll('[${TARGET_ATTRIBUTE}]').forEach((item) => {
-        item.removeAttribute('${TARGET_ATTRIBUTE}');
-      });
-      const marker = 'reply-' + Date.now().toString(36);
-      target.setAttribute('${TARGET_ATTRIBUTE}', marker);
       target.scrollIntoView({ block: 'center', inline: 'nearest' });
       await new Promise((resolve) => setTimeout(
         resolve,
         120 + Math.floor(Math.random() * 120)
       ));
-      return {
-        found: true,
-        visible: isVisible(target),
-        selector: '[${TARGET_ATTRIBUTE}="' + marker + '"]',
-        conversationId: ${JSON.stringify(String(conversationId || ""))}
-      };
+      // 虚拟列表滚动后可能复用或替换节点，按原始 data-id 重新查找。
+      target = findTarget();
+      const selector = target && (${nativeSelector})(target,
+        '.user-list .geek-item[data-id="' + CSS.escape(target.getAttribute('data-id')) + '"]');
+      return { found: Boolean(selector), visible: isVisible(target), selector };
     })()`,
     true
   );
@@ -1310,14 +1213,14 @@ async function activateUnreadFilter(tabId, logContext = {}) {
   logReplyStep("unread.filter", "START", logContext, { tabId });
   const filterPoll = await pollTabDomScript({
     tabId,
-    code: buildMarkUnreadFilterScript(),
+    code: buildUnreadFilterScript(),
     attempts: UNREAD_FILTER_READY_ATTEMPTS,
     intervalMs: UNREAD_FILTER_READY_INTERVAL_MS,
     beforeAttempt: () =>
       throwIfBossReplyEntitlementRequired(tabId, "before_unread_filter"),
     isReady: (state) => state?.found === true && Boolean(state?.selector),
   });
-  const marker = filterPoll.result;
+  const initialTarget = filterPoll.result;
   if (!filterPoll.ready) {
     warnReplyStep("unread.filter", "MISSING", logContext, {
       attempts: filterPoll.attempts,
@@ -1326,18 +1229,18 @@ async function activateUnreadFilter(tabId, logContext = {}) {
     });
     throw createBossReplyChatPageNotReadyError("未找到“未读”筛选");
   }
-  if (!marker.active) {
+  if (!initialTarget.active) {
     logReplyStep("unread.filter", "CLICK", logContext, { tabId });
     let clicked = false;
     let lastError = null;
     for (let attempt = 0; attempt < 2 && !clicked; attempt += 1) {
-      const currentMarker =
+      const currentTarget =
         attempt === 0
-          ? marker
+          ? initialTarget
           : (
               await pollTabDomScript({
                 tabId,
-                code: buildMarkUnreadFilterScript(),
+                code: buildUnreadFilterScript(),
                 attempts: UNREAD_FILTER_READY_ATTEMPTS,
                 intervalMs: UNREAD_FILTER_READY_INTERVAL_MS,
                 beforeAttempt: () =>
@@ -1349,14 +1252,17 @@ async function activateUnreadFilter(tabId, logContext = {}) {
                   state?.found === true && Boolean(state?.selector),
               })
             ).result;
-      if (currentMarker?.active) {
+      if (currentTarget?.active) {
         clicked = true;
         break;
       }
-      if (!currentMarker?.selector) continue;
+      if (!currentTarget?.selector) continue;
       try {
         await waitReplyHumanizedStep("unread.filter", logContext);
-        await clickOnTab(tabId, currentMarker.selector);
+        const current = await currentClickTarget(tabId, buildUnreadFilterScript());
+        if (!current.active) {
+          await clickOnTab(tabId, current.selector, { replyGuard: { label: "未读" } });
+        }
         clicked = true;
       } catch (error) {
         lastError = error;
@@ -1367,14 +1273,14 @@ async function activateUnreadFilter(tabId, logContext = {}) {
         if (!isElementFoundError(error) || attempt >= 1) throw error;
       }
     }
-    if (!clicked && !lastError && !marker.active) {
+    if (!clicked && !lastError && !initialTarget.active) {
       throw createBossReplyChatPageNotReadyError("未找到可点击的“未读”筛选");
     }
   } else {
     logReplyStep("unread.filter", "ALREADY_ACTIVE", logContext, { tabId });
   }
-  let activeState = marker.active ? marker : null;
-  let filterAttempts = marker.active ? 1 : 0;
+  let activeState = initialTarget.active ? initialTarget : null;
+  let filterAttempts = initialTarget.active ? 1 : 0;
   for (
     let attempt = 0;
     (!activeState?.found || !activeState?.active) &&
@@ -1385,7 +1291,7 @@ async function activateUnreadFilter(tabId, logContext = {}) {
     await throwIfBossReplyEntitlementRequired(tabId, "after_unread_filter");
     filterAttempts = attempt + 1;
     try {
-      activeState = await evalOnTab(tabId, buildMarkUnreadFilterScript());
+      activeState = await evalOnTab(tabId, buildUnreadFilterScript());
     } catch (error) {
       activeState = null;
       warnReplyStep("unread.filter", "RETRY", logContext, {
@@ -1614,7 +1520,7 @@ export async function ensureBossReplyChatJob({ jobName, logContext = {} }) {
     if (!state?.jobDropdownVisible) {
       const togglePoll = await pollTabDomScript({
         tabId,
-        code: buildMarkJobToggleScript(),
+        code: buildJobToggleScript(),
         attempts: JOB_SWITCH_READY_ATTEMPTS,
         isReady: (candidate) =>
           candidate?.found === true && Boolean(candidate?.selector),
@@ -1627,13 +1533,20 @@ export async function ensureBossReplyChatJob({ jobName, logContext = {} }) {
         continue;
       }
       await waitReplyHumanizedStep("chat.job.toggle", taskLogContext);
-      await clickOnTab(tabId, togglePoll.result.selector);
+      const toggle = await evalOnTab(tabId, buildJobToggleScript());
+      if (!toggle?.selector) continue;
+      try {
+        await clickOnTab(tabId, toggle.selector, { replyGuard: {} });
+      } catch (error) {
+        if (!isElementFoundError(error)) throw error;
+        continue;
+      }
     }
 
     await waitReplyHumanizedStep("chat.job.option", taskLogContext);
     let optionPoll = await pollTabDomScript({
       tabId,
-      code: buildMarkJobOptionScript(jobName),
+      code: buildJobOptionScript(jobName),
       attempts: 8,
       isReady: (candidate) =>
         candidate?.found === true && Boolean(candidate?.selector),
@@ -1648,7 +1561,7 @@ export async function ensureBossReplyChatJob({ jobName, logContext = {} }) {
       if (typedPoll.ready) {
         optionPoll = await pollTabDomScript({
           tabId,
-          code: buildMarkJobOptionScript(jobName),
+          code: buildJobOptionScript(jobName),
           attempts: JOB_SWITCH_READY_ATTEMPTS,
           isReady: (candidate) =>
             candidate?.found === true && Boolean(candidate?.selector),
@@ -1659,7 +1572,9 @@ export async function ensureBossReplyChatJob({ jobName, logContext = {} }) {
     if (option?.found && option.selector) {
       try {
         await waitReplyHumanizedStep("chat.job.option", taskLogContext);
-        await clickOnTab(tabId, option.selector);
+        const current = await currentClickTarget(tabId, buildJobOptionScript(jobName));
+        if (current.value !== option.value) continue;
+        await clickOnTab(tabId, current.selector, { replyGuard: {} });
       } catch (error) {
         if (!isElementFoundError(error)) throw error;
         continue;
@@ -1857,7 +1772,7 @@ export async function scanBossUnreadConversations({
   }
   for (const candidate of candidates) {
     if (candidate?.conversationId) {
-      conversationMarkerCache.set(candidate.conversationId, {
+      conversationCache.set(candidate.conversationId, {
         ...candidate,
         externalJobId,
       });
@@ -1894,11 +1809,7 @@ async function clickConversationAndVerify({
     taskLogContext,
     beforeOperation
   );
-  const revealed = await revealConversationTarget(
-    tabId,
-    candidate?.dataId,
-    conversationId
-  );
+  const revealed = await revealConversationTarget(tabId, candidate?.dataId);
   if (!revealed?.found || !revealed?.visible || !revealed?.selector) {
     const error = new Error("未找到目标 BOSS 未读会话");
     error.code = "BOSS_REPLY_CONVERSATION_NOT_FOUND";
@@ -1917,7 +1828,7 @@ async function clickConversationAndVerify({
     taskLogContext,
     beforeOperation
   );
-  await clickOnTab(tabId, revealed.selector);
+  await clickOnTab(tabId, revealed.selector, { replyGuard: {} });
   const conversationState = await waitForConversation(
     tabId,
     jobName,
@@ -1975,7 +1886,7 @@ export async function selectBossReplyConversation({
     tabId,
     "before_select_conversation"
   );
-  let candidate = conversation || conversationMarkerCache.get(conversationId);
+  let candidate = conversation || conversationCache.get(conversationId);
   if (!candidate?.dataId) {
     const candidates = await scanBossUnreadConversations({
       tabId,
@@ -2030,7 +1941,7 @@ export async function selectBossReplyConversation({
       (item) => item.conversationId === conversationId
     );
     if (!refreshed) throw error;
-    conversationMarkerCache.set(conversationId, refreshed);
+    conversationCache.set(conversationId, refreshed);
     try {
       const selected = await clickConversationAndVerify({
         tabId,
@@ -2105,6 +2016,7 @@ export async function inspectBossReplyAttachment({
 export async function openBossReplyAttachmentPreview({
   tabId,
   selector,
+  expectedDataId,
   beforeOperation = null,
 }) {
   if (!selector) {
@@ -2115,7 +2027,6 @@ export async function openBossReplyAttachmentPreview({
   let clicked = false;
   let lastError = null;
   for (let attempt = 0; attempt < 2 && !clicked; attempt += 1) {
-    let currentSelector = selector;
     if (attempt > 0) {
       const refreshed = await pollTabDomScript({
         tabId,
@@ -2134,11 +2045,10 @@ export async function openBossReplyAttachmentPreview({
         error.code = BOSS_REPLY_ATTACHMENT_STATE_NOT_READY;
         throw error;
       }
-      currentSelector = refreshed.result.selector;
     }
     try {
       await waitReplyHumanizedStep("attachment.open", {}, beforeOperation);
-      await clickOnTab(tabId, currentSelector);
+      await clickCurrentTarget(tabId, buildInspectAttachmentScript(), { dataId: expectedDataId });
       clicked = true;
     } catch (error) {
       lastError = error;
@@ -2173,7 +2083,7 @@ export async function closeBossReplyAttachmentPreview({
   try {
     const closePoll = await pollTabDomScript({
       tabId,
-      code: buildMarkAttachmentCloseScript(),
+      code: buildResumeCloseScript(ATTACHMENT_DIALOG_SELECTOR),
       attempts: ATTACHMENT_CLOSE_READY_ATTEMPTS,
       isReady: (state) => state?.found === true && Boolean(state?.selector),
     });
@@ -2183,13 +2093,12 @@ export async function closeBossReplyAttachmentPreview({
       noButton.code = "BOSS_ATTACHMENT_CLOSE_NOT_READY";
       throw noButton;
     }
-    let closeMarker = closePoll.result;
     let closed = false;
     for (let attempt = 0; attempt < 2 && !closed; attempt += 1) {
       if (attempt > 0) {
         const refreshed = await pollTabDomScript({
           tabId,
-          code: buildMarkAttachmentCloseScript(),
+          code: buildResumeCloseScript(ATTACHMENT_DIALOG_SELECTOR),
           attempts: ATTACHMENT_CLOSE_READY_ATTEMPTS,
           isReady: (state) => state?.found === true && Boolean(state?.selector),
         });
@@ -2201,11 +2110,10 @@ export async function closeBossReplyAttachmentPreview({
           closed = previewState?.dialogVisible !== true;
           break;
         }
-        closeMarker = refreshed.result;
       }
       try {
         await waitReplyHumanizedStep("attachment.close", {}, beforeOperation);
-        await clickOnTab(tabId, closeMarker.selector);
+        await clickCurrentTarget(tabId, buildResumeCloseScript(ATTACHMENT_DIALOG_SELECTOR));
       } catch (error) {
         if (isElementFoundError(error)) {
           const previewState = await evalOnTab(
@@ -2280,11 +2188,12 @@ async function readOnlineResumeScrollState(tabId) {
 async function waitForOnlineResumeScrollProgress(
   tabId,
   before,
+  requestedDeltaY,
   { beforeOperation = null } = {}
 ) {
   const startedAt = Date.now();
   let after = await readOnlineResumeScrollState(tabId);
-  let progress = resolveOnlineResumeScrollProgress(before, after);
+  let progress = resolveOnlineResumeScrollProgress(before, after, requestedDeltaY);
   while (
     !progress.scrolled &&
     Date.now() - startedAt < ONLINE_RESUME_SCROLL_VERIFY_TIMEOUT_MS
@@ -2294,7 +2203,7 @@ async function waitForOnlineResumeScrollProgress(
     }
     await sleep(ONLINE_RESUME_SCROLL_VERIFY_INTERVAL_MS);
     after = await readOnlineResumeScrollState(tabId);
-    progress = resolveOnlineResumeScrollProgress(before, after);
+    progress = resolveOnlineResumeScrollProgress(before, after, requestedDeltaY);
   }
   return { after, progress };
 }
@@ -2338,7 +2247,7 @@ async function scrollOnlineResumeOnce(
   }
   async function verify(inputEventCount) {
     const { after, progress } = await waitForOnlineResumeScrollProgress(
-      tabId, before, { beforeOperation }
+      tabId, before, deltaY, { beforeOperation }
     );
     record(progress.scrolled ? "SUCCESS" : "TIMEOUT", {
       ...replyScrollMetrics(before, after, progress),
@@ -2358,7 +2267,8 @@ async function scrollOnlineResumeOnce(
         tabId,
         x: targetX,
         y: targetY,
-        deltaY,
+        // Electron 原生滚轮正值向上，CDP 和页面 scrollTop 正值向下。
+        deltaY: -deltaY,
       });
       if (!wheel?.ok) {
         nativeError = wheel?.error?.code || "NATIVE_MOUSE_WHEEL_FAILED";
@@ -2470,7 +2380,7 @@ async function closeBossReplyOnlineResume(
   try {
     const closePoll = await pollTabDomScript({
       tabId,
-      code: buildMarkOnlineResumeCloseScript(),
+      code: buildResumeCloseScript(ONLINE_RESUME_DIALOG_SELECTOR),
       attempts: ONLINE_RESUME_CLOSE_READY_ATTEMPTS,
       isReady: (state) => state?.found === true && Boolean(state?.selector),
     });
@@ -2495,7 +2405,7 @@ async function closeBossReplyOnlineResume(
       tabId,
       "after_online_resume_close_wait"
     );
-    await clickOnTab(tabId, closePoll.result.selector);
+    await clickCurrentTarget(tabId, buildResumeCloseScript(ONLINE_RESUME_DIALOG_SELECTOR));
     const closed = await pollTabDomScript({
       tabId,
       code: buildOnlineResumeDialogStateScript(),
@@ -2523,6 +2433,7 @@ async function closeBossReplyOnlineResume(
 
 export async function viewBossOnlineResume({
   tabId,
+  expectedDataId,
   logContext = {},
   beforeOperation = null,
   random = Math.random,
@@ -2538,7 +2449,7 @@ export async function viewBossOnlineResume({
   try {
     const buttonPoll = await pollTabDomScript({
       tabId,
-      code: buildMarkOnlineResumeButtonScript(),
+      code: buildOnlineResumeButtonScript(),
       attempts: REPLY_ELEMENT_READY_ATTEMPTS,
       beforeAttempt: async () => {
         if (typeof beforeOperation === "function") {
@@ -2572,7 +2483,7 @@ export async function viewBossOnlineResume({
       beforeOperation
     );
     clickAttempted = true;
-    await clickOnTab(tabId, buttonPoll.result.selector);
+    await clickCurrentTarget(tabId, buildOnlineResumeButtonScript(), { dataId: expectedDataId });
 
     const dialogPoll = await pollTabDomScript({
       tabId,
@@ -2783,7 +2694,7 @@ async function closeBossCommonPhrasePanel(tabId) {
   }
 }
 
-export async function sendBossFixedReply({ tabId, beforeOperation = null, onClick }) {
+export async function sendBossFixedReply({ tabId, beforeOperation = null, onClick, expectedDataId }) {
   await throwIfBossReplyEntitlementRequired(tabId, "before_reply");
   const phrase = await openBossCommonPhrasePanel(tabId, beforeOperation);
   const message = phrase.firstItemText;
@@ -2797,6 +2708,7 @@ export async function sendBossFixedReply({ tabId, beforeOperation = null, onClic
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await clickOnTab(tabId, COMMON_PHRASE_FIRST_SEND_SELECTOR, {
+        replyGuard: { dataId: expectedDataId },
         hoverSelector: COMMON_PHRASE_FIRST_ITEM_SELECTOR,
         hoverWaitMs: 180 + Math.floor(Math.random() * 181),
       });
@@ -2849,7 +2761,7 @@ export async function inspectBossReplyToolbarAction({
   );
   const actionPoll = await pollTabDomScript({
     tabId,
-    code: buildMarkReplyActionScript(actionType),
+    code: buildReplyActionScript(actionType),
     attempts: TOOLBAR_ACTION_READY_ATTEMPTS,
     beforeAttempt: async () => {
       if (typeof beforeOperation === "function") {
@@ -2865,12 +2777,12 @@ export async function inspectBossReplyToolbarAction({
       state?.state === "UNAVAILABLE" ||
       state?.state === "MISSING",
   });
-  const marker = actionPoll.result;
+  const initialTarget = actionPoll.result;
   const state = actionPoll.ready
-    ? String(marker?.state || "MISSING")
+    ? String(initialTarget?.state || "MISSING")
     : "NOT_READY";
   const inspected = inspectBossReplyToolbarActionDomState({
-    found: actionPoll.ready && marker?.found === true,
+    found: actionPoll.ready && initialTarget?.found === true,
     state,
   });
   return {
@@ -2883,6 +2795,7 @@ export async function inspectBossReplyToolbarAction({
 
 export async function performBossReplyToolbarAction({
   tabId, onClick,
+  expectedDataId,
   actionType,
   beforeOperation = null,
   availabilityTimeoutMs = 0,
@@ -2895,6 +2808,7 @@ export async function performBossReplyToolbarAction({
       errorMessage: "当前回复动作不支持",
     };
   }
+  const replyGuard = { label: ACTION_LABELS[actionType], dataId: expectedDataId };
   const availabilityAttempts =
     Number(availabilityTimeoutMs) > 0
       ? Math.ceil(
@@ -2904,7 +2818,7 @@ export async function performBossReplyToolbarAction({
   const waitForAvailableAction = async (entitlementPhase) => {
     const actionPoll = await pollTabDomScript({
       tabId,
-      code: buildMarkReplyActionScript(actionType),
+      code: buildReplyActionScript(actionType),
       attempts: availabilityAttempts,
       intervalMs: TOOLBAR_ACTION_READY_INTERVAL_MS,
       beforeAttempt: async () => {
@@ -2922,12 +2836,12 @@ export async function performBossReplyToolbarAction({
     };
   };
   const actionPoll = await waitForAvailableAction("wait_toolbar_action");
-  const marker = actionPoll.result;
+  const initialTarget = actionPoll.result;
   if (
     !actionPoll.ready ||
     !actionPoll.inspected.available ||
-    !marker?.found ||
-    !marker?.selector
+    !initialTarget?.found ||
+    !initialTarget?.selector
   ) {
     const unavailableState = actionPoll.inspected.state || "NOT_READY";
     return {
@@ -2942,14 +2856,13 @@ export async function performBossReplyToolbarAction({
   }
 
   let clicked = false;
-  let activeMarker = marker;
   for (let attempt = 0; attempt < 2 && !clicked; attempt += 1) {
-    const currentMarker =
+    const currentTarget =
       attempt === 0
-        ? marker
+        ? initialTarget
         : (await waitForAvailableAction("retry_toolbar_action")).result;
-    const currentState = inspectBossReplyToolbarActionDomState(currentMarker);
-    if (!currentState.available || !currentMarker?.selector) {
+    const currentState = inspectBossReplyToolbarActionDomState(currentTarget);
+    if (!currentState.available || !currentTarget?.selector) {
       return {
         status: "SKIPPED",
         errorCode: "ACTION_UNAVAILABLE",
@@ -2960,10 +2873,9 @@ export async function performBossReplyToolbarAction({
             : `${ACTION_LABELS[actionType]}按钮不存在或已完成`,
       };
     }
-    activeMarker = currentMarker;
     try {
       await waitReplyHumanizedStep("toolbar.trigger", {}, beforeOperation);
-      await clickOnTab(tabId, currentMarker.selector);
+      await clickCurrentTarget(tabId, buildReplyActionScript(actionType), replyGuard);
       onClick?.("toolbar.trigger");
       clicked = true;
     } catch (error) {
@@ -2986,7 +2898,7 @@ export async function performBossReplyToolbarAction({
 
   const confirmPoll = await pollTabDomScript({
     tabId,
-    code: buildMarkReplyActionConfirmScript(activeMarker.selector, actionType),
+    code: buildReplyActionScript(actionType, "confirm"),
     attempts: TOOLBAR_CONFIRM_READY_ATTEMPTS,
     beforeAttempt: () =>
       throwIfBossReplyEntitlementRequired(tabId, "after_toolbar_trigger"),
@@ -3006,7 +2918,7 @@ export async function performBossReplyToolbarAction({
   }
   try {
     await waitReplyHumanizedStep("toolbar.confirm", {}, beforeOperation);
-    await clickOnTab(tabId, confirm.selector);
+    await clickCurrentTarget(tabId, buildReplyActionScript(actionType, "confirm"), replyGuard);
     onClick?.("toolbar.confirm");
   } catch (error) {
     await throwIfBossReplyEntitlementRequired(
@@ -3017,7 +2929,7 @@ export async function performBossReplyToolbarAction({
   }
   const settled = await pollTabDomScript({
     tabId,
-    code: buildReplyActionSettledScript(activeMarker.selector, actionType),
+    code: buildReplyActionScript(actionType, "settled"),
     attempts: TOOLBAR_SETTLE_READY_ATTEMPTS,
     beforeAttempt: () =>
       throwIfBossReplyEntitlementRequired(tabId, "after_toolbar_confirm"),

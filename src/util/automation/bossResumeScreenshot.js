@@ -801,7 +801,7 @@ const MAX_RESUME_SLICES = 80;
 const BOSS_RESUME_SCREENSHOT_REVISION =
   "2026-12-24-recommend-repaint-v28";
 const BOSS_ATTACHMENT_SCREENSHOT_REVISION =
-  "2026-12-10-attachment-scrollbar-v6";
+  "2026-12-29-attachment-page-count-v7";
 const BOSS_RESUME_CAPTURE_MODE = "frameSubscription";
 const BOSS_PDF_SCROLLER_SELECTOR = ".bzl-office-pdf";
 
@@ -1045,18 +1045,24 @@ async function screenshotHasContent(base64) {
   }
 }
 
-async function imagePixelSnapshot(base64, maxWidth = 420) {
+async function imagePixelSnapshot(base64, maxWidth = 420, region) {
   const image = await loadScreenshot(base64);
   const scale = Math.min(1, maxWidth / Math.max(1, image.naturalWidth));
   const width = Math.max(1, Math.round(image.naturalWidth * scale));
-  const height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const sourceTop = (region?.top ?? 0) * image.naturalHeight;
+  const sourceHeight = (region?.height ?? 1) * image.naturalHeight;
+  const height = Math.max(1, Math.round(sourceHeight * scale));
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   try {
     const context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) throw new Error("ATTACHMENT_SCREENSHOT_CONTEXT_UNAVAILABLE");
-    context.drawImage(image, 0, 0, width, height);
+    if (region) {
+      context.drawImage(image, 0, sourceTop, image.naturalWidth, sourceHeight, 0, 0, width, height);
+    } else {
+      context.drawImage(image, 0, 0, width, height);
+    }
     return {
       width,
       height,
@@ -1066,6 +1072,32 @@ async function imagePixelSnapshot(base64, maxWidth = 420) {
     canvas.width = 0;
     canvas.height = 0;
   }
+}
+
+// 只在 PDF 节点数变化后检查接缝。按两片的实际文档坐标裁剪，兼容不同设备像素比。
+async function attachmentOverlapMatches(previous, shot, top, height, covered) {
+  const overlap = covered - top;
+  const previousHeight = previous.state.rect.height;
+  const left = await imagePixelSnapshot(previous.base64, 240, {
+    top: (top - previous.state.contentTop) / previousHeight,
+    height: overlap / previousHeight,
+  });
+  const right = await imagePixelSnapshot(shot.base64, 240, {
+    top: 0,
+    height: overlap / height,
+  });
+  if (left.width !== right.width || left.height !== right.height) return false;
+  // 容忍亚像素取整和抗锯齿，避免大面积白底掩盖局部文字错位。
+  let changed = 0;
+  for (let i = 0; i < left.pixels.length; i += 4) {
+    const difference = Math.max(
+      Math.abs(left.pixels[i] - right.pixels[i]),
+      Math.abs(left.pixels[i + 1] - right.pixels[i + 1]),
+      Math.abs(left.pixels[i + 2] - right.pixels[i + 2])
+    );
+    if (difference > 40) changed += 1;
+  }
+  return changed <= left.width * left.height * 0.02;
 }
 
 function sampledPixelBrightness(snapshot, x, y) {
@@ -2980,7 +3012,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
     throw error;
   };
 
-  const waitForStableFrameContent = async (initialState, checkActive = checkStopped) => {
+  const waitForStableFrameContent = async (initialState, checkActive = checkStopped, onSample) => {
     let state = initialState;
     let lastSignature = "";
     let stableReads = 0;
@@ -2988,6 +3020,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
       checkActive();
       state = await readFrameState();
       if (state.ready && state.innerContentReady && state.captureRect) {
+        onSample?.(state);
         const signature = JSON.stringify([
           state.captureRect,
           state.innerScrollTop,
@@ -3109,20 +3142,27 @@ export async function captureBossReplyAttachmentLongScreenshot(
     }
   };
 
-  const layout = (frame) =>
-    JSON.stringify([
-      frame.captureRect,
-      frame.innerClientHeight,
-      frame.innerScrollerClass,
-      frame.innerScrollHeight,
-      frame.innerPageCount,
-    ]);
+  // PDF 阅读器会按需挂载 .page。几何量始终和原基准比较，页数只和上次观测比较。
+  let observedPageCount;
+  let pageChangePending = false;
+  const layout = (frame) => JSON.stringify([
+    frame.captureRect,
+    frame.innerClientHeight,
+    frame.innerScrollerClass,
+    frame.innerScrollHeight,
+  ]);
   const layoutChanged = (before, after, phase) => {
-    if (layout(before) === layout(after)) return false;
+    const changed = layout(before) !== layout(after);
+    const previousCount = observedPageCount ?? before.innerPageCount;
+    const pagesChanged = previousCount !== after.innerPageCount;
+    if (!changed && !pagesChanged) return false;
+    observedPageCount = after.innerPageCount;
+    if (pagesChanged) pageChangePending = true;
     runtimeEvent("reply", "attachment.layout", phase, {
-      ...logContext, changes: attachmentLayoutChanges(before, after)
+      ...logContext,
+      changes: attachmentLayoutChanges({ ...before, innerPageCount: previousCount }, after),
     });
-    return true;
+    return changed;
   };
   const waitForMovement = async (before) => {
     const deadline = Date.now() + ATTACHMENT_SCROLL_SETTLE_TIMEOUT_MS;
@@ -3265,13 +3305,22 @@ export async function captureBossReplyAttachmentLongScreenshot(
     }
     documentHeight = state.innerScrollHeight;
     const initialFrame = state;
-    const captureCurrentSlice = async (state, checkActive = checkStopped, attempt = 1) => {
+    observedPageCount = initialFrame.innerPageCount;
+    pageChangePending = false;
+    const verifyLayout = (state) => {
       verifyState(state);
       if (layoutChanged(initialFrame, state, "BEFORE_CAPTURE")) {
         throw attachmentError(
           "ATTACHMENT_LAYOUT_CHANGED",
           "附件布局变化，无法确认已有分片的覆盖范围"
         );
+      }
+    };
+    const captureCurrentSlice = async (state, checkActive = checkStopped, attempt = 1) => {
+      verifyLayout(state);
+      if (pageChangePending && attempt === 1) {
+        state = await waitForStableFrameContent(state, checkActive, verifyLayout);
+        checkActive();
       }
       if (!slices.length && state.innerScrollTop !== 0) throw attachmentError("ATTACHMENT_TOP_UNVERIFIED", "首片未覆盖顶部");
       const rect = normalizeRect(state.captureRect);
@@ -3308,6 +3357,10 @@ export async function captureBossReplyAttachmentLongScreenshot(
           "截取分片期间附件滚动位置或布局变化"
         );
       }
+      // 截图时节点刚更新，旧帧可能仍然可见。沿用原位重截，不能直接接入长图。
+      if (after.innerPageCount !== state.innerPageCount) {
+        throw attachmentError("ATTACHMENT_PAGES_CHANGED", "截图期间附件页数变化，等待稳定后重截");
+      }
       if (
         slices.length &&
         (await imagesAreVisuallyEqual(
@@ -3320,6 +3373,13 @@ export async function captureBossReplyAttachmentLongScreenshot(
           "附件已滚动但分片画面未更新"
         );
       }
+      if (
+        pageChangePending && slices.length &&
+        !(await attachmentOverlapMatches(slices[slices.length - 1], shot, top, rect.height, covered))
+      ) {
+        throw attachmentError("ATTACHMENT_OVERLAP_MISMATCH", "页数变化后附件相邻分片内容错位");
+      }
+      checkActive();
       return { rect, top, end, shot, after };
     };
     while (slices.length < MAX_ATTACHMENT_SCREENSHOTS) {
@@ -3338,7 +3398,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
                 checkStopped();
                 if (expired) throw attachmentError("ATTACHMENT_RETRY_TIMEOUT", "附件重截超时");
               };
-              const settled = await waitForStableFrameContent(undefined, checkRetry);
+              const settled = await waitForStableFrameContent(undefined, checkRetry, pageChangePending ? verifyLayout : undefined);
               checkRetry();
               return captureCurrentSlice(settled, checkRetry, 2);
             })(),
@@ -3354,6 +3414,7 @@ export async function captureBossReplyAttachmentLongScreenshot(
         }
       }
       const { rect, top, end, shot, after } = captured;
+      pageChangePending = false;
       slices.push({
         base64: shot.base64,
         state: { rect, contentTop: top },
@@ -3379,6 +3440,16 @@ export async function captureBossReplyAttachmentLongScreenshot(
             "ATTACHMENT_BOTTOM_UNVERIFIED",
             "附件底部未稳定"
           );
+        }
+        if (pageChangePending) {
+          // 底部复核发生在最后一片截取之后，补验同一位置的画面，不能只检查高度。
+          const fresh = await captureStableSlice(rect, "附件末片复核", checkStopped, 0);
+          const latest = await readFrameState();
+          verifyState(latest);
+          if (layoutChanged(initialFrame, latest, "BOTTOM") || latest.innerScrollTop !== top ||
+              latest.innerPageCount !== final.innerPageCount || !(await imagesAreVisuallyEqual(shot.base64, fresh.base64))) {
+            throw attachmentError("ATTACHMENT_BOTTOM_UNVERIFIED", "页数变化后附件末片画面未稳定");
+          }
         }
         const result = await stitchResumeSlices(slices, covered);
         checkStopped();

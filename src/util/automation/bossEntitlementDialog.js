@@ -1,3 +1,5 @@
+import { nativeSelector } from "./bossNativeSelector.js";
+
 /**
  * BOSS 升级权益弹窗检测。
  *
@@ -18,15 +20,14 @@
 
 export const BOSS_ENTITLEMENT_REQUIRED = "BOSS_ENTITLEMENT_REQUIRED";
 
-const DIALOG_SELECTOR = [
+const DIALOG_SELECTORS = [
   '.dialog-wrap.active[data-type="boss-dialog"]',
   '[role="dialog"]',
   '[aria-modal="true"]',
   ".boss-popup",
   ".business-block-dialog",
   ".business-block-content",
-].join(", ");
-const CLOSE_ATTRIBUTE = "data-ai-recruit-entitlement-close";
+];
 
 /** 新皮肤独有结构：标题区 / 新支付区。两边都有的 .business-block-wrap 不当判别条件。 */
 const CURRENT_LAYOUT_SELECTOR = [
@@ -92,13 +93,14 @@ function buildDetectBossEntitlementDialogScript() {
   }
 
   function documents() {
-    var result = [{ doc: document, label: 'mainFrame' }];
+    var result = [{ doc: document, label: 'mainFrame', frameIndex: -1 }];
     var iframes = document.querySelectorAll('iframe');
     for (var i = 0; i < iframes.length; i++) {
       try {
         if (iframes[i].contentDocument) {
           result.push({
             doc: iframes[i].contentDocument,
+            frameIndex: i,
             label: iframes[i].src || ('iframe[' + i + ']')
           });
         }
@@ -111,30 +113,27 @@ function buildDetectBossEntitlementDialogScript() {
     return String(text || '').replace(/\\s+/g, '');
   }
 
-  function markCloseTarget(dialog) {
-    var doc = dialog.ownerDocument || document;
-    var candidates = [
-      dialog.querySelector('.boss-popup__close'),
-      dialog.querySelector('.boss-popup__close .icon-close')
-    ];
-    var closeTarget = null;
-    for (var ci = 0; ci < candidates.length; ci++) {
-      if (isVisible(candidates[ci])) {
-        closeTarget = candidates[ci];
-        break;
-      }
-    }
-    if (!closeTarget) return null;
-    doc.querySelectorAll('[${CLOSE_ATTRIBUTE}]').forEach(function (node) {
-      node.removeAttribute('${CLOSE_ATTRIBUTE}');
-    });
-    closeTarget.setAttribute('${CLOSE_ATTRIBUTE}', '1');
-    return '[${CLOSE_ATTRIBUTE}="1"]';
+  function findCloseSelector(dialog) {
+    var locate = ${nativeSelector};
+    var candidates = Array.from(dialog.querySelectorAll('.boss-popup__close')).map(function (node) {
+      return isVisible(node) ? node : node.querySelector('.icon-close');
+    }).filter(isVisible);
+    if (candidates.length !== 1) return null;
+    var closeTarget = candidates[0];
+    var frames = docs.map(function (entry) { return entry.doc; });
+    var base = ${JSON.stringify(DIALOG_SELECTORS)}
+      .filter(function (selector) { return dialog.matches(selector); })
+      .join('');
+    var scope = locate(dialog, base, frames);
+    if (!scope) return null;
+    var button = closeTarget.matches('.boss-popup__close')
+      ? '.boss-popup__close' : '.boss-popup__close .icon-close';
+    return locate(closeTarget, scope + ' ' + button, frames);
   }
 
   var docs = documents();
   for (var di = 0; di < docs.length; di++) {
-    var dialogs = docs[di].doc.querySelectorAll(${JSON.stringify(DIALOG_SELECTOR)});
+    var dialogs = docs[di].doc.querySelectorAll(${JSON.stringify(DIALOG_SELECTORS.join(", "))});
     for (var i = 0; i < dialogs.length; i++) {
       var dialog = dialogs[i];
       if (!isVisible(dialog)) continue;
@@ -153,8 +152,9 @@ function buildDetectBossEntitlementDialogScript() {
           found: true,
           variant: variant,
           foundIn: docs[di].label,
+          frameIndex: docs[di].frameIndex,
           text: rawText.slice(0, 500),
-          closeSelector: markCloseTarget(dialog)
+          closeSelector: findCloseSelector(dialog)
         };
       }
     }
@@ -228,15 +228,20 @@ export async function closeBossEntitlementDialog(tabId, detected = null) {
     return { closed: false, errorCode: "BOSS_ENTITLEMENT_CLOSE_UNAVAILABLE" };
   }
 
-  let current = detected?.found ? detected : null;
   try {
-    if (!current) {
-      current = await detectBossEntitlementDialog(tabId, {
-        timeoutMs: 250,
-        pollMs: 100,
-      });
-    }
+    // 关闭前复核弹窗类型和所在文档，不能让旧位置落到普通弹窗上。
+    const current = await detectBossEntitlementDialog(tabId, {
+      timeoutMs: detected?.found ? 0 : 250,
+      pollMs: 100,
+    });
     if (!current?.found) return { closed: true, skipped: true };
+    if (detected?.found && (
+      detected.variant !== current.variant ||
+      detected.foundIn !== current.foundIn ||
+      detected.frameIndex !== current.frameIndex
+    )) {
+      return { closed: false, errorCode: "BOSS_ENTITLEMENT_CLOSE_NOT_FOUND" };
+    }
     if (!current.closeSelector) {
       return { closed: false, errorCode: "BOSS_ENTITLEMENT_CLOSE_NOT_FOUND" };
     }
@@ -244,6 +249,7 @@ export async function closeBossEntitlementDialog(tabId, detected = null) {
     const clickResult = await window.api.automation.clickOnTab({
       tabId,
       selector: current.closeSelector,
+      replyGuard: { frameIndex: current.frameIndex },
       requireVisible: true,
     });
     if (!clickResult?.ok) {

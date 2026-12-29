@@ -77,6 +77,7 @@ test("遮挡复查识别自身就是旧版弹窗的节点", async (t) => {
   const dialog = {
     ownerDocument: doc, innerText: "每日沟通总量 商品需付",
     matches: selector => selector.includes(".business-block-dialog"),
+    querySelectorAll: () => [],
     querySelector: () => null, getBoundingClientRect: () => ({ width: 100, height: 80 })
   };
   let probes = 0;

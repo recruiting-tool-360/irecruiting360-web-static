@@ -1,6 +1,22 @@
 # irecruiting360-web-static：路线图
 
-最后更新：2026-12-28
+最后更新：2026-12-29
+
+## 回复附件动态加载
+
+[附件页面节点变化](../../requirements/huang218/104-reply-attachment-page-count.md) 已在合成文档上验证 17 片连续拼接。待用真实 BOSS 多页 PDF 复测懒加载和不同缩放比例。
+
+## 回复目标复核
+
+[点击重排和会话切换](../../requirements/huang218/103-reply-click-recheck.md) 已通过隔离 Electron 页面验证，待 Web 和桌面端配套真机复测。
+
+## 回复任务原生选择器
+
+[回复页面和共用权益弹窗](../../requirements/huang218/102-reply-native-selectors.md) 已移除定位属性，已在本地 Electron 模拟页面验证控件重排、会话复用和同源 iframe。待真实客户端回归。
+
+## 回复任务在线简历滚动方向
+
+[方向转换与位移校验](../../requirements/huang218/101-reply-online-resume-direction.md) 已通过本地 Electron 模拟弹窗验证，待真实客户端复测。
 
 ## 候选人详情内发送招呼
 

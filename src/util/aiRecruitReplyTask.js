@@ -282,27 +282,32 @@ export function inspectBossReplyToolbarActionDomState({
   };
 }
 
-export function resolveOnlineResumeScrollProgress(before = {}, after = {}) {
+export function resolveOnlineResumeScrollProgress(before = {}, after = {}, requestedDeltaY = 1) {
   const beforeTargets = Array.isArray(before?.targets) ? before.targets : [];
   const afterTargets = Array.isArray(after?.targets) ? after.targets : [];
   const beforeOffsets = new Map(
     beforeTargets.map((target) => [
       String(target?.key || ""),
-      Number(target?.scrollTop) || 0,
+      target?.scrollTop,
     ])
   );
-  const changedTargets = afterTargets
-    .map((target) => {
-      const key = String(target?.key || "");
-      const from = beforeOffsets.get(key);
-      const to = Number(target?.scrollTop) || 0;
-      if (from === undefined || Math.abs(to - from) < 1) return null;
-      return { key, from, to, delta: to - from };
-    })
-    .filter(Boolean);
+  const direction = Math.sign(requestedDeltaY);
+  const aligned = [];
+  const reversed = [];
+  for (const target of afterTargets) {
+    const key = String(target?.key || "");
+    const from = beforeOffsets.get(key);
+    const to = target?.scrollTop;
+    if (!key || !Number.isFinite(from) || !Number.isFinite(to)) continue;
+    const delta = to - from;
+    if (Math.abs(delta) < 1) continue;
+    const changes = Math.sign(delta) === direction ? aligned : reversed;
+    changes.push({ key, from, to, delta });
+  }
   return {
-    scrolled: changedTargets.length > 0,
-    changedTargets,
+    scrolled: aligned.length > 0,
+    // 日志展示首个同向位移，只有反向变化时仍保留实测值。
+    changedTargets: aligned.concat(reversed),
   };
 }
 

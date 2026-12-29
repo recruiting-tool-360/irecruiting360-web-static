@@ -212,6 +212,22 @@ test("online resume scroll requires verified scroll position progress", () => {
   );
 });
 
+test("在线简历只接受同一容器沿请求方向至少 1 像素的位移", () => {
+  const state = (outer, inner) => ({
+    targets: [
+      { key: "outer", scrollTop: outer },
+      { key: "inner", scrollTop: inner },
+    ],
+  });
+  const before = state(120, 20);
+  const after = state(80, 20.5);
+  assert.equal(resolveOnlineResumeScrollProgress(before, after, 320).scrolled, false);
+  assert.equal(resolveOnlineResumeScrollProgress(before, after, -320).scrolled, true);
+  const mixed = resolveOnlineResumeScrollProgress(before, state(80, 21), 320);
+  assert.equal(mixed.scrolled, true);
+  assert.deepEqual(mixed.changedTargets.map(target => target.delta), [1, -40]);
+});
+
 test("request-resume toolbar waits for an available action state", () => {
   assert.deepEqual(
     inspectBossReplyToolbarActionDomState({

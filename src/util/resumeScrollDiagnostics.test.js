@@ -120,7 +120,8 @@ test("停止任务保留停止码，不误报滚动失败", async t => {
 
 function setupOnlineResume(t, mode = "mixed") {
   let now = 0;
-  let top = 0;
+  let top = mode === "reverse" ? 3000 : 0;
+  const nativeDeltas = [];
   let round = 0;
   let visible = false;
   const clicks = [];
@@ -146,23 +147,49 @@ function setupOnlineResume(t, mode = "mixed") {
       }
       return { ok: true, result };
     },
-    mouseWheel: async () => {
+    mouseWheel: async ({ deltaY }) => {
+      nativeDeltas.push(deltaY);
       round++;
       if (mode === "error" || (mode === "mixed" && round === 2)) {
         throw Object.assign(new Error("private"), { code: "WHEEL_ERROR" });
       }
       if (mode === "mixed" && round === 1) top += 123.5;
+      if (mode === "native") top = Math.max(0, top - deltaY);
+      if (mode === "reverse") top -= 40;
       return { ok: true, data: { eventCount: 3 } };
     },
     sendCdp: async ({ params }) => {
       if (mode === "error") throw new Error("CDP failed");
       if (mode === "mixed" && round === 2 && params.type === "mouseWheel") top += params.deltaY;
+      if (mode === "reverse" && params.type === "mouseWheel") top -= params.deltaY;
       return { ok: true };
     }
   });
   t.after(() => assert.equal(writes, 0, "在线简历禁止用脚本修改滚动位置"));
-  return { rows, clicks };
+  return { rows, clicks, nativeDeltas };
 }
+
+test("回复在线简历原生向下滚动使用负输入，日志保留页面方向且无需 CDP", async t => {
+  const { rows, nativeDeltas } = setupOnlineResume(t, "native");
+  const result = await viewBossOnlineResume({ tabId: 1, random: () => 0 });
+  assert.deepEqual(nativeDeltas, [-320, -320, -320]);
+  assert.equal(result.scrolled, true);
+  const inputs = rows.filter(row => row.inputMode);
+  assert.equal(inputs.length, 6);
+  assert.ok(inputs.every(row => row.inputMode === "native-wheel" && row.requestedDeltaY === 320));
+  assert.deepEqual(inputs.filter(row => row.phase === "SUCCESS").map(row => row.actualDelta), [320, 320, 320]);
+});
+
+test("回复在线简历反向位移触发 CDP，仍反向时记录真实位移并正常关闭", async t => {
+  const { rows, clicks } = setupOnlineResume(t, "reverse");
+  const result = await viewBossOnlineResume({ tabId: 1, random: () => 0 });
+  assert.equal(result.scrolled, false);
+  assert.deepEqual(clicks, ["open", "close"]);
+  const outcomes = rows.filter(row => row.inputMode && row.phase !== "START");
+  assert.deepEqual(outcomes.map(row => row.actualDelta), [-40, -360, -40, -360, -40, -360]);
+  assert.ok(outcomes.every(row => row.phase === "TIMEOUT" && row.scrolled === false &&
+    row.reason === "WRONG_DIRECTION"));
+});
 
 test("回复在线简历每轮保留输入、回退与实测位移，导出不含 DOM 和候选人内容", async t => {
   const { rows } = setupOnlineResume(t);

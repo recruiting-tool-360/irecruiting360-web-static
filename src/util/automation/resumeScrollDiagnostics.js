@@ -60,11 +60,12 @@ export function scrollFailureFields(error) {
 export function replyScrollMetrics(before, after, progress) {
   const changes = progress?.changedTargets || [];
   const changed = changes[0];
-  const fields = { changedCount: changes.length, scrolled: Boolean(changed) };
+  const fields = { changedCount: changes.length, scrolled: progress?.scrolled === true };
   if (changed) {
     return {
       ...fields, fromScrollTop: changed.from, actualScrollTop: changed.to,
-      actualDelta: changed.delta
+      actualDelta: changed.delta,
+      ...(!fields.scrolled && { reason: "WRONG_DIRECTION" })
     };
   }
   const measured = before?.targets?.some(item =>

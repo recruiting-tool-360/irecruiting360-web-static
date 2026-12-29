@@ -1,3 +1,4 @@
+import type { ReplyClickGuard } from '../types/replyClick'
 import { captureBackgroundTabFrame, type CaptureViewport } from './resumeFrame'
 import { cancelDrag, dragResumeScrollbar, inputBusy } from './resumeInput'
 import type { ResumeDrag } from '../types/resumeInput'
@@ -928,6 +929,7 @@ function registerIpc(): void {
         hoverSelector?: string
         hoverWaitMs?: number
         strictHitTest?: boolean
+        replyGuard?: ReplyClickGuard
       }
     ) => {
       if (!opts || typeof opts.tabId !== 'string' || typeof opts.selector !== 'string') {
@@ -956,7 +958,8 @@ function registerIpc(): void {
         requireVisible: opts.requireVisible,
         hoverSelector: opts.hoverSelector,
         hoverWaitMs: opts.hoverWaitMs,
-        strictHitTest: opts.strictHitTest
+        strictHitTest: opts.strictHitTest,
+        replyGuard: opts.replyGuard
       })
       if (guardWin && !wasFocusedBeforeClick) {
         const restoreIfStolen = (): void => {

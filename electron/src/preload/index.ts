@@ -1,3 +1,4 @@
+import type { ReplyClickGuard } from '../types/replyClick'
 import type { ResumeDrag, ResumeDragResult } from '../types/resumeInput'
 import type { RuntimeLogFilter } from '../../../shared/runtimeLog.mjs'
 import { contextBridge, ipcRenderer } from 'electron'
@@ -667,6 +668,7 @@ const automation = {
     hoverWaitMs?: number
     /** 敏感点击：按下前和释放前都要求明确命中目标。 */
     strictHitTest?: boolean
+    replyGuard?: ReplyClickGuard
   }): Promise<{
     ok: boolean
     data?: {

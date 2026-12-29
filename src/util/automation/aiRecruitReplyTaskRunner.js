@@ -485,6 +485,7 @@ async function executeCandidateAction({
   tabId,
   identity,
   backendConversation,
+  expectedDataId,
   actionType,
   attemptNo,
   candidateIndex,
@@ -500,7 +501,7 @@ async function executeCandidateAction({
   });
   if (actionType === "REPLY_MESSAGE") {
     const result = await sendBossFixedReply({
-      tabId, onClick,
+      tabId, onClick, expectedDataId,
       beforeOperation: () => assertLease(store, identity),
     });
     recordPageResult(result);
@@ -519,7 +520,7 @@ async function executeCandidateAction({
   }
 
   const result = await performBossReplyToolbarAction({
-    tabId, onClick,
+    tabId, onClick, expectedDataId,
     actionType,
     beforeOperation: () => assertLease(store, identity),
     availabilityTimeoutMs: toolbarAvailabilityTimeoutMs,
@@ -579,6 +580,7 @@ async function captureReplyAttachmentPreview({
   tabId,
   identity,
   selector,
+  expectedDataId,
 }) {
   let previewAttempted = false;
   const beforeOperation = () => assertLease(store, identity);
@@ -587,6 +589,7 @@ async function captureReplyAttachmentPreview({
     await openBossReplyAttachmentPreview({
       tabId,
       selector,
+      expectedDataId,
       beforeOperation,
     });
     const screenshot = await captureBossReplyAttachmentLongScreenshot(tabId, {
@@ -706,6 +709,7 @@ async function processReplyAttachment({
     tabId,
     identity,
     selector: inspected.selector,
+    expectedDataId: internalConversation.dataId,
   });
   assertLease(store, identity);
   if (!screenshot?.base64 || !(screenshot.complete || (screenshot.partial && screenshot.coveredHeight > 0))) {
@@ -1269,6 +1273,7 @@ async function executeReplyScan(store, event) {
         try {
           const onlineResumeResult = await viewBossOnlineResume({
             tabId,
+            expectedDataId: internalConversation.dataId,
             logContext: {
               ...logContext,
               candidateIndex,
@@ -1423,6 +1428,7 @@ async function executeReplyScan(store, event) {
             });
             const actionResult = await executeCandidateAction({
               candidateIndex, store,
+              expectedDataId: internalConversation.dataId,
               tabId,
               identity,
               backendConversation,

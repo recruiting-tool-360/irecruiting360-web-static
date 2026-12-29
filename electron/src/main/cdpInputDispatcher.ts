@@ -18,6 +18,7 @@
  * 安全：本模块**只对外暴露 click**，不暴露 type / keypress 等，避免被滥用做密码输入之类。
  */
 
+import type { ReplyClickGuard } from '../types/replyClick'
 import { canContinueInput, inputPowerGeneration } from './systemPower'
 import { nextClickId, observeRelease, safeTag } from './clickDiagnostics'
 import { recordRuntimeEvent, captureRuntimeTask } from './runtimeLog'
@@ -213,7 +214,11 @@ interface FindElementResult {
  * BOSS 推荐宿主 chat/recommend 跟内嵌 iframe /web/frame/recommend 同 zhipin.com 域，
  * `iframe.contentDocument` 可读 → 完美适配 BOSS 推荐场景。
  */
-async function findElement(wc: WebContents, selector: string): Promise<FindElementResult> {
+async function findElement(
+  wc: WebContents,
+  selector: string,
+  guard?: ReplyClickGuard
+): Promise<FindElementResult> {
   // 用 JSON.stringify 让 selector 字符串安全嵌入（防止 ' " 之类导致语法错）
   const sel = JSON.stringify(selector)
   const script = `(function findElement_${Date.now()}() {
@@ -348,6 +353,36 @@ async function findElement(wc: WebContents, selector: string): Promise<FindEleme
         frameDepth: frameChain.length
       };
     }
+    // 原生位置选择器可能在 IPC 或鼠标移入期间命中另一个动作。
+    // 每次测量（含按下前、释放前）均在同一次页面执行中先核对目标，再取坐标。
+    var guard = ${JSON.stringify(guard ?? null)};
+    if (guard) {
+      var missing = { found: false };
+      var index = guard.frameIndex ?? -1;
+      var frame = index === -1 ? window : document.querySelectorAll('iframe')[index]?.contentWindow;
+      if (!frame) return missing;
+      var matches = frame.document.querySelectorAll(selector);
+      if (matches.length !== 1) return missing;
+      var target = matches[0];
+      if (target.matches(':disabled, [disabled], [aria-disabled="true"], .disabled')) return missing;
+      if (guard.label) {
+        var labelNode = guard.label === '未读' ? target :
+          target.closest('.operate-icon-item')?.querySelector('.operate-btn');
+        var text = String(labelNode?.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (text !== guard.label) return missing;
+        if (guard.label === '未读' && target.classList.contains('active')) return missing;
+      }
+      if (guard.dataId) {
+        var selected = document.querySelectorAll(
+          '.user-list .geek-item[data-id]:is(.active,.selected,[aria-selected="true"])'
+        );
+        for (var row of selected) {
+          if (row.getAttribute('data-id').trim() !== guard.dataId) return missing;
+        }
+      }
+      return Object.assign({ found: true, foundIn: index === -1 ? 'mainFrame' : 'iframe[' + index + ']' },
+        rectAbsolute(target, frame));
+    }
     // 1) 主 frame
     try {
       var el = querySelectorDeep(document);
@@ -408,6 +443,7 @@ type ClickOptions = {
   hoverSelector?: string
   hoverWaitMs?: number
   strictHitTest?: boolean
+  replyGuard?: ReplyClickGuard
 }
 
 interface ClickTrace {
@@ -454,7 +490,11 @@ async function executeClick(
   }
   if (!canContinueInput(generation)) return powerStop
   const inspect = async (target: string): Promise<FindElementResult> => {
-    trace.sample = await findElement(wc, target)
+    trace.sample = await findElement(
+      wc,
+      target,
+      trace.stage === 'HOVER' ? undefined : opts?.replyGuard
+    )
     return trace.sample
   }
   const logs: string[] = []
@@ -475,7 +515,13 @@ async function executeClick(
   const requireVisible = opts?.requireVisible !== false
   const hoverSelector = opts?.hoverSelector?.trim() || ''
   const hoverWaitMs = Math.max(0, opts?.hoverWaitMs ?? 180)
-  const strictHitTest = opts?.strictHitTest === true
+  const strictHitTest = opts?.strictHitTest === true || Boolean(opts?.replyGuard)
+  const isExactHit = (candidate: FindElementResult): boolean =>
+    candidate.found === true &&
+    (!opts?.replyGuard || candidate.visible === true) &&
+    (candidate.hitTest === 'target' ||
+      candidate.hitTest === 'descendant' ||
+      candidate.hitTest === 'host')
 
   // 1) debugger attach 检查。如果 siteNetworkCapture 已经 attach 过（招聘站 tab 创建时
   //    自动 attach），这里直接复用；否则现 attach 一次。
@@ -535,23 +581,34 @@ async function executeClick(
   }
 
   // 3) 找元素 + 拿坐标。hover 后重新查询，确保刚出现的按钮已有真实尺寸。
-  log(`querying element: ${selector}`)
+  // 回复任务的原生选择器包含会话或职位标识。定位仍用原值，日志和 IPC 错误不回显。
+  const sensitive = Boolean(opts?.replyGuard?.dataId) || /\[(?:data-id|value)=/i.test(selector)
+  const targetLabel = sensitive ? '[redacted selector]' : selector
+  log(`querying element: ${targetLabel}`)
   trace.stage = 'LOCATE'
   const found = await inspect(selector)
   if (!found.found) {
+    if (opts?.replyGuard) {
+      return {
+        ok: false,
+        error: { code: 'ELEMENT_NOT_FOUND', message: '回复点击目标已变化或不可用' },
+        logs
+      }
+    }
     return {
       ok: false,
       error: {
         code: 'ELEMENT_NOT_FOUND',
-        message: `selector "${selector}" not found in mainFrame or same-origin iframes; diag: ${(
-          found.diag || []
+        message: `selector "${targetLabel}" not found in mainFrame or same-origin iframes; diag: ${(sensitive
+          ? []
+          : found.diag || []
         ).join(' | ')}`
       },
       logs
     }
   }
   log(
-    `found ${selector} in ${found.foundIn}, center=(${found.x},${found.y}) size=${found.width}x${found.height} visible=${found.visible} hitTest=${found.hitTest || 'unknown'}`
+    `found ${targetLabel} in ${found.foundIn}, center=(${found.x},${found.y}) size=${found.width}x${found.height} visible=${found.visible} hitTest=${found.hitTest || 'unknown'}`
   )
 
   if (requireVisible && !found.visible) {
@@ -573,7 +630,7 @@ async function executeClick(
         message:
           `element is covered at click point; hitTest=${found.hitTest || 'unknown'} ` +
           `hit=${found.hitTag || 'unknown'}.${found.hitClass || ''} ` +
-          `text="${found.hitText || ''}"`
+          `text="${sensitive ? '' : found.hitText || ''}"`
       },
       logs
     }
@@ -585,14 +642,14 @@ async function executeClick(
         error: {
           code: 'ELEMENT_HIT_TEST_UNAVAILABLE',
           message:
-            `strict click requires an exact hit test at ${selector}; ` +
+            `strict click requires an exact hit test at ${targetLabel}; ` +
             `frame=${found.hitFrameIndex ?? 'unknown'}/${found.frameDepth ?? 'unknown'}`
         },
         logs
       }
     }
     log(
-      `hit test unavailable at ${selector}, continuing with exact marked selector; ` +
+      `hit test unavailable at ${targetLabel}, continuing with exact selector; ` +
         `frame=${found.hitFrameIndex ?? 'unknown'}/${found.frameDepth ?? 'unknown'}`
     )
   }
@@ -609,7 +666,7 @@ async function executeClick(
         message:
           `strict click did not resolve to the target; hitTest=${found.hitTest || 'unknown'} ` +
           `hit=${found.hitTag || 'unknown'}.${found.hitClass || ''} ` +
-          `text="${found.hitText || ''}"`
+          `text="${sensitive ? '' : found.hitText || ''}"`
       },
       logs
     }
@@ -638,11 +695,6 @@ async function executeClick(
     })
 
     if (strictHitTest) {
-      const isExactHit = (candidate: FindElementResult): boolean =>
-        candidate.found === true &&
-        (candidate.hitTest === 'target' ||
-          candidate.hitTest === 'descendant' ||
-          candidate.hitTest === 'host')
       const hasMoved = (candidate: FindElementResult): boolean =>
         Number.isFinite(Number(candidate.x)) &&
         Number.isFinite(Number(candidate.y)) &&
@@ -709,11 +761,6 @@ async function executeClick(
     await new Promise((r) => setTimeout(r, pressHoldMs))
 
     if (strictHitTest) {
-      const isExactHit = (candidate: FindElementResult): boolean =>
-        candidate.found === true &&
-        (candidate.hitTest === 'target' ||
-          candidate.hitTest === 'descendant' ||
-          candidate.hitTest === 'host')
       let releaseCheck = await inspect(selector)
       let releaseReady = false
       for (let attempt = 0; attempt < 4; attempt += 1) {
