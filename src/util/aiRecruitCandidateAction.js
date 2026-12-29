@@ -26,7 +26,7 @@ function normalizeCandidateId(value) {
   return text(value).replace(/~+$/, "");
 }
 
-function candidateIdentityIds(candidate = {}) {
+export function candidateIdentityIds(candidate = {}) {
   const card = candidate?.geekCard || {};
   const values = [
     candidate?.encryptGeekId,

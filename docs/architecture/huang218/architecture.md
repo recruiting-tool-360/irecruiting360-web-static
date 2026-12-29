@@ -1,6 +1,6 @@
 # irecruiting360-web-static：架构说明
 
-最后更新：2026-12-24
+最后更新：2026-12-28
 
 ## 采集前和异常后的残留权益抽屉清理
 
@@ -144,8 +144,9 @@ BOSS 推荐详情打开与简历截图就绪采用分段等待。`openBossRecomm
 14. `MainLayout` 仅在 Electron 客户端挂载 `AiRecruitRuntimePanel`。面板读取 `AiRecruitClient` 的日计划、最近任务事件、`replyRun` 和脱敏候选人状态，不直接调用业务写接口；候选人动作与附件状态由 SSE 和回复执行器实时更新。`replyRun` 累计本轮分类统计、当前候选人序号、已尝试人数和 `candidateLimit=100`，`replyCandidates` 只包含已经由逐人 `scan-result` 成功落库的当前候选人及历史已执行候选人。
 15. BOSS 推荐列表先按任务和批次去重，`runAiRecruitPrefilterBatch` 在 POST 前注册 `AI_RECRUIT_PREFILTER_BATCH_COMPLETED` 等待器，只接受同时匹配 `taskId + taskChannelId + prefilterBatchNo` 的事件。批次完成只使用 SSE，不提供状态查询或轮询兜底；SSE 丢失时等待 5 分钟总超时后停止当前爬取流程。结果按 `uniqSign` 回到本地候选人，`PASS/UNKNOWN` 进入详情评分，`REJECTED` 跳过；POST 失败后保留 30 秒观察窗口接收可能已受理批次的 SSE。预筛累计人数不足 `batchSize` 且仍可翻页时继续扫描；列表耗尽或下一轮返回空页时，已有 `PASS/UNKNOWN` 直接进入开批，空页不重复提交预筛，也不因 `hasMore` 形成无限循环。
 15.1 `/results` 的条件解析按“渠道任务值 > 请求值 > 会话历史初始值”执行。AI 自动任务的渠道和请求都为空时允许请求发出，由后端读取当前用户 `conversation_history.initial_search_condition_id` 兼容旧结果表非空字段；普通非 AI 任务仍在前端要求 `searchConditionId`。结果保存失败、响应缺少候选人映射或推荐流程失败必须抛出结构化错误并向上传播，不能再以 `taskResumes=0` 继续并最终返回任务成功。
-16. `FILTER_AND_GREET` 在 `/execute` 领取租约并合并执行快照后、`setPhase("OPENING")` 和显示 BOSS 蒙层前调用 `/ai-recruit/task/greeting-quota/precheck`。预检查只依赖任务、渠道和租约，不要求候选人结果行；额度为 0 或接口失败时直接结束当前职位，不打开推荐页、不执行 RPA。通过后把 `aiUsedCount/effectiveRemainingCount/allocatedLimit` 写入现有本地额度 Map，批次人数按实时剩余额度限制为最多 5。候选人收藏完成后仍进入 `runAiRecruitSearchGreetingLoop`，每次真实 BOSS 点击前继续调用 `/ai-recruit/task/greeting-quota/check` 作为最终闸门；`ALREADY_COMMUNICATED` 跳过当前候选人，职位额度或 BOSS 权益拒绝时停止当前职位循环，接口失败也不继续点击。
+16. `FILTER_AND_GREET` 在 `/execute` 领取租约并合并执行快照后、`setPhase("OPENING")` 和显示 BOSS 蒙层前调用 `/ai-recruit/task/greeting-quota/precheck`。预检查只依赖任务、渠道和租约，不要求候选人结果行；额度为 0 或接口失败时直接结束当前职位，不打开推荐页、不执行 RPA。通过后把 `aiUsedCount/effectiveRemainingCount/allocatedLimit` 写入现有本地额度 Map，批次人数按实时剩余额度限制为最多 5。每位候选人收藏成功或已收藏时，在详情关闭前由 `createDetailGreetingBatch` 调用单人 `runAiRecruitSearchGreetingLoop`，每次真实 BOSS 点击前继续调用 `/ai-recruit/task/greeting-quota/check` 作为最终闸门；`ALREADY_COMMUNICATED` 跳过当前候选人，服务端沟通额度耗尽时停止发送，完成本批余下收藏再退出。页面权益弹窗、登录失效、校验异常等中断下一人操作。
 16.1 真实 BOSS 打招呼成功后，客户端先扣减本地剩余额度，再调用 `candidate-action-result`。回传模块对同一不可变 payload 最多尝试 3 次，等待间隔为 500ms、1000ms；`idempotencyKey` 不变化，后端重复请求按已沟通成功返回，不会重复写入或重复计数。只有回传成功后才继续下一个候选人；全部重试失败时停止当前职位并记录尝试次数，避免出现“计数未落库但继续打招呼”。
+16.2 `bossRecommendDetailGreet.js` 只处理本次打开的推荐详情，在主文档及可见推荐 iframe 中确认发送提示或继续沟通。已发送后清理提示失败仍回传成功并中断。候选人别名仅保存在当前执行期，不回列表重发。仅筛选无打招呼回调。
 17. 后端默认开启回复任务自动物化。自动搜索完成后日计划进入 `REPLY_WAITING`，并按 30-120 分钟随机等待；正式构建不展示手动入口，开发/测试构建在客户端会话可执行、BOSS 已登录且自动搜索已完成时展示“手动触发回复任务”。`COMPLETED`、`REPLY_WAITING`，以及历史 `STOPPED + CLIENT_CLOSED/TASK_LEASE_LOST/SESSION_SUPERSEDED` 均可调用 `POST /ai-recruit/task/reply-task/trigger` 立即排队，`REPLY_RUNNING` 只返回当前任务而不会重复启动；其他 `STOPPED` 原因仍不可触发。客户端崩溃后新会话替换旧会话时，旧会话 `close_reason` 保持 `SESSION_SUPERSEDED`，但当前 `taskKind=REPLY` 的任务、渠道和日计划必须记录 `TASK_LEASE_LOST`，避免把可恢复租约中断误写成账号级会话终态；历史 `SESSION_SUPERSEDED` 只作兼容恢复原因。正常关闭客户端时只结束当前回复轮次并由后端重新随机 30-120 分钟，跨业务日进入 `COMPLETED`，不再把当天日计划永久置为 `STOPPED`。手动和自动共用任务创建、职位串行、租约、执行、动作回传和结束逻辑，`trigger_source` 仅用于审计；整轮结束后两种来源都会重新计算下一轮等待时间。`REPLY_RUNNING` 时运行状态卡片下方展示“停止本次回复”，二次确认后调用 `POST /ai-recruit/task/reply-task/stop`；前端先登记当前任务和租约的用户停止标记，再取消脚本，执行器以 `STOPPED/STOPPED_BY_USER` 收尾并继续解锁 BOSS 页签。等待状态不展示停止入口，自动回复开关和日计划不被关闭。
 18. 搜索任务 SSE 只承担低延迟唤醒。`AI_TASK` 的 `TASK_CONTEXT / CHANNEL_CONTEXT / STEP_COMMAND` 必须同时满足 `taskKind=SEARCH`、当前 `clientSessionId/sessionEpoch` 一致、任务 ID 和租约代次有效；`AI_RECRUIT_DAY_PLAN` 的 `DAY_PLAN_SNAPSHOT / DAY_PLAN_CHANGED` 必须带 `currentSearchTaskId`，且 `ownerClientSessionId` 为空或等于当前会话。命中后统一调用 `SearchTasks/resumeFromCurrent`，不从 SSE 直接生成任务或执行步骤。本地 `runningTaskId` 或 runtime `queue` 非空时跳过；同一会话同一任务合并进行中的 Promise，并在 5 秒窗口内去重。不同会话或不同任务不会复用旧唤醒结果，事件丢失时继续由 10 秒 `CurrentTaskPoller` 和 `/current` 兜底。
 

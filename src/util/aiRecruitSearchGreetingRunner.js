@@ -1,9 +1,11 @@
 import {
+  candidateIdentityIds,
   resolveSearchGreetingCollectionState,
   shouldGreetSearchCandidate
 } from "./aiRecruitCandidateAction.js";
 
 const INTERRUPTING_GREETING_ERROR_CODES = new Set([
+  "BOSS_VERIFICATION_REQUIRED",
   "BOSS_CHANNEL_LOGGED_OUT",
   "BOSS_ENTITLEMENT_REQUIRED",
   "CLIENT_SESSION_CLOSED",
@@ -173,6 +175,11 @@ export async function runAiRecruitSearchGreetingLoop({
       };
     }
 
+    if (greeting?.code === "ALREADY_COMMUNICATED") {
+      result.alreadyCommunicated += 1;
+      onGreetingQuotaSkipped({ candidate, reason: greeting });
+      continue;
+    }
     if (!greeting?.ok) {
       result.failed += 1;
       const error = {
@@ -189,7 +196,7 @@ export async function runAiRecruitSearchGreetingLoop({
         result.reportFailed += 1;
         onReportFailure({ candidate, status: "FAILED", report });
       }
-      if (INTERRUPTING_GREETING_ERROR_CODES.has(error.code)) {
+      if (greeting?.stop || INTERRUPTING_GREETING_ERROR_CODES.has(error.code)) {
         result.stopped = true;
         result.stopReason = {
           code: error.code,
@@ -219,6 +226,11 @@ export async function runAiRecruitSearchGreetingLoop({
       break;
     }
 
+    if (greeting.stopReason) {
+      result.stopped = true;
+      result.stopReason = greeting.stopReason;
+      break;
+    }
     if (Number(usage.remaining) <= 0) {
       const limitGuard = evaluateGuard();
       result.stopped = true;
@@ -234,6 +246,65 @@ export async function runAiRecruitSearchGreetingLoop({
   }
 
   return result;
+}
+
+// 每次收藏后在当前详情仍打开时执行一次原有单人闸门。额度耗尽只结束
+// 本批的发送，保留以前先收藏整批的行为。其他中断不再打开下一人。
+export function createDetailGreetingBatch(options) {
+  const handled = options.handledGreetingIds ?? new Set();
+  let stopReason = null;
+  let stopCollection = false;
+  return {
+    get stopReason() {
+      return stopReason;
+    },
+    shouldStop: () => stopCollection,
+    async onCollection(candidate, item) {
+      if (
+        stopReason ||
+        !shouldGreetSearchCandidate({
+          filterMode: options.executionContext?.filterMode,
+          collected: true
+        })
+      ) return;
+      // 在异步操作前登记所有已知别名，迟到的累计名单和未确认的发送都不补发。
+      const ids = candidateIdentityIds(candidate);
+      const duplicate = Array.from(ids).some(id => handled.has(id));
+      for (const id of ids) handled.add(id);
+      if (!ids.size || duplicate) return;
+      const collectResult = item.status === "COLLECTED"
+        ? { collectedGeekIds: [item.geekId] }
+        : item.status === "ALREADY_COLLECTED"
+          ? { alreadyCollectedGeekIds: [item.geekId] }
+          : { errors: [item] };
+      let keepOpen = false;
+      try {
+        const result = await runAiRecruitSearchGreetingLoop({
+          ...options,
+          candidates: [candidate],
+          collectResult,
+          greetCandidate: async (person) => {
+            const greeting = await options.greetCandidate(person, item.dialogId);
+            keepOpen = Boolean(greeting?.stop || greeting?.stopReason);
+            return greeting;
+          }
+        });
+        stopReason = result.stopReason;
+        // 接口返回沟通余额为零时仍可收藏。页面实际弹出权益拦截时必须停下。
+        const quotaExhausted =
+          stopReason?.code === "AI_COMMUNICATION_LIMIT_REACHED" ||
+          (stopReason?.code === "BOSS_ENTITLEMENT_REQUIRED" && result.quotaBlocked > 0);
+        stopCollection = Boolean(stopReason && !quotaExhausted);
+      } catch (error) {
+        stopCollection = true;
+        stopReason = {
+          code: error?.code || "GREETING_FAILED",
+          message: "打招呼处理异常，已停止当前职位任务"
+        };
+      }
+      return { keepOpen };
+    }
+  };
 }
 
 export default { runAiRecruitSearchGreetingLoop };

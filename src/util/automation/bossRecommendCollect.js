@@ -16,7 +16,7 @@ import {
   BOSS_ENTITLEMENT_REQUIRED,
   detectBossEntitlementDialog,
   probeOccludedEntitlement,
-} from "src/util/automation/bossEntitlementDialog";
+} from "./bossEntitlementDialog.js";
 import {
   BOSS_RECOMMEND_DETAIL_CANVAS_READY_TIMEOUT_MS,
   BOSS_RECOMMEND_DETAIL_OPEN_TIMEOUT_MS,
@@ -24,7 +24,7 @@ import {
   isBossRecommendDetailLoadingOcclusion,
   isBossRecommendDetailLoadingState,
   resolveBossRecommendDetailPhase,
-} from "src/util/automation/bossRecommendDetailRecovery";
+} from "./bossRecommendDetailRecovery.js";
 
 const CARD_SELECTOR_PREFIX = ".candidate-recommend .card-inner.common-wrap";
 const LIST_SCROLLER_SELECTORS = [
@@ -730,6 +730,7 @@ function buildReadDetailStateScript({
         return {
           detailOpen: true,
           ready: true,
+          dialogId: root.closest('.dialog-wrap.active[data-type="boss-dialog"]')?.id || '',
           collected: collected,
           text: text,
           foundIn: docs[di].label,
@@ -1126,7 +1127,7 @@ async function waitForTransientDetailToSettle(tabId, timeoutMs) {
   throw error;
 }
 
-async function closeDetailIfOpen(tabId) {
+async function closeDetailIfOpen(tabId, expectedDialogId) {
   let state = await readDetailState(tabId, { timeoutMs: 0 });
   if (!state?.detailOpen) {
     const settled = await waitForTransientDetailToSettle(
@@ -1154,6 +1155,9 @@ async function closeDetailIfOpen(tabId) {
 
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (expectedDialogId && state.dialogId !== expectedDialogId) {
+      throw new Error("DETAIL_CHANGED");
+    }
     if (!state.closeSelector) {
       lastError = new Error("DETAIL_CLOSE_BUTTON_NOT_FOUND");
       break;
@@ -1619,7 +1623,7 @@ export async function readBossRecommendDetailRect(tabId, timeoutMs = 3000) {
   return result.rect;
 }
 
-async function collectOneGeek(tabId, geek) {
+async function collectOneGeek(tabId, geek, onCollection) {
   const identityIds = getGeekIdentityIds(geek);
   const geekId = getGeekId(geek) || identityIds[0];
   if (!geekId) {
@@ -1653,6 +1657,8 @@ async function collectOneGeek(tabId, geek) {
     randomBetween(55, 100)
   );
 
+  let dialogId;
+  let keepOpen = false;
   let operationResult = null;
   let operationError = null;
   try {
@@ -1668,6 +1674,7 @@ async function collectOneGeek(tabId, geek) {
       collected: state.collected
     });
 
+    if (onCollection) dialogId = state.dialogId;
     const detailOpenedJitterMs = randomBetween(1000, 3000);
     console.log(
       `[任务流程] [bossRecommendCollect] 详情打开后随机等待 ${detailOpenedJitterMs}ms geekId=${geekId}`
@@ -1708,6 +1715,10 @@ async function collectOneGeek(tabId, geek) {
       if (!operationResult)
         throw new Error(`COLLECT_STATE_TIMEOUT geekId=${geekId}`);
     }
+    if (onCollection) {
+      const outcome = await onCollection(geek, { ...operationResult, dialogId });
+      keepOpen = outcome?.keepOpen === true;
+    }
   } catch (e) {
     operationError = e;
   }
@@ -1715,7 +1726,7 @@ async function collectOneGeek(tabId, geek) {
   let closeWarning = null;
   try {
     await sleep(randomBetween(350, 700));
-    await closeDetailIfOpen(tabId);
+    if (!keepOpen) await closeDetailIfOpen(tabId, dialogId);
   } catch (e) {
     closeWarning = e?.message || String(e);
   }
@@ -1733,6 +1744,8 @@ async function collectOneGeek(tabId, geek) {
 
 /**
  * 按输入顺序逐个收藏候选人；只把本次从「收藏」变成「已收藏」的人计入 collectedGeekIds。
+ * 搜索任务可传 onCollection，成功时在关闭前等待回调，失败时仅用于上报。
+ * shouldStopCollection 区分停止打开下一人和仅停止本批后续发送。
  */
 export async function collectBossRecommendGeeks(tabId, geeks, opts = {}) {
   const targetCount = Math.max(0, Number(opts.targetCount) || 0);
@@ -1796,7 +1809,7 @@ export async function collectBossRecommendGeeks(tabId, geeks, opts = {}) {
     });
 
     try {
-      const result = await collectOneGeek(tabId, geek);
+      const result = await collectOneGeek(tabId, geek, opts.onCollection);
       if (result.status === "COLLECTED") collectedGeekIds.push(geekId);
       if (result.status === "ALREADY_COLLECTED")
         alreadyCollectedGeekIds.push(geekId);
@@ -1809,7 +1822,8 @@ export async function collectBossRecommendGeeks(tabId, geeks, opts = {}) {
     } catch (e) {
       const error = e?.message || String(e);
       const errorCode = e?.code || "COLLECT_FAILED";
-      errors.push({ geekId, geekIds: identityIds, error, errorCode });
+      const failure = { geekId, geekIds: identityIds, error, errorCode };
+      errors.push(failure);
       onProgress("itemError", {
         geekId,
         geekIds: identityIds,
@@ -1839,7 +1853,10 @@ export async function collectBossRecommendGeeks(tabId, geeks, opts = {}) {
           errors,
         };
       }
+      if (opts.onCollection) await opts.onCollection(geek, failure);
     }
+
+    if (opts.shouldStopCollection?.()) break;
 
     await sleep(randomBetween(500, 1_100));
   }

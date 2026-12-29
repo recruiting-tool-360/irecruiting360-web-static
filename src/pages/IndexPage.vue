@@ -282,7 +282,7 @@ import {
   shouldGreetSearchCandidate
 } from "src/util/aiRecruitCandidateAction";
 import { reportAiRecruitActionResultWithRetry } from "src/util/aiRecruitActionResultReport";
-import { runAiRecruitSearchGreetingLoop } from "src/util/aiRecruitSearchGreetingRunner";
+import { createDetailGreetingBatch } from "src/util/aiRecruitSearchGreetingRunner";
 import { evaluateAiRecruitSearchExecution } from "src/util/aiRecruitTaskExecutionGuard";
 import RecommendList from "src/components/clients/RecommendList.vue";
 import { isHistoryTaskView } from "src/util/viewingTaskMeta";
@@ -1905,6 +1905,7 @@ async function doFetchRecommend(args) {
   const uniqSignToEncryptGeekId = new Map();
   // 已收藏过的候选人（按 geek 维度去重），避免 SSE 返回累计 ID 时重复打开详情。
   const collectedCandidateIds = new Set();
+  const handledGreetingIds = new Set();
   // SSE 的 passedUniqSigns 是任务累计名单：这里按 uniqSign 级别再记一层，
   // 前面批次已处理过的 ID 直接跳过，不再反查/滚动/打开详情。
   const collectedUniqSigns = new Set();
@@ -3289,76 +3290,8 @@ async function doFetchRecommend(args) {
         const { collectBossRecommendGeeks } = await import(
           "src/util/automation/bossRecommendCollect"
         );
-        let collectRes = null;
-        try {
-          collectRes = await collectBossRecommendGeeks(res.tabId, geeksToCollect, {
-            targetCount: geeksToCollect.length,
-            shouldAbort: isUserStopped,
-            onProgress: (stage, payload) => onProgress(`collect.${stage}`, payload)
-          });
-        } catch (e) {
-          console.warn(
-            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 通过候选人收藏异常:`,
-            e?.message || e
-          );
-          collectRes = { ok: false, errorCode: "EXCEPTION", message: e?.message || String(e) };
-        }
-
-        // 无论单个收藏是否成功，都记入去重集合，避免下一批 SSE 返回累计名单时重复打开详情。
-        for (const geek of geeksToCollect) {
-          const key = geekIdentityKey(geek);
-          if (!key) continue;
-          collectedCandidateIds.add(key);
-          for (const sign of uniqSignsByGeekKey.get(key) || []) {
-            collectedUniqSigns.add(sign);
-          }
-        }
-
-        console.log(
-          "[任务流程]", `[IndexPage] 推荐批次 ${scoreBatchNo} 收藏完成: attempted=${
-            collectRes?.attemptedGeekIds?.length || 0
-          } collected=${collectRes?.collectedGeekIds?.length || 0} ` +
-            `alreadyCollected=${collectRes?.alreadyCollectedGeekIds?.length || 0} ` +
-            `errors=${collectRes?.errors?.length || 0}`
-        );
-        if (Array.isArray(collectRes?.errors) && collectRes.errors.length > 0) {
-          console.warn(
-            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 部分候选人收藏失败:`,
-            collectRes.errors
-          );
-        }
-
-        const entitlementError =
-          collectRes?.errorCode === "BOSS_ENTITLEMENT_REQUIRED" ||
-          (Array.isArray(collectRes?.errors) &&
-            collectRes.errors.some((item) => item?.errorCode === "BOSS_ENTITLEMENT_REQUIRED"));
-        if (entitlementError) {
-          hardFailed = true;
-          store.commit("SearchTasks/setRecommendClientOutcome", {
-            taskId: _taskIdForPhase,
-            outcome: {
-              code: "BOSS_ENTITLEMENT_REQUIRED",
-              message: "BOSS直聘查看权益不足，推荐任务已停止"
-            }
-          });
-          notify.warning("BOSS直聘查看权益不足，推荐任务已停止");
-          break;
-        }
-        if (collectRes?.aborted) {
-          console.log(
-            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 收藏过程被用户停止，结束任务`
-          );
-          hardFailed = true;
-          break;
-        }
-        if (!collectRes?.ok) {
-          console.warn(
-            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 收藏批次失败:`,
-            collectRes?.errorCode,
-            collectRes?.message
-          );
-        }
-
+        let collectionCandidates = geeksToCollect;
+        let greetingBatch = null;
         if (
           shouldGreetSearchCandidate({
             filterMode: executionContext.filterMode,
@@ -3366,13 +3299,12 @@ async function doFetchRecommend(args) {
             status: "SUCCESS"
           })
         ) {
-          let greetBossRecommendGeek = null;
+          let greetBossRecommendDetail = null;
           try {
             const greetModule = await import(
-              "src/util/automation/bossRecommendGreet"
+              "src/util/automation/bossRecommendDetailGreet"
             );
-            greetBossRecommendGeek =
-              greetModule.greetBossRecommendGeek || greetModule.default;
+            greetBossRecommendDetail = greetModule.greetBossRecommendDetail;
           } catch (e) {
             hardFailed = true;
             store.commit("SearchTasks/setRecommendClientOutcome", {
@@ -3401,7 +3333,7 @@ async function doFetchRecommend(args) {
             ) ||
             prefilterChannel ||
             recommendTaskChannel;
-          const greetingCandidates = geeksToCollect.map((geek) => {
+          collectionCandidates = geeksToCollect.map((geek) => {
             const geekKey = geekIdentityKey(geek);
             const candidateRef =
               [...(uniqSignsByGeekKey.get(geekKey) || [])].find(Boolean) ||
@@ -3411,9 +3343,8 @@ async function doFetchRecommend(args) {
               normalizeCandidateId(geek?.geekCard?.geekId);
             return { ...geek, candidateRef };
           });
-          const greetingResult = await runAiRecruitSearchGreetingLoop({
-            candidates: greetingCandidates,
-            collectResult: collectRes,
+          greetingBatch = createDetailGreetingBatch({
+            handledGreetingIds,
             executionContext,
             isUserStopped,
             checkGreetingQuota: (candidate) =>
@@ -3423,8 +3354,8 @@ async function doFetchRecommend(args) {
                 executionContext,
                 candidate
               }),
-            greetCandidate: async (candidate) => {
-              const result = await greetBossRecommendGeek(candidate);
+            greetCandidate: async (_candidate, dialogId) => {
+              const result = await greetBossRecommendDetail(res.tabId, dialogId, isUserStopped);
               if (result?.code === "BOSS_ENTITLEMENT_REQUIRED") {
                 runtimeEvent("search", "entitlement.stop", "STOPPED", {
                   taskId: _taskIdForPhase, taskChannelId: recommendTaskChannelId,
@@ -3515,28 +3446,97 @@ async function doFetchRecommend(args) {
               });
             }
           });
-          console.log("[任务流程] [IndexPage] 自动打招呼批次完成", {
-            scoreBatchNo,
-            ...greetingResult
+        }
+
+        let collectRes = null;
+        try {
+          collectRes = await collectBossRecommendGeeks(res.tabId, collectionCandidates, {
+            onCollection: greetingBatch?.onCollection,
+            shouldStopCollection: greetingBatch?.shouldStop,
+            targetCount: geeksToCollect.length,
+            shouldAbort: isUserStopped,
+            onProgress: (stage, payload) => onProgress(`collect.${stage}`, payload)
           });
-          if (greetingResult.stopReason) {
-            hardFailed = true;
-            if (greetingResult.stopReason.code === "GREETING_RESULT_REPORT_FAILED") {
-              store.commit("SearchTasks/setRecommendClientOutcome", {
-                taskId: _taskIdForPhase,
-                outcome: greetingResult.stopReason
-              });
-              notify.warning(
-                "BOSS 已执行打招呼，但结果回传失败，当前职位任务已停止。"
-              );
-            } else {
-              recordRecommendStop(
-                greetingResult.stopReason,
-                `batch-${scoreBatchNo}-greeting`
-              );
-            }
-            break;
+        } catch (e) {
+          console.warn(
+            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 通过候选人收藏异常:`,
+            e?.message || e
+          );
+          collectRes = { ok: false, errorCode: "EXCEPTION", message: e?.message || String(e) };
+        }
+
+        // 无论单个收藏是否成功，都记入去重集合，避免下一批 SSE 返回累计名单时重复打开详情。
+        for (const geek of geeksToCollect) {
+          const key = geekIdentityKey(geek);
+          if (!key) continue;
+          collectedCandidateIds.add(key);
+          for (const sign of uniqSignsByGeekKey.get(key) || []) {
+            collectedUniqSigns.add(sign);
           }
+        }
+
+        console.log(
+          "[任务流程]", `[IndexPage] 推荐批次 ${scoreBatchNo} 收藏完成: attempted=${
+            collectRes?.attemptedGeekIds?.length || 0
+          } collected=${collectRes?.collectedGeekIds?.length || 0} ` +
+            `alreadyCollected=${collectRes?.alreadyCollectedGeekIds?.length || 0} ` +
+            `errors=${collectRes?.errors?.length || 0}`
+        );
+        if (Array.isArray(collectRes?.errors) && collectRes.errors.length > 0) {
+          console.warn(
+            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 部分候选人收藏失败:`,
+            collectRes.errors
+          );
+        }
+
+        const entitlementError =
+          collectRes?.errorCode === "BOSS_ENTITLEMENT_REQUIRED" ||
+          (Array.isArray(collectRes?.errors) &&
+            collectRes.errors.some((item) => item?.errorCode === "BOSS_ENTITLEMENT_REQUIRED"));
+        if (entitlementError) {
+          hardFailed = true;
+          store.commit("SearchTasks/setRecommendClientOutcome", {
+            taskId: _taskIdForPhase,
+            outcome: {
+              code: "BOSS_ENTITLEMENT_REQUIRED",
+              message: "BOSS直聘查看权益不足，推荐任务已停止"
+            }
+          });
+          notify.warning("BOSS直聘查看权益不足，推荐任务已停止");
+          break;
+        }
+        if (collectRes?.aborted) {
+          console.log(
+            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo}: 收藏过程被用户停止，结束任务`
+          );
+          hardFailed = true;
+          break;
+        }
+        if (!collectRes?.ok) {
+          console.warn(
+            `[任务流程] [IndexPage] 推荐批次 ${scoreBatchNo} 收藏批次失败:`,
+            collectRes?.errorCode,
+            collectRes?.message
+          );
+        }
+
+        if (greetingBatch?.stopReason) {
+          hardFailed = true;
+          if (greetingBatch.stopReason.code === "GREETING_RESULT_REPORT_FAILED") {
+            store.commit("SearchTasks/setRecommendClientOutcome", {
+              taskId: _taskIdForPhase,
+              outcome: greetingBatch.stopReason
+            });
+            notify.warning(
+              "BOSS 已执行打招呼，但结果回传失败，当前职位任务已停止。"
+            );
+          } else {
+            recordRecommendStop(
+              greetingBatch.stopReason,
+              `batch-${scoreBatchNo}-greeting`
+            );
+          }
+          break;
         }
 
         if (hardFailed) break;
